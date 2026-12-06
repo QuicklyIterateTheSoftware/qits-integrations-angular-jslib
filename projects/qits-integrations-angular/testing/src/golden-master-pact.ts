@@ -387,7 +387,22 @@ export interface GoldenInteraction {
    * {@link useRouteLookup} answers, if any. Empty: no `route`, as without either.
    */
   readonly routes?: readonly string[];
+  /**
+   * How long a recorded list may be, per list (ticket qits-3132): the list's body path, in the
+   * spellings {@link consumes} takes (`repositories`, `$.repositories`, `$.entries[*].tags`), to
+   * {@link ListLength}. A list not named here keeps the recorded length exactly. A named path that
+   * is not a non-empty array in the consumed body throws.
+   */
+  readonly lists?: Readonly<Record<string, ListLength>>;
 }
+
+/**
+ * How a list named in {@link GoldenInteraction.lists} is bound. `atLeastOne`: at least one element,
+ * each like the first recorded one (`atLeastOneLike`), so the provider may add or drop entries; the
+ * mock still answers the recorded count. A list whose elements differ in shape, or the
+ * `listFilteredTo` list, is matched "contains one of each" either way, which pins no length.
+ */
+export type ListLength = 'atLeastOne';
 
 let routeLookup: RouteLookup | undefined;
 
@@ -443,6 +458,7 @@ export function addGoldenInteraction(
     via,
     response: nonJson,
     routes,
+    lists = {},
   }: GoldenInteraction,
 ): V4InteractionWithResponse {
   const op = masters.operation(state, operationId);
@@ -455,6 +471,7 @@ export function addGoldenInteraction(
   const body = consumes.length
     ? consumed(masters.body<Json>(state, operationId), consumes, op)
     : undefined;
+  const atLeastOne = listPaths(body, lists, op);
   const contentType = nonJson ? nonJsonContentType(nonJson.contentType, op) : undefined;
   const path = providerStatePath(op);
   let interaction = pact
@@ -496,7 +513,7 @@ export function addGoldenInteraction(
     if (body === undefined) return;
     response
       .headers({ 'Content-Type': MatchersV3.regex('application/json.*', 'application/json') })
-      .jsonBody(matched(body, '$', op));
+      .jsonBody(matched(body, '$', op, atLeastOne));
   });
 }
 
@@ -702,13 +719,60 @@ const UUID = '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a
 const ISO_INSTANT =
   '^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}(:\\d{2}(\\.\\d{1,9})?)?(Z|[+-]\\d{2}:?\\d{2})$';
 
-/** The recorded `value` at `path`, wrapped in matchers. */
-function matched(value: Json, path: string, op: GoldenOperation): unknown {
+/**
+ * The paths of `lists` as {@link matched} spells them (`$.entries[*].tags`). Throws when one names
+ * no non-empty array in the consumed `body`: a typo or an empty recording would otherwise leave the
+ * list pinned without a word.
+ */
+function listPaths(
+  body: Json | undefined,
+  lists: Readonly<Record<string, ListLength>>,
+  op: GoldenOperation,
+): ReadonlySet<string> {
+  const out = new Set<string>();
+  for (const [path, length] of Object.entries(lists)) {
+    if (length !== 'atLeastOne') {
+      throw new Error(
+        `golden master ${op.state}/${op.operationId}: lists '${path}' is not 'atLeastOne'`,
+      );
+    }
+    const walk = steps(path);
+    if (body === undefined || !reaches(body, walk).some((v) => Array.isArray(v) && v.length > 0)) {
+      throw new Error(
+        `golden master ${op.state}/${op.operationId}: lists '${path}', which is no non-empty array in the consumed body`,
+      );
+    }
+    out.add('$' + walk.map((step) => (step === '[]' ? '[*]' : `.${step}`)).join(''));
+  }
+  return out;
+}
+
+/** Every value at the path `walk` in `value`, through every element where it crosses an array. */
+function reaches(value: Json, walk: readonly string[]): Json[] {
+  if (walk.length === 0) return [value];
+  const [step, ...rest] = walk;
+  if (step === '[]') return Array.isArray(value) ? value.flatMap((v) => reaches(v, rest)) : [];
+  if (value === null || typeof value !== 'object' || Array.isArray(value) || !(step in value)) {
+    return [];
+  }
+  return reaches(value[step], rest);
+}
+
+/** The recorded `value` at `path`, wrapped in matchers; a list in `atLeastOne` is not pinned. */
+function matched(
+  value: Json,
+  path: string,
+  op: GoldenOperation,
+  atLeastOne: ReadonlySet<string>,
+): unknown {
   if (value === null) return null;
-  if (Array.isArray(value)) return matchedArray(value, path, op);
+  if (Array.isArray(value)) return matchedArray(value, path, op, atLeastOne);
   if (typeof value === 'object') {
     return Object.fromEntries(
-      Object.entries(value).map(([key, child]) => [key, matched(child, `${path}.${key}`, op)]),
+      Object.entries(value).map(([key, child]) => [
+        key,
+        matched(child, `${path}.${key}`, op, atLeastOne),
+      ]),
     );
   }
   if (op.ids.has(path)) return MatchersV3.regex(UUID, String(value));
@@ -720,14 +784,19 @@ function matched(value: Json, path: string, op: GoldenOperation): unknown {
  * A recorded array, wrapped in matchers. Elements of one {@link shape} share one template.
  *
  * - An array whose elements all share one shape is "exactly the recorded count, each like the
- *   template".
+ *   template", or "at least one, each like the template" when its path is in `atLeastOne`.
  * - The `listFilteredTo` array is the state's own entries in a list that also holds whatever else
  *   the provider has: it is matched as "contains an element of each shape" (`arrayContaining`),
  *   never "every element looks like this", because the other entries may look different.
  * - Any other array holds elements of more than one shape, so no single template fits them all:
  *   it is matched the same way, each variant by its own shape's template, nested arrays included.
  */
-function matchedArray(values: Json[], path: string, op: GoldenOperation): unknown {
+function matchedArray(
+  values: Json[],
+  path: string,
+  op: GoldenOperation,
+  atLeastOne: ReadonlySet<string>,
+): unknown {
   if (values.length === 0) return [];
   const element = `${path}[*]`;
   const shapes = new Map<string, Json>();
@@ -736,9 +805,12 @@ function matchedArray(values: Json[], path: string, op: GoldenOperation): unknow
     if (!shapes.has(key)) shapes.set(key, value);
   }
   if (path === op.listFilteredTo || shapes.size > 1) {
-    return MatchersV3.arrayContaining(...[...shapes.values()].map((v) => matched(v, element, op)));
+    return MatchersV3.arrayContaining(
+      ...[...shapes.values()].map((v) => matched(v, element, op, atLeastOne)),
+    );
   }
-  const template = matched(values[0], element, op);
+  const template = matched(values[0], element, op, atLeastOne);
+  if (atLeastOne.has(path)) return MatchersV3.atLeastOneLike(template, values.length);
   return MatchersV3.constrainedArrayLike(template, values.length, values.length, values.length);
 }
 

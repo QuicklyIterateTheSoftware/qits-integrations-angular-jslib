@@ -10,6 +10,7 @@ import {
   examplePath,
   exampleQuery,
   goldenMasters,
+  type ListLength,
   useRouteLookup,
 } from './golden-master-pact';
 
@@ -796,7 +797,11 @@ describe('golden-master-pact', () => {
 
   describe('consumes', () => {
     /** Adds one interaction, makes its call, and returns the interaction as written. */
-    async function written(operationId: string, consumes: readonly string[]) {
+    async function written(
+      operationId: string,
+      consumes: readonly string[],
+      lists?: Record<string, ListLength>,
+    ) {
       const masters = goldenMasters(PACKAGE, 'qits-demo', root);
       const dir = join(root, 'pacts');
       const pact = new PactV4({ consumer: 'qits-demo-app', provider: 'qits-demo-service', dir });
@@ -807,6 +812,7 @@ describe('golden-master-pact', () => {
         operationId,
         trigger: { kind: 'ui', app: 'qits-demo-app', interaction: 'open-thing' },
         consumes,
+        ...(lists ? { lists } : {}),
       }).executeTest(async (server) => {
         await fetch(`${server.url}${examplePath(op)}`);
       });
@@ -900,6 +906,49 @@ describe('golden-master-pact', () => {
       expect(rules['$.entries[*].id'].matchers[0].match).toBe('regex');
       expect(rules['$.entries[*].size'].matchers[0].match).toBe('type');
       expect(rules['$.entries[*].tags'].matchers[0]).toEqual({ match: 'type', min: 2, max: 2 });
+    });
+
+    describe('lists (ticket qits-3132)', () => {
+      it('binds a list named atLeastOne as "at least one, each like the first"', async () => {
+        const list = await written('listSizes', ['entries'], { '$.entries': 'atLeastOne' });
+        // The mock still answers the recorded count.
+        expect(list.response.body.content.entries).toHaveLength(2);
+        const rules = list.response.matchingRules.body;
+        expect(rules['$.entries'].matchers).toEqual([{ match: 'type', min: 1 }]);
+        expect(rules['$.entries[*].id'].matchers[0].match).toBe('regex');
+        // A list not named keeps its recorded length.
+        expect(rules['$.entries[*].tags'].matchers[0]).toEqual({ match: 'type', min: 2, max: 2 });
+      });
+
+      it('takes the dotted spelling and a nested list', async () => {
+        const list = await written('listSizes', ['entries'], { 'entries[].tags': 'atLeastOne' });
+        const rules = list.response.matchingRules.body;
+        expect(rules['$.entries'].matchers).toEqual([{ match: 'type', min: 2, max: 2 }]);
+        // One rule per element of the outer list, as with the exact length: each one "at least 1".
+        expect(rules['$.entries[*].tags'].matchers[0]).toEqual({ match: 'type', min: 1 });
+      });
+
+      it('throws for a path that is no non-empty array in the consumed body', () => {
+        const masters = goldenMasters(PACKAGE, 'qits-demo', root);
+        const pact = new PactV4({
+          consumer: 'qits-demo-app',
+          provider: 'qits-demo-service',
+          dir: join(root, 'pacts-lists'),
+        });
+        const add = (lists: Record<string, ListLength>) => () =>
+          addGoldenInteraction(pact, masters, {
+            provider: 'qits-demo-service',
+            state: 'a thing exists',
+            operationId: 'listSizes',
+            trigger: { kind: 'ui', app: 'qits-demo-app', interaction: 'open-thing' },
+            consumes: ['entries[].size'],
+            lists,
+          });
+        expect(add({ '$.nope': 'atLeastOne' })).toThrow(
+          /lists '\$\.nope', which is no non-empty array/,
+        );
+        expect(add({ 'entries[].size': 'atLeastOne' })).toThrow(/no non-empty array/);
+      });
     });
 
     it('binds a non-integer and an integer number with the same type matcher (qits-2396)', async () => {

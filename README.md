@@ -1290,6 +1290,14 @@ assertPactFile(
   shape's own template. A shape is which keys each object has, which leaves are null, strings,
   numbers or booleans, and every nested array's elements: a BACK transition without `gates`, or a
   `predicate: {}` next to a populated one, is a shape of its own.
+- **A list the provider may grow is named in `lists`** (ticket qits-3132). The exact recorded length
+  fails the pact as soon as the provider adds an entry (a new registry root, a new enum-driven row).
+  `lists: { '$.repositories': 'atLeastOne' }` binds that list as "at least one, each like the first
+  recorded element" (`atLeastOneLike`) instead; the mock still answers the recorded count. Keys are
+  body paths in the spellings `consumes` takes (`repositories`, `$.entries[*].tags` for a nested
+  list). A key that is not a non-empty array in the consumed body throws, so an empty recording or
+  a typo never pins silently. A list matched `arrayContaining` (mixed shapes, `listFilteredTo`)
+  pins no length already and is unaffected. Lists not named keep the exact length.
 - **Every interaction carries `comments.references`** (`qits-call`, `qits-trigger`). The provider's
   verification refuses one without them.
 - **A call a library makes for the app names the library**: `via: { repository, artifact, version }`
