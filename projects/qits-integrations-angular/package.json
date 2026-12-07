@@ -1,6 +1,6 @@
 {
   "name": "@qits/angular",
-  "version": "2026.1206.232329",
+  "version": "2026.1207.101713",
   "description": "qits integration for Angular apps: config.json-gated OTEL telemetry (traces, logs, route/interaction/caller enrichment), feature capture, state snapshots, and the platform's bearer sign-in (OIDC code + PKCE).",
   "license": "MIT",
   "repository": {
