@@ -527,28 +527,34 @@ export function freezeScreenshots(options: FreezeScreenshotsOptions = {}): void 
 }
 
 /**
- * The page's own `requestAnimationFrame` and `setTimeout`, taken when this module loads (in the
- * setup file, before any test): `vi.useFakeTimers()` fakes both by default in Vitest 4 and 5
- * (every timer but `nextTick` and `queueMicrotask`), and a frame asked of the fake clock never
- * comes unless the test advances it. The page keeps drawing real frames all the same.
+ * The page's own `requestAnimationFrame`, taken when this module loads (in the setup file, before
+ * any test): `vi.useFakeTimers()` fakes it by default in Vitest 4 and 5 (every timer but
+ * `nextTick` and `queueMicrotask`), and a frame asked of the fake clock never comes unless the test
+ * advances it. The page keeps drawing real frames all the same.
  */
 const nativeFrame: (callback: () => void) => unknown =
   typeof requestAnimationFrame === 'function'
     ? requestAnimationFrame.bind(globalThis)
     : (callback) => setTimeout(callback, 16);
-const nativeTimeout = setTimeout.bind(globalThis);
 
-/** How long a shot waits for the app to be stable after a resize before it is taken anyway. */
-const STABLE_WAIT_MS = 250;
+/**
+ * How many more real frames a shot waits for the app to be stable before it is taken anyway. A
+ * count of frames, not a time (qits-3360): the wait ends only when stability never comes, and then
+ * the frames are what the app needs, while a fixed 250 ms added 3.25 s to every `PENDING` route
+ * shot (13 waits).
+ */
+const STABLE_WAIT_FRAMES = 2;
 
 /**
  * Lets the layout settle after a resize: two real animation frames (style, layout and the resize
  * observers run between them), then the TestBed app's `ApplicationRef.whenStable()`, when a test
  * module exists, so change detection a breakpoint signal scheduled has run.
  *
- * - The stability wait is bounded ({@link STABLE_WAIT_MS}): a `PENDING` shot keeps the app
+ * - The stability wait is bounded ({@link STABLE_WAIT_FRAMES}): a `PENDING` shot keeps the app
  *   unstable on purpose (an unflushed request is a pending task), so stability is waited for, not
- *   required.
+ *   required. Zoneless change detection runs on the next `setTimeout` or frame, whichever comes
+ *   first, so after these frames the change detection a resize or a scheme switch scheduled has
+ *   run. Vitest's matcher then takes screenshots until two in a row are equal.
  * - Under fake timers it is skipped: zoneless change detection is scheduled on `setTimeout` and
  *   `requestAnimationFrame`, both fake then, so the app is stable only when the test's clock runs.
  *   The frames are the native ones, so the CSS (media queries need no change detection) follows the
@@ -557,14 +563,16 @@ const STABLE_WAIT_MS = 250;
  *   module and lock the TestBed's configuration for the rest of the test).
  */
 async function settle(): Promise<void> {
-  for (let i = 0; i < 2; i++) await new Promise<void>((resolve) => nativeFrame(resolve));
+  await frames(2);
   if (vi.isFakeTimers()) return;
   const app = testBedApplication();
   if (!app) return;
-  await Promise.race([
-    app.whenStable(),
-    new Promise<void>((resolve) => nativeTimeout(resolve, STABLE_WAIT_MS)),
-  ]);
+  await Promise.race([app.whenStable(), frames(STABLE_WAIT_FRAMES)]);
+}
+
+/** `count` real animation frames. */
+async function frames(count: number): Promise<void> {
+  for (let i = 0; i < count; i++) await new Promise<void>((resolve) => nativeFrame(resolve));
 }
 
 /** The TestBed's `ApplicationRef` when a test module exists, else undefined (never creates one). */
