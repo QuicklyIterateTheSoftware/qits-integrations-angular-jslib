@@ -1,9 +1,24 @@
 import { nearestPackage } from '../project.mjs';
 
-/** The roles a repository name ends in (`<component>[-<modifier>]-<role>[-<tech>]`). */
-export const ROLES = ['service', 'frontend', 'app', 'daemon', 'oci', 'cli', 'javalib', 'jslib'];
+/**
+ * The roles a repository name ends in: `<component>[-<modifier>]-[<language>]<role>`, the
+ * wrapper's grammar. The language is written onto the role with no hyphen (`goservice`).
+ */
+export const ROLES = ['service', 'frontend', 'app', 'daemon', 'oci', 'cli', 'lib', 'monorepo'];
 
-const REPOSITORY = new RegExp(`^[a-z0-9]+(-[a-z0-9]+)*-(${ROLES.join('|')})$`);
+/** The language prefixes in use. A `lib` always carries one; any other role may. */
+export const LANGUAGES = ['go', 'java', 'js'];
+
+const LANGUAGE = `(${LANGUAGES.join('|')})`;
+const ROLE = `(${LANGUAGE}lib|${LANGUAGE}?(${ROLES.filter((r) => r !== 'lib').join('|')}))`;
+const REPOSITORY = new RegExp(`^[a-z0-9]+(-[a-z0-9]+)*-${ROLE}$`);
+
+/** The endings the refusal names, as `service|goservice|…|javalib|…`. */
+const ENDINGS = [
+  ...ROLES.filter((r) => r !== 'lib'),
+  `<${LANGUAGES.join('|')}><role>`,
+  ...LANGUAGES.map((l) => `${l}lib`),
+];
 const PACT_CLASSES = new Set(['PactV4', 'PactV3', 'Pact']);
 
 /** The string a node stands for: a literal, a plain template, or a const holding one. */
@@ -83,7 +98,7 @@ export default {
         context.report({
           node: prop.value,
           messageId: 'provider',
-          data: { value, roles: ROLES.join('|-') },
+          data: { value, roles: ENDINGS.join('|-') },
         });
       } else if (field !== 'provider' && name && value !== name) {
         context.report({ node: prop.value, messageId: 'consumer', data: { value, name } });

@@ -585,6 +585,15 @@ tester.run('pact-names', rules['pact-names'], {
       filename: SPEC,
       code: "new pactjs.PactV3({ consumer: 'qits-demo-app', provider: 'qits-ci-daemon' });",
     },
+    // A language prefix on the role (qits-3299): a Go service, a monorepo.
+    {
+      filename: SPEC,
+      code: "new PactV4({ consumer: 'qits-demo-app', provider: 'qits-githost-goservice' });",
+    },
+    {
+      filename: SPEC,
+      code: "new PactV4({ consumer: 'qits-demo-app', provider: 'qits-platform-access-monorepo' });",
+    },
     // Not a pact spec: not checked.
     {
       filename: at('src/app/core/projects/projects.store.spec.ts'),
@@ -601,6 +610,17 @@ tester.run('pact-names', rules['pact-names'], {
       filename: SPEC,
       code: "new PactV4({ consumer: 'qits-demo-app', provider: `qits-projects-${role}` });",
       errors: [{ messageId: 'unresolved' }],
+    },
+    // A lib always names its language; an unknown language is no role.
+    {
+      filename: SPEC,
+      code: "new PactV4({ consumer: 'qits-demo-app', provider: 'qits-integrations-lib' });",
+      errors: [{ messageId: 'provider' }],
+    },
+    {
+      filename: SPEC,
+      code: "new PactV4({ consumer: 'qits-demo-app', provider: 'qits-githost-xservice' });",
+      errors: [{ messageId: 'provider' }],
     },
     {
       filename: SPEC,
