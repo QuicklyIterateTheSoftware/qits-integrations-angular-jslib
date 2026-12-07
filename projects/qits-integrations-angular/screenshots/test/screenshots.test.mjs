@@ -3,6 +3,7 @@
 // real Vitest run is in vitest-run.test.mjs (pnpm test:browser, needs Chromium).
 import { after, describe, it } from 'node:test';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -26,7 +27,7 @@ import {
   screenshotReferences,
 } from '../index.mjs';
 import { DEFAULT_RECORD, fileHash } from '../record.mjs';
-import { emulateColorScheme } from '../plugin.mjs';
+import { MATCHER_COMMAND, emulateColorScheme, matchByHash } from '../plugin.mjs';
 import {
   checkedRoutes,
   forwardRoutes,
@@ -292,6 +293,243 @@ describe('pruneOrphans', () => {
     assert.ok(!existsSync(join(root, 'src/app/gone/__screenshots__')));
     assert.ok(existsSync(join(root, 'src/app/gone/README.md')));
     assert.deepEqual(findOrphans({ root, record: DEFAULT_RECORD }).orphans, []);
+  });
+});
+
+describe('references kept out of git as <refs>/<path>.ref (qits-3418)', () => {
+  const ref = (path) => `.baselines/${path}.ref`;
+  const gone = 'src/app/gone/gone.browser.spec.ts';
+  const skipper = 'src/app/list/list.browser.spec.ts';
+  /** Hashes only, no files: what a checkout holds before anything is downloaded. */
+  const tree = () => {
+    const root = app({
+      [SPEC]: 'spec',
+      [skipper]: 'spec',
+      [ref(shot(SPEC, 'card-light'))]: 'sha256:aa 1\n',
+      [ref(shot(SPEC, 'old-light'))]: 'sha256:bb 1\n',
+      [ref(shot(gone, 'a-light'))]: 'sha256:cc 1\n',
+      [ref(shot(skipper, 'held-light'))]: 'sha256:dd 1\n',
+      [ref(shot(skipper, 'plain'))]: 'sha256:ee 1\n',
+      [shot(skipper, 'shown-light')]: 'png',
+      '.baselines/src/testing/browser/freezes/manifest.json.ref': 'sha256:ff 1\n',
+    });
+    writeRecord(
+      root,
+      {
+        [SPEC]: [shot(SPEC, 'card-light')],
+        [skipper]: { references: [shot(skipper, 'shown-light')], complete: false, skipped: 1 },
+      },
+      DEFAULT_RECORD,
+      { colorSchemes: ['light'] },
+    );
+    return root;
+  };
+
+  it('judges a reference that exists only as its .ref like a file', () => {
+    const root = tree();
+    // Without refs the hashes are not references: only the one file is seen.
+    assert.deepEqual(findOrphans({ root, record: DEFAULT_RECORD }).orphans, []);
+    const { orphans, unchecked } = findOrphans({
+      root,
+      record: DEFAULT_RECORD,
+      refs: '.baselines',
+    });
+    assert.deepEqual(
+      orphans.map((o) => [o.path, o.reason]),
+      [
+        [shot(SPEC, 'old-light'), 'unused'],
+        [shot(gone, 'a-light'), 'spec-gone'],
+        [shot(skipper, 'plain'), 'unschemed'],
+      ],
+    );
+    // The skipped test may own held-light (qits-2107): it is kept.
+    assert.deepEqual(unchecked, [
+      { spec: skipper, why: '1 skipped test(s) may own 1 reference(s)' },
+    ]);
+  });
+
+  it("--prune --refs deletes the orphans' .ref files and files, and keeps the rest", () => {
+    const root = tree();
+    // A file next to its .ref, as after a download.
+    mkdirSync(dirname(join(root, shot(SPEC, 'old-light'))), { recursive: true });
+    writeFileSync(join(root, shot(SPEC, 'old-light')), 'png');
+    const out = [];
+    const code = screenshots(['--prune', '--refs', '.baselines'], {
+      cwd: root,
+      env: { UPDATE_SNAPSHOT: 'all' },
+      out: (l) => out.push(l),
+      err: (l) => out.push(l),
+    });
+    assert.equal(code, 0, out.join('\n'));
+    assert.match(out.join('\n'), /deleted 3 reference\(s\)/);
+    for (const path of [shot(SPEC, 'old-light'), shot(gone, 'a-light'), shot(skipper, 'plain')]) {
+      assert.ok(!existsSync(join(root, ref(path))), path);
+      assert.ok(!existsSync(join(root, path)), path);
+    }
+    assert.ok(!existsSync(join(root, '.baselines/src/app/gone/__screenshots__')));
+    for (const kept of [
+      ref(shot(SPEC, 'card-light')),
+      ref(shot(skipper, 'held-light')),
+      shot(skipper, 'shown-light'),
+      '.baselines/src/testing/browser/freezes/manifest.json.ref',
+    ]) {
+      assert.ok(existsSync(join(root, kept)), kept);
+    }
+    assert.deepEqual(findOrphans({ root, record: DEFAULT_RECORD, refs: '.baselines' }).orphans, []);
+  });
+});
+
+describe('the hash fast path of toMatchScreenshot (qits-3418)', () => {
+  const png = Buffer.from('the captured png');
+  const refOf = (bytes) =>
+    `sha256:${createHash('sha256').update(bytes).digest('hex')} ${bytes.length}\n`;
+  const reference = shot(SPEC, 'card-light');
+  /** A context like the one Vitest hands a browser command, capturing `captured`. */
+  function context(root, captured = png) {
+    const calls = [];
+    const config = { root, browser: { name: 'chromium', expect: { toMatchScreenshot: {} } } };
+    return {
+      calls,
+      project: { config, serializedConfig: { root } },
+      testPath: join(root, SPEC),
+      triggerCommand: async (name, ...args) => {
+        calls.push([name, ...args]);
+        return { buffer: captured, path: null };
+      },
+    };
+  }
+  const tree = (files = {}) => app({ [SPEC]: 'spec', ...files });
+
+  it('writes the capture and passes when it has the bytes the .ref names', async () => {
+    const root = tree({ [`.baselines/${reference}.ref`]: refOf(png) });
+    const ctx = context(root);
+    const result = await matchByHash(
+      ctx,
+      'card-light',
+      'card',
+      { element: '#x', target: 'element' },
+      '.baselines',
+    );
+    assert.deepEqual(result, { pass: true, outcome: 'matched-immediately' });
+    assert.deepEqual(readFileSync(join(root, reference)), png);
+    // One capture, with Vitest's default options and the shot's element.
+    assert.equal(ctx.calls.length, 1);
+    const [command, , captureOptions] = ctx.calls[0];
+    assert.equal(command, '__vitest_takeScreenshot');
+    assert.deepEqual(captureOptions, {
+      animations: 'disabled',
+      caret: 'hide',
+      fullPage: false,
+      maskColor: '#ff00ff',
+      omitBackground: false,
+      scale: 'device',
+      save: false,
+      element: '#x',
+      target: 'element',
+    });
+  });
+
+  it("captures with the app's and the shot's screenshot options merged over Vitest's", async () => {
+    const root = tree({ [`.baselines/${reference}.ref`]: refOf(png) });
+    const ctx = context(root);
+    ctx.project.config.browser.expect.toMatchScreenshot = {
+      screenshotOptions: { scale: 'css', animations: 'allow' },
+    };
+    await matchByHash(
+      ctx,
+      'card-light.png',
+      'card',
+      { screenshotOptions: { mask: ['.m'], scale: 'device' } },
+      '.baselines',
+    );
+    const [, , captureOptions] = ctx.calls[0];
+    assert.equal(captureOptions.scale, 'device');
+    assert.equal(captureOptions.animations, 'allow');
+    assert.deepEqual(captureOptions.mask, ['.m']);
+    assert.ok(existsSync(join(root, reference)), 'a .png name resolves to the same reference');
+  });
+
+  it('leaves the shot to Vitest when the capture has other bytes, writing nothing', async () => {
+    const root = tree({ [`.baselines/${reference}.ref`]: refOf(Buffer.from('the old png')) });
+    const ctx = context(root);
+    assert.equal(await matchByHash(ctx, 'card-light', 'card', {}, '.baselines'), null);
+    assert.equal(ctx.calls.length, 1);
+    assert.ok(!existsSync(join(root, reference)));
+  });
+
+  it('does not capture when the file is there, there is no .ref, or another comparator is set', async () => {
+    const withFile = tree({ [`.baselines/${reference}.ref`]: refOf(png), [reference]: 'png' });
+    const noRef = tree();
+    const badRef = tree({ [`.baselines/${reference}.ref`]: 'not a reference' });
+    for (const root of [withFile, noRef, badRef]) {
+      const ctx = context(root);
+      assert.equal(await matchByHash(ctx, 'card-light', 'card', {}, '.baselines'), null);
+      assert.equal(ctx.calls.length, 0);
+    }
+    const other = tree({ [`.baselines/${reference}.ref`]: refOf(png) });
+    const ctx = context(other);
+    assert.equal(
+      await matchByHash(ctx, 'card-light', 'card', { comparatorName: 'mine' }, '.baselines'),
+      null,
+    );
+    assert.equal(ctx.calls.length, 0);
+  });
+
+  it("records the reference through the app's resolver, like Vitest's matcher does", async () => {
+    const root = tree({ [`.baselines/${reference}.ref`]: refOf(png) });
+    const ctx = context(root);
+    const browser = { enabled: true, ...ctx.project.config.browser };
+    const project = { config: { ...ctx.project.config, browser } };
+    const vitest = { config: { reporters: [] } };
+    screenshotReferences({ refs: '.baselines' }).configureVitest({ vitest, project });
+    ctx.project.config = project.config;
+    const [reporter] = vitest.config.reporters;
+    reporter.onTestRunStart();
+    await matchByHash(ctx, 'card-light', 'card', {}, '.baselines');
+    reporter.onTestRunEnd([
+      {
+        moduleId: join(root, SPEC),
+        state: () => 'passed',
+        errors: () => [],
+        children: { allTests: () => [{ result: () => ({ state: 'passed' }) }] },
+      },
+    ]);
+    const record = JSON.parse(readFileSync(join(root, DEFAULT_RECORD), 'utf8'));
+    assert.deepEqual(record.specs[SPEC].references, [reference]);
+  });
+
+  it("puts itself in front of Vitest's matcher on the project's browser server, once", async () => {
+    const root = tree({ [`.baselines/${reference}.ref`]: refOf(Buffer.from('changed')) });
+    const vitestCalls = [];
+    const parent = {
+      commands: { [MATCHER_COMMAND]: async (...args) => (vitestCalls.push(args), { pass: false }) },
+    };
+    const registered = {};
+    const server = {
+      parent,
+      commands: registered,
+      registerCommand: (name, command) => (registered[name] = command),
+    };
+    const ctx = context(root);
+    const project = { config: { root, browser: { enabled: true } }, browser: server };
+    const vitest = { config: { reporters: [] }, projects: [project] };
+    const plugin = screenshotReferences({ refs: '.baselines' });
+    plugin.configureVitest({ vitest, project });
+    const installed = registered[MATCHER_COMMAND];
+    assert.equal(typeof installed, 'function');
+    vitest.config.reporters[0].onTestRunStart();
+    assert.equal(registered[MATCHER_COMMAND], installed, 'installed once');
+    // A changed page: Vitest's own matcher decides.
+    assert.deepEqual(await installed(ctx, 'card-light', 'card', {}), { pass: false });
+    assert.equal(vitestCalls.length, 1);
+    // Without the option nothing is registered.
+    const bare = { ...server, commands: {}, [Symbol.for('x')]: 1 };
+    bare.registerCommand = (name, command) => (bare.commands[name] = command);
+    screenshotReferences().configureVitest({
+      vitest: { config: { reporters: [] } },
+      project: { config: { root, browser: { enabled: true } }, browser: bare },
+    });
+    assert.deepEqual(bare.commands, {});
   });
 });
 

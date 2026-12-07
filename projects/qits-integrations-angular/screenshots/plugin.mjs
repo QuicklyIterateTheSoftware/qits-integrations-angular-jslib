@@ -14,10 +14,15 @@
  * test (`qitsOutcomes`, ticket qits-2003) go into the same manifest. `qitsColorScheme` (ticket
  * qits-2083) emulates `prefers-color-scheme` for `freezeScreenshots({ colorSchemes })`, and
  * `qitsOfflineOptOut` (ticket qits-2151) takes a spec's `offlineShotsNotTaken()`.
+ *
+ * With the `refs` option (ticket qits-3418) a reference may be in the working tree only as its hash,
+ * `<refs>/<path of the reference>.ref` (`sha256:<hex> <bytes>`, written by `qits artifacts baselines
+ * push`), so a run needs no download of the baselines first. See {@link matchByHash}.
  */
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { platform } from 'node:os';
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
 import {
   DEFAULT_RECORD,
   DEFAULT_SCREENSHOT_DIRECTORY,
@@ -84,6 +89,160 @@ export async function emulateColorScheme(context, scheme) {
 }
 
 const WRAPPED = Symbol.for('qits.screenshotReferences.wrapped');
+const HASHED = Symbol.for('qits.screenshotReferences.hashed');
+
+/** Vitest's browser command behind `toMatchScreenshot`, and the one it captures with. */
+export const MATCHER_COMMAND = '__vitest_screenshotMatcher';
+const CAPTURE_COMMAND = '__vitest_takeScreenshot';
+
+/** Vitest's own defaults for a capture (`@vitest/browser`, `defaultOptions`). */
+const DEFAULT_MATCHER_OPTIONS = {
+  comparatorName: 'pixelmatch',
+  screenshotOptions: {
+    animations: 'disabled',
+    caret: 'hide',
+    fullPage: false,
+    maskColor: '#ff00ff',
+    omitBackground: false,
+    scale: 'device',
+  },
+  screenshotDirectory: DEFAULT_SCREENSHOT_DIRECTORY,
+};
+
+const isPlainObject = (value) =>
+  value !== null &&
+  typeof value === 'object' &&
+  [Object.prototype, null].includes(Object.getPrototypeOf(value));
+
+/** Vitest's `deepMerge`: plain objects merge key by key, everything else replaces. */
+function deepMerge(target, ...sources) {
+  for (const source of sources) {
+    if (!isPlainObject(source)) continue;
+    for (const [key, value] of Object.entries(source)) {
+      if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
+      if (isPlainObject(value))
+        target[key] = deepMerge(isPlainObject(target[key]) ? target[key] : {}, value);
+      else target[key] = value;
+    }
+  }
+  return target;
+}
+
+/** Vitest's `sanitize` of a screenshot name (`@vitest/browser`). */
+function sanitize(input, keepPaths) {
+  if (!keepPaths) {
+    return input
+      .replace(/\s+/g, '-')
+      .replace(/[^\w-]+/g, '')
+      .replace(/-{2,}/g, '-');
+  }
+  return input
+    .split('/')
+    .map((part) => sanitize(part, false))
+    .join('/');
+}
+
+/** A `.ref` file's content, `sha256:<hex> <bytes>`, or `null` when it is not one. */
+function readRef(path) {
+  let text;
+  try {
+    text = readFileSync(path, 'utf8');
+  } catch {
+    return null;
+  }
+  const match = /^sha256:([0-9a-f]{64}) (\d+)\s*$/.exec(text);
+  return match ? { sha256: match[1], size: Number(match[2]) } : null;
+}
+
+/**
+ * The hash fast path of `toMatchScreenshot` (ticket qits-3418), for a reference that is in the
+ * working tree only as its `.ref`. Vitest's matcher needs the old image: it reads the reference
+ * file and, when the first capture is byte-identical to it, passes with that one capture. Without
+ * the file it captures until two captures agree, and writes the second. This does what Vitest does
+ * with the file, from the hash: one capture with the options Vitest would use; when its SHA-256 and
+ * size are the ones the `.ref` names, those are the reference's bytes, so it writes them as the
+ * reference file and passes, as Vitest's byte-identical match does. Anything else returns `null`
+ * and Vitest's own matcher runs as if this did not exist: a reference file already there, no
+ * `.ref`, another comparator, or a capture with other bytes (a changed page, which Vitest then
+ * captures and compares or writes as always). So the fast path never passes a shot Vitest would not
+ * pass, and a missed fast path costs one capture.
+ */
+export async function matchByHash(context, name, testName, options, refs) {
+  const project = context?.project;
+  const testPath = context?.testPath;
+  if (!project || !testPath || typeof context.triggerCommand !== 'function') return null;
+  const config = project.config;
+  const resolved = deepMerge(
+    {},
+    DEFAULT_MATCHER_OPTIONS,
+    config.browser?.expect?.toMatchScreenshot ?? {},
+    options ?? {},
+  );
+  if (resolved.comparatorName !== 'pixelmatch') return null;
+  const resolveScreenshotPath = resolved.resolveScreenshotPath ?? vitestDefault;
+  const root = project.serializedConfig?.root ?? config.root;
+  const fromName = extname(name);
+  // Vitest takes only PNG: a name's own extension is used when it is `.png`, else `png`.
+  const extension = 'png';
+  const path = resolveScreenshotPath({
+    arg: sanitize(
+      relative('/', join('/', fromName.endsWith(extension) ? basename(name, fromName) : name)),
+      true,
+    ),
+    ext: `.${extension}`,
+    platform: platform(),
+    root,
+    screenshotDirectory:
+      config.browser?.expect?.toMatchScreenshot?.screenshotDirectory ??
+      DEFAULT_SCREENSHOT_DIRECTORY,
+    attachmentsDir: config.attachmentsDir ? relative(root, config.attachmentsDir) : undefined,
+    testFileDirectory: relative(root, dirname(testPath)),
+    testFileName: basename(testPath),
+    testName: sanitize(testName ?? '', false),
+    browserName: config.browser?.name,
+    project,
+  });
+  if (existsSync(path)) return null;
+  const ref = readRef(join(root, refs, `${toPosix(relative(root, path))}.ref`));
+  if (ref === null) return null;
+  const { buffer } = await context.triggerCommand(
+    CAPTURE_COMMAND,
+    `${Date.now()}-${basename(path)}`,
+    {
+      ...resolved.screenshotOptions,
+      save: false,
+      element: options?.element,
+      target: options?.target,
+    },
+  );
+  const bytes = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer ?? []);
+  if (
+    bytes.length !== ref.size ||
+    createHash('sha256').update(bytes).digest('hex') !== ref.sha256
+  ) {
+    return null;
+  }
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, bytes);
+  return { pass: true, outcome: 'matched-immediately' };
+}
+
+/**
+ * Puts {@link matchByHash} in front of Vitest's matcher on one project's browser server, once. The
+ * project's own commands come before the ones every project shares, where Vitest keeps its matcher.
+ */
+function hashMatcherOn(project, refs) {
+  const server = project?.browser;
+  if (!server || typeof server.registerCommand !== 'function' || server[HASHED]) return;
+  const vitestMatcher =
+    server.commands?.[MATCHER_COMMAND] ?? server.parent?.commands?.[MATCHER_COMMAND];
+  if (typeof vitestMatcher !== 'function') return;
+  server[HASHED] = true;
+  server.registerCommand(MATCHER_COMMAND, async (context, name, testName, options) => {
+    const matched = await matchByHash(context, name, testName, options, refs);
+    return matched ?? vitestMatcher(context, name, testName, options);
+  });
+}
 
 /** A file passed when every test in it ran and passed: a skip or a failure leaves names unseen. */
 function complete(testModule) {
@@ -150,17 +309,20 @@ export function completeForFreezes(testModule, { filtered = false } = {}) {
 }
 
 /**
- * @param {{ record?: string,
+ * @param {{ record?: string, refs?: string,
  *   freezes?: boolean | { dir?: string, routeSpecs?: RegExp, routes?: string } }} [options]
  *   `record`: the file to write, relative to the project root (default
  *   `node_modules/.cache/@qits/angular/screenshot-references.json`). `freezes`: write the screenshot
  *   freezes too, to `dir` (default `src/testing/browser/freezes`), naming the route for the specs
  *   `routeSpecs` matches (default the page and layout specs under `src/app/routes/`,
  *   `DEFAULT_ROUTE_SPECS`); `routes` is the routes directory the manifest's declared outcomes are
- *   scoped by (default `src/app/routes`).
+ *   scoped by (default `src/app/routes`). `refs`: the directory, relative to the root, with a
+ *   `<path>.ref` per reference kept out of git (ticket qits-3418, such as `.baselines`); a reference
+ *   that is there only as its `.ref` is then matched by hash ({@link matchByHash}).
  */
 export function screenshotReferences(options = {}) {
   const recordOption = options.record ?? DEFAULT_RECORD;
+  const refs = options.refs;
   const freezeOptions =
     options.freezes === true ? {} : options.freezes ? options.freezes : undefined;
   let freezes;
@@ -198,6 +360,7 @@ export function screenshotReferences(options = {}) {
 
   const reporter = {
     onTestRunStart(specifications = []) {
+      if (refs) for (const project of vitestInstance?.projects ?? []) hashMatcherOn(project, refs);
       seen.clear();
       freezes?.start();
       narrowed = new Set();
@@ -266,6 +429,7 @@ export function screenshotReferences(options = {}) {
       if (!browser?.enabled) return;
       root ??= project.config.root;
       vitestInstance ??= vitest;
+      if (refs) hashMatcherOn(project, refs);
       screenshotDirectory = browser.screenshotDirectory ?? DEFAULT_SCREENSHOT_DIRECTORY;
 
       browser.expect ??= {};

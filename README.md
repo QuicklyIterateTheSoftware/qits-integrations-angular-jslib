@@ -1713,6 +1713,20 @@ test may own it, and `--verbose` says how many (`2 skipped test(s) may own 3 ref
 orphans and exits 0: the job that runs it prunes them next. The command understands Vitest's
 default reference layout only.
 
+**References kept out of git (qits-3418).** An app that keeps its baselines in the platform's blob
+store has, in git, only one `<refs>/<path>.ref` per reference (`sha256:<hex> <bytes>`, written by
+`qits artifacts baselines push`), and no files until someone downloads them. Two options let a run
+work from those hashes alone, so CI downloads nothing:
+
+- `screenshotReferences({ refs: '.baselines' })`: when a reference file is missing but its `.ref`
+  is there, `toMatchScreenshot` takes one capture with the options Vitest would use. When its
+  SHA-256 and size are the ones the `.ref` names, it writes the capture as the reference file and
+  passes, as Vitest does for a byte-identical capture. Any other capture goes to Vitest's own
+  matcher, unchanged. This needs Vitest 5, which writes a reference as the browser captured it;
+  Vitest 4 re-encodes it, so there the fast path never matches and only costs one capture.
+- `qits-angular screenshots --check | --prune --refs .baselines`: a `.ref` counts as a reference
+  even without its file, by the rules above, and `--prune` deletes an orphan's `.ref` with its file.
+
 ## Screenshots frozen as HTML: `freezeScreenshots()` and the `freezes` option
 
 A PNG cannot be searched, followed or inspected. With freezes on, every **passing**

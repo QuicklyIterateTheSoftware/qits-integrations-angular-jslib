@@ -5,6 +5,8 @@
  * - `--check` lists them and exits 1. In an update run (`UPDATE_SNAPSHOT` set, as Vitest reads it)
  *   it only lists them: that run's job prunes them next.
  * - `--prune` deletes them. Only the platform's screenshot baselines job runs it.
+ * - `--refs <dir>` (ticket qits-3418): references kept out of git as `<dir>/<path>.ref` count too,
+ *   so the job finds and deletes orphans without downloading the baselines first.
  *
  * `--check` also holds the app's `outcomes()` declarations against the freeze manifest (ticket
  * qits-2003, `outcomes.mjs`), and every checked route against the declared exits (ticket qits-2049):
@@ -71,6 +73,11 @@ offlineShotsNotTaken({ reason, network?, operations? }).
   --prune              Delete the orphans (the screenshot baselines job does this).
   --root <dir>         The project root (default: the current directory).
   --record <file>      The record (default: ${DEFAULT_RECORD}).
+  --refs <dir>         The directory holding a <path>.ref per reference kept
+                       out of git (qits artifacts baselines push), such as
+                       .baselines. Each counts as a reference even when its
+                       file is not there, and --prune deletes an orphan's
+                       .ref with its file.
   --freezes <dir>      The freeze directory holding manifest.json
                        (default: ${DEFAULT_FREEZE_DIRECTORY}).
   --routes <dir>       The routes directory the outcomes are scoped by
@@ -104,6 +111,7 @@ export function screenshots(args, io = {}) {
   let mode;
   let root = io.cwd ?? process.cwd();
   let record = DEFAULT_RECORD;
+  let refs;
   let freezes = DEFAULT_FREEZE_DIRECTORY;
   let routes = DEFAULT_ROUTES;
   let enforceOutcomes = false;
@@ -118,6 +126,7 @@ export function screenshots(args, io = {}) {
       mode = arg;
     } else if (arg === '--root' && i + 1 < args.length) root = resolve(root, args[++i]);
     else if (arg === '--record' && i + 1 < args.length) record = args[++i];
+    else if (arg === '--refs' && i + 1 < args.length) refs = args[++i];
     else if (arg === '--freezes' && i + 1 < args.length) freezes = args[++i];
     else if (arg === '--routes' && i + 1 < args.length) routes = args[++i];
     else if (arg === '--enforce-outcomes') enforceOutcomes = true;
@@ -135,7 +144,7 @@ export function screenshots(args, io = {}) {
     return 2;
   }
 
-  const orphanCode = checkOrphans({ mode, root, record, verbose, env, out, err });
+  const orphanCode = checkOrphans({ mode, root, record, refs, verbose, env, out, err });
   if (mode === '--prune') return orphanCode;
   const outcomeCode = checkOutcomes({ root, freezes, routes, enforceOutcomes, env, out, err });
   const schemeCode = checkColorSchemes({ root, freezes, env, out, err });
@@ -226,8 +235,8 @@ function checkColorSchemes({ root, freezes, env, out, err }) {
   return 1;
 }
 
-function checkOrphans({ mode, root, record, verbose, env, out, err }) {
-  const { orphans, unchecked, recordProblem } = findOrphans({ root, record });
+function checkOrphans({ mode, root, record, refs, verbose, env, out, err }) {
+  const { orphans, unchecked, recordProblem } = findOrphans({ root, record, refs });
 
   if (recordProblem) {
     out(
@@ -247,7 +256,7 @@ function checkOrphans({ mode, root, record, verbose, env, out, err }) {
   }
 
   if (mode === '--prune') {
-    pruneOrphans(root, orphans);
+    pruneOrphans(root, orphans, { refs });
     out(`qits-angular screenshots: deleted ${orphans.length} reference(s) no test uses:`);
     for (const orphan of orphans) out(`  ${orphan.path} (${REASON[orphan.reason](orphan)})`);
     return 0;

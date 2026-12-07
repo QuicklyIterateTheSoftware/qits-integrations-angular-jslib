@@ -13,6 +13,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { createHash } from 'node:crypto';
 import { platform } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { strict as assert } from 'node:assert';
@@ -131,6 +132,93 @@ describe('screenshotReferences in a Vitest browser run', { timeout: 180_000 }, (
     assert.equal(unchecked[0].spec, SPEC);
   });
 });
+
+// qits-3418: references kept out of git as `.baselines/<path>.ref`, matched by hash. A second app
+// with the same spec and `screenshotReferences({ refs: '.baselines' })`.
+const hashed = mkdtempSync(join(process.cwd(), 'tmp', 'screenshots-hashed-'));
+after(() => rmSync(hashed, { recursive: true, force: true }));
+writeFileSync(
+  join(hashed, 'vitest.config.mjs'),
+  readFileSync(join(root, 'vitest.config.mjs'), 'utf8').replace(
+    'screenshotReferences()',
+    "screenshotReferences({ refs: '.baselines' })",
+  ),
+);
+mkdirSync(join(hashed, dirname(SPEC)), { recursive: true });
+copyFileSync(join(root, SPEC), join(hashed, SPEC));
+
+describe(
+  'references matched by hash in a Vitest browser run (qits-3418)',
+  { timeout: 180_000 },
+  () => {
+    const names = ['box-blue', 'box-red', 'menu/open'];
+    const runIn = async (update) => {
+      const vitest = await startVitest('test', [], {
+        root: hashed,
+        watch: false,
+        update,
+        reporters: ['dot'],
+      });
+      const passed = vitest.state.getCountOfFailedTests() === 0 && !process.exitCode;
+      await vitest.close();
+      process.exitCode = 0;
+      return passed;
+    };
+    const sha = (bytes) => createHash('sha256').update(bytes).digest('hex');
+    /** Replaces every reference file with its `.ref`, as a checkout holds them. */
+    const toRefs = (bytesOf = (bytes) => bytes) => {
+      for (const name of names) {
+        const bytes = bytesOf(readFileSync(join(hashed, shot(name))), name);
+        const ref = join(hashed, '.baselines', `${shot(name)}.ref`);
+        mkdirSync(dirname(ref), { recursive: true });
+        writeFileSync(ref, `sha256:${sha(bytes)} ${bytes.length}\n`);
+        rmSync(join(hashed, shot(name)));
+      }
+    };
+    let rendered;
+
+    before(async () => {
+      assert.ok(await runIn(true), 'the update run passes');
+      rendered = Object.fromEntries(
+        names.map((name) => [name, readFileSync(join(hashed, shot(name)))]),
+      );
+    });
+
+    // Vitest 5 writes a new reference as the browser captured it, so a later capture of the same page
+    // has the bytes its `.ref` names and the hash fast path passes it. Vitest 4 writes it re-encoded
+    // (decoded, then encoded again by its PNG codec), so a capture never has those bytes: there the
+    // fast path always misses, and the shot goes to Vitest's own matcher, which writes it again.
+    const vitestMajor = Number(
+      JSON.parse(
+        readFileSync(join(hashed, '..', '..', 'node_modules/vitest/package.json'), 'utf8'),
+      ).version.split('.')[0],
+    );
+
+    it('passes a run with only the .ref files, and writes the referenced bytes', async () => {
+      toRefs();
+      if (vitestMajor >= 5) {
+        assert.ok(await runIn(false), 'every shot matched its hash, without a reference file');
+      } else {
+        assert.ok(await runIn(true), 'Vitest 4: its own matcher renders each shot again');
+      }
+      for (const name of names) {
+        assert.deepEqual(readFileSync(join(hashed, shot(name))), rendered[name], name);
+      }
+      const written = JSON.parse(readFileSync(join(hashed, DEFAULT_RECORD), 'utf8'));
+      assert.deepEqual(written.specs[SPEC].references, names.map(shot).sort());
+    });
+
+    it('leaves a shot whose bytes differ from its .ref to Vitest, which renders it anew', async () => {
+      toRefs((bytes, name) => (name === 'box-red' ? Buffer.from('another image') : bytes));
+      // A compare run fails on it: no reference file, and the capture is not what the .ref names.
+      assert.equal(await runIn(false), false);
+      rmSync(join(hashed, shot('box-red')), { force: true });
+      // An update run writes the fresh rendering, whose hash then differs from the .ref.
+      assert.ok(await runIn(true));
+      assert.deepEqual(readFileSync(join(hashed, shot('box-red'))), rendered['box-red']);
+    });
+  },
+);
 
 /**
  * The Vitest config of a throwaway app with freezes on: `@qits/angular` points at `src/qits-angular.ts`

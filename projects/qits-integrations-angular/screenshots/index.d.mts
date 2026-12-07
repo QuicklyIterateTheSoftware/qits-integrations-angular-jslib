@@ -7,6 +7,13 @@ export interface ScreenshotReferencesOptions {
    */
   record?: string;
   /**
+   * The directory, relative to the root, holding a `<path>.ref` per reference kept out of git
+   * (`qits artifacts baselines push`, ticket qits-3418), such as `.baselines`. A reference that is
+   * there only as its `.ref` is matched by hash: one capture, written as the reference when its
+   * bytes are the ones the `.ref` names; any other capture is left to Vitest's own matcher.
+   */
+  refs?: string;
+  /**
    * Also write the screenshot freezes (ticket qits-1947): every passing `toMatchScreenshot` as
    * HTML, sent by `freezeScreenshots()` from `@qits/angular/testing/browser` (call it in the setup
    * file). `true` takes the defaults.
@@ -389,13 +396,17 @@ export interface Orphan {
   reason: 'spec-gone' | 'no-spec' | 'unused' | 'unschemed';
 }
 
-export declare function findOrphans(options: { root: string; record: string }): {
+export declare function findOrphans(options: { root: string; record: string; refs?: string }): {
   orphans: Orphan[];
   unchecked: { spec: string; why: string }[];
   recordProblem: string | null;
 };
 
-export declare function pruneOrphans(root: string, orphans: Orphan[]): void;
+export declare function pruneOrphans(
+  root: string,
+  orphans: Orphan[],
+  options?: { refs?: string },
+): void;
 
 export declare const DEFAULT_RECORD: string;
 
