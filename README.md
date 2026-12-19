@@ -51,7 +51,7 @@ published to npmjs.org, so a consumer routes the `@qits` scope — and, ideally,
 through the platform. One committed `.npmrc` carries the routing:
 
 ```ini
-registry=https://mirror.qits.wohlben.eu/npm/npmjs/        # pull-through cache of npmjs
+registry=https://registry.qits.wohlben.eu/artifacts/npm/npmjs/        # pull-through cache of npmjs
 @qits:registry=https://registry.qits.wohlben.eu/artifacts/npm/npm/
 ```
 
@@ -64,7 +64,7 @@ platform's — the same addresses from a workstation, from `qits-net`, from anyw
 separate in-network alias any more. qits-ci's own pipelines derive the identical pair from
 `QITS_DOMAIN`; a consumer repo's committed file only has to carry the same two lines. Both hosts
 answer 401 anonymously — put a bearer or the commissioned client pair's Basic credential in
-`~/.npmrc`, keyed by the scheme-less URL (`//mirror.qits.wohlben.eu/npm/npmjs/:_authToken=...` and
+`~/.npmrc`, keyed by the scheme-less URL (`//registry.qits.wohlben.eu/artifacts/npm/npmjs/:_authToken=...` and
 the hosted equivalent) — see the qits-artifacts-service README for the posture.
 
 The tarball ships **prebuilt** (the ng-packagr output), so an install runs no build: no `prepare`
