@@ -79,7 +79,7 @@ More entry points (the package's own), all documented in the repository README:
   `qits-angular pwa --write` writes the web manifest from the theme tokens, and
   `qits-angular pwa --check --dist <dir>` fails a build that does not install or start offline.
 - `@qits/angular/eslint`: lint rules (`client-only-in-stores`, `store-has-pact`, `pact-names`, the route rules,
-  `page-has-screenshots`, `page-screenshots-through-routes`, `page-screenshot-whole-page`, `screenshot-kind`, `route-paths`, which generates `src/app/route-paths.ts`, and `theme-colors`, off until an app turns it on) as
+  `page-has-screenshots`, `page-screenshots-through-routes`, `page-screenshot-whole-page`, `screenshot-kind`, `toggle-has-state`, `route-paths`, which generates `src/app/route-paths.ts`, and `theme-colors`, off until an app turns it on) as
   a flat-config plugin: `export default [...yourConfig, ...qits.configs.recommended];`
 
 The rest of the consumer contract — the backend endpoints, the capture and state-snapshot APIs,

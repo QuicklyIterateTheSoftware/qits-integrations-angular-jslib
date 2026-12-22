@@ -29,6 +29,7 @@ import routePaths from './rules/route-paths.mjs';
 import screenshotKind from './rules/screenshot-kind.mjs';
 import storeHasPact from './rules/store-has-pact.mjs';
 import themeColors from './rules/theme-colors.mjs';
+import toggleHasState from './rules/toggle-has-state.mjs';
 
 const plugin = {
   meta: { name: '@qits/angular/eslint' },
@@ -47,6 +48,7 @@ const plugin = {
     'navigation-through-outcomes': navigationThroughOutcomes,
     'browser-spec-data-from-golden-masters': browserSpecDataFromGoldenMasters,
     'screenshot-kind': screenshotKind,
+    'toggle-has-state': toggleHasState,
     // Off in recommended: an app turns it on once its theme has the semantic tokens.
     'theme-colors': themeColors,
     // Off in recommended: an app turns it on with a `files` glob for each route that has moved to
@@ -89,6 +91,8 @@ plugin.configs.recommended = [
       'qits/browser-spec-data-from-golden-masters': 'error',
       // warn until a consumer categorises its existing shots (qits-2047 turns it to error there)
       'qits/screenshot-kind': 'warn',
+      // warn until the apps' toggles say their state (qits-4751 turns it to error in the app)
+      'qits/toggle-has-state': 'warn',
     },
   },
 ];

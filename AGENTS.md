@@ -406,6 +406,8 @@ viewportSpecs, colorSchemes })`, all off by default so a bump changes nothing un
   name), or a call to a function of the same file whose every return is one (arguments not read).
   Anything else is reported once, on the subject. It stays `warn` until qits-landing-app fixes its
   crops, in its own ticket, and turns it to `error` there.
+  `toggle-has-state` (ticket qits-4751) is the fourth `warn` rule: an element whose click flips a
+  signal of its class (`flips`, one method deep) says its state in an `aria-*` attribute.
   `theme-colors` (ticket qits-2084) is registered but **not** in `recommended` (an app turns it on;
   every unthemed app would be red otherwise, the qits-2010 rule below). It reads templates the way
   `navigation-through-outcomes` does (an inline `template` with each `${}` filled with `_` of the

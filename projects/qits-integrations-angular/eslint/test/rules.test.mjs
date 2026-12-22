@@ -2471,6 +2471,7 @@ describe('navigation-through-outcomes, screenshot-kind and page-screenshot-whole
     const levels = qits.configs.recommended[0].rules;
     assert.equal(levels['qits/navigation-through-outcomes'], 'warn');
     assert.equal(levels['qits/screenshot-kind'], 'warn');
+    assert.equal(levels['qits/toggle-has-state'], 'warn');
     assert.equal(levels['qits/page-screenshot-whole-page'], 'warn');
     assert.deepEqual(
       Object.keys(levels).filter((r) => levels[r] === 'warn'),
@@ -2478,6 +2479,7 @@ describe('navigation-through-outcomes, screenshot-kind and page-screenshot-whole
         'qits/page-screenshot-whole-page',
         'qits/navigation-through-outcomes',
         'qits/screenshot-kind',
+        'qits/toggle-has-state',
       ],
     );
   });
