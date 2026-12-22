@@ -314,12 +314,12 @@ export function guardGoldenMasters(options: GoldenMasterGuardOptions = {}): () =
 
   proto.flush = function (this: TestRequest, body, opts = {}) {
     if (when()) checkAnswer(this, body, opts.status);
-    noteRoute(body, opts.status);
+    noteRoute(body, opts.status, this);
     return flush.call(this, body, opts);
   };
   proto.event = function (this: TestRequest, sent: HttpEvent<unknown>) {
     if (when()) checkEvent(this, sent);
-    if (sent.type === HttpEventType.Response) noteRoute(sent.body, sent.status);
+    if (sent.type === HttpEventType.Response) noteRoute(sent.body, sent.status, this);
     return event.call(this, sent);
   };
 
@@ -384,7 +384,7 @@ function runningFile(): string | undefined {
  * body (a 204), a body that is not a recording, a source that does not name provider, state and
  * operation, or a TestBed without a router that has matched a route.
  */
-function noteRoute(body: unknown, status: number | undefined): void {
+function noteRoute(body: unknown, status: number | undefined, answered?: TestRequest): void {
   if (status !== undefined && (status < 200 || status >= 300)) return;
   const source =
     typeof body === 'string'
@@ -400,7 +400,10 @@ function noteRoute(body: unknown, status: number | undefined): void {
     state: source.state,
     operationId: source.operationId,
   };
-  testRecords.set(testRecordKey(shown), shown);
+  const key = testRecordKey(shown);
+  const paths = new Set(testRecords.get(key)?.paths);
+  if (answered?.request.method === 'GET') paths.add(pathOf(answered.request.url));
+  testRecords.set(key, paths.size ? { ...shown, paths: [...paths].sort() } : shown);
   const route = currentRoute();
   if (!route) return;
   const record: RouteRecord = {
@@ -422,7 +425,16 @@ export interface TestRecord {
   readonly provider: string;
   readonly state: string;
   readonly operationId: string;
+  /**
+   * The paths of the GET requests it answered, sorted, without origin and query (a query may hold a
+   * time, which would differ on every run). They tell two recordings of one operation apart: which
+   * answered project 1, which project 2 (ticket qits-4747). Absent when it answered none.
+   */
+  readonly paths?: readonly string[];
 }
+
+/** The path of a request's URL, without origin and query. */
+const pathOf = (url: string) => new URL(url, 'http://localhost').pathname;
 
 const testRecords = new Map<string, TestRecord>();
 

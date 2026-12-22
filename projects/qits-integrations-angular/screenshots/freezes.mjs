@@ -108,6 +108,10 @@
  * and below which nothing renders. The flag sits on that route only, never on its `rendersNothing`
  * descendants; a route tree kept from an earlier run is judged again. Both are omitted when false.
  *
+ * Requests (ticket qits-4747): a record's `paths` are the paths of the GET requests it answered,
+ * without origin and query, so a reader can tell which of two recordings of one operation belongs to
+ * which part of the page. The key is written only when the record answered one.
+ *
  * Data marks (ticket qits-2141): pages carry the data directives' marks as attributes
  * (`data-qits-source`, `data-qits-item`, `data-qits-field`, `data-qits-derived`). Each freeze's
  * `dataMarks` is the browser side's `visibleDataMarks()`, normalised to its four fields (`derived`
@@ -585,10 +589,11 @@ export function freezeWriter({
         colorSchemeReason: reasonOf(colorSchemeReason),
         connectivity: connectivityOf(connectivity),
         route: routeSpecs.test(spec) ? (route ?? null) : null,
-        records: (records ?? []).map(({ provider, state, operationId }) => ({
+        records: (records ?? []).map(({ provider, state, operationId, paths }) => ({
           provider,
           state,
           operationId,
+          ...(paths?.length ? { paths: [...paths] } : {}),
         })),
         triggers: [...new Set(triggers ?? [])].sort(compare),
         dataMarks: dataMarksOf(dataMarks),

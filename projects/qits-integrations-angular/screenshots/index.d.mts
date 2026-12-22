@@ -238,7 +238,8 @@ export interface FreezeManifest {
      */
     connectivity?: FreezeConnectivity | null;
     route: string | null;
-    records: { provider: string; state: string; operationId: string }[];
+    /** The recorded answers the test showed; `paths`: the GET requests each answered (qits-4747). */
+    records: { provider: string; state: string; operationId: string; paths?: string[] }[];
     /** The `<interaction>:<outcome>` marks visible in the shot, sorted. */
     triggers: string[];
     /**

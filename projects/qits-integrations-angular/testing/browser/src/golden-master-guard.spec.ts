@@ -559,8 +559,18 @@ describe('test records', () => {
     const failed = await projects<List>('c state', 'listProjects');
     answer(failed, { status: 500, statusText: 'Server Error' });
     const records = [
-      { provider: 'qits-projects-service', state: 'a state', operationId: 'listProjects' },
-      { provider: 'qits-projects-service', state: 'b state', operationId: 'listProjects' },
+      {
+        provider: 'qits-projects-service',
+        state: 'a state',
+        operationId: 'listProjects',
+        paths: ['/api/x'],
+      },
+      {
+        provider: 'qits-projects-service',
+        state: 'b state',
+        operationId: 'listProjects',
+        paths: ['/api/x'],
+      },
     ];
     expect(currentTestRecords()).toEqual(records);
     expect(currentTestRecords()).toEqual(records); // reading does not forget them
@@ -570,10 +580,36 @@ describe('test records', () => {
     expect(currentTestRecords()).toEqual([]);
   });
 
+  it('names the paths of the GET requests each recording answered (ticket qits-4747)', async () => {
+    const get = async (url: string, state: string) => {
+      TestBed.inject(HttpClient).get(url).subscribe();
+      TestBed.inject(HttpTestingController)
+        .expectOne(url)
+        .flush(await projects<List>(state, 'listWork'));
+    };
+    await get('/api/projects/2/work?since=now', 'a state');
+    await get('/api/projects/1/work', 'a state');
+    await get('https://projects.test/api/projects/3/work', 'b state');
+    TestBed.inject(HttpClient).post('/api/projects/4/work', {}).subscribe();
+    TestBed.inject(HttpTestingController)
+      .expectOne('/api/projects/4/work')
+      .flush(await projects<List>('c state', 'listWork'));
+    expect(currentTestRecords().map(({ state, paths }) => [state, paths])).toEqual([
+      ['a state', ['/api/projects/1/work', '/api/projects/2/work']],
+      ['b state', ['/api/projects/3/work']],
+      ['c state', undefined],
+    ]);
+  });
+
   it('keeps a recorded text the test answered with (ticket qits-2058)', async () => {
     answerText(await pages('a state', 'getReadme'));
     expect(currentTestRecords()).toEqual([
-      { provider: 'qits-projects-service', state: 'a state', operationId: 'getReadme' },
+      {
+        provider: 'qits-projects-service',
+        state: 'a state',
+        operationId: 'getReadme',
+        paths: ['/api/page'],
+      },
     ]);
   });
 });

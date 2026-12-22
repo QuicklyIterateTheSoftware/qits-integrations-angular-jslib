@@ -1895,6 +1895,10 @@ The same bytes on every machine and in every test order, so a freeze is a DOM, n
   statements and `@property` stay; `@font-face` only for the families in use; `@keyframes` and
   `@starting-style` go, and so do Vitest's own sheets and sheets the page may not read.
 
+- A record in `records` names the paths of the GET requests it answered (`paths`, without origin and
+  query; qits-4747), so a reader can tell two recordings of one operation apart. No key when it
+  answered none.
+
 Gaps, on purpose:
 
 - **Cross-origin and stubbed images keep their URL** (`https://projects.test/…`, a stubbed

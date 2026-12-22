@@ -922,6 +922,34 @@ describe('screenshot freezes', () => {
     ]);
   });
 
+  it('keeps the paths a record answered, and writes no key without one (qits-4747)', () => {
+    const root = app({ [PAGE]: 'spec' });
+    const project = { config: { root, browser: { enabled: true } } };
+    const vitest = { config: { reporters: [] } };
+    screenshotReferences({ freezes: true }).configureVitest({ vitest, project });
+    const [reporter] = vitest.config.reporters;
+    reporter.onTestRunStart([]);
+    const op = { provider: 'p', state: 's', operationId: 'op' };
+    project.config.browser.commands.qitsFreeze(
+      { testPath: join(root, PAGE) },
+      {
+        name: 'list',
+        test: 't',
+        html: '<p>x</p>',
+        route: 'projects',
+        records: [
+          { ...op, paths: ['/api/projects/1/work'] },
+          { ...op, state: 'none', paths: [] },
+        ],
+      },
+    );
+    reporter.onTestRunEnd([module(root, PAGE)]);
+    assert.deepEqual(manifest(root).freezes[0].records, [
+      { ...op, paths: ['/api/projects/1/work'] },
+      { ...op, state: 'none' },
+    ]);
+  });
+
   it('names the route of the page and layout specs under the routes directory only', () => {
     const LAYOUT = 'src/app/routes/projects/[slug]/work/work.layout.browser.spec.ts';
     const PATTERN = 'src/app/patterns/list/list.page.browser.spec.ts';
