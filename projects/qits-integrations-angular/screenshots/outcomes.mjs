@@ -376,7 +376,7 @@ function shownOn(entry) {
 }
 
 /** `/` for the root route (`''`), the full path otherwise, as a gap message shows it. */
-const shownRoute = (fullPath) => (fullPath === '' ? '/' : fullPath);
+export const shownRoute = (fullPath) => (fullPath === '' ? '/' : fullPath);
 
 /**
  * The routes the reachability check holds against the declared exits (ticket qits-2049):
@@ -536,7 +536,7 @@ const sameRoute = (freezeRoute, fullPath) => (freezeRoute ?? '') === fullPath;
 
 /** What `outerHTML` escapes in an attribute value, and the numeric references, decoded. */
 const ENTITIES = { amp: '&', quot: '"', lt: '<', gt: '>', nbsp: '\u00a0' };
-const decode = (value) =>
+export const decode = (value) =>
   value.replace(/&(?:#x([0-9a-f]+)|#(\d+)|([a-z]+));/gi, (whole, hex, dec, name) =>
     hex
       ? String.fromCodePoint(parseInt(hex, 16))

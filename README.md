@@ -1242,6 +1242,23 @@ exit 1, as an orphan does. An app without a declaration reports nothing, so it m
 page and adds the flag to its `test:browser` script once its gaps are gone. An update run
 (`UPDATE_SNAPSHOT`) lists the gaps and exits 0.
 
+### Every state is shown (ticket qits-4746)
+
+Each fold, tab and toggle of a page appears open or selected in at least one of that page's
+screenshots. `--check` reads this from the frozen HTML, so nothing is declared. A control is an
+element with `aria-expanded`, `aria-selected` or `aria-pressed`, or a `<details>`.
+
+- A page's control must be shown in one of the route's own screenshots. A layout's control (a
+  header menu) must be shown once in the app.
+- Each state counts once, not every combination. The items of a list are one control.
+- Controls at the same place in the same element also count as one. Give them names to tell them
+  apart: `data-qits-state="range-24h"`. Controls with the same name count as one.
+- Each `role="tab"` counts by its label. When the tabs come from data, give them one shared name.
+- A disabled control does not count while it is closed.
+- A control without one of these attributes is not seen. Hover effects and tooltips are not checked.
+
+The gaps are report-only until the app adds `--enforce-states`.
+
 ## Pacts and golden masters: `@qits/angular/testing`
 
 For an app that consumes a qits provider (epic qits-546). The provider records its real answer for

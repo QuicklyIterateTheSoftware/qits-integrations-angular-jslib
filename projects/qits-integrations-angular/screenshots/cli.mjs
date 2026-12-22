@@ -26,6 +26,9 @@
  * true })`), `--check` fails the same way on each route missing an offline shot of its `cache`
  * resources, or a pending or conflict shot of a `queue` mutation, that no spec on it opted out of
  * (`offlineGaps()` in `freezes.mjs`).
+ *
+ * `--check` also names every fold, tab and toggle no screenshot shows open or selected (ticket
+ * qits-4746, `states.mjs`): report-only unless `--enforce-states` is given.
  */
 import { readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
@@ -33,6 +36,7 @@ import { DEFAULT_RECORD } from './record.mjs';
 import { findOrphans, pruneOrphans } from './orphans.mjs';
 import { DEFAULT_FREEZE_DIRECTORY, MANIFEST, colorSchemeGaps, offlineGaps } from './freezes.mjs';
 import { checkedRoutes, DEFAULT_ROUTES, declaredOutcomes, outcomeGaps } from './outcomes.mjs';
+import { stateGaps } from './states.mjs';
 
 export const USAGE = `Usage: qits-angular screenshots --check | --prune [options]
 
@@ -69,6 +73,12 @@ mutation on a route with no shot of its write pending in the outbox, or none
 of it refused as a conflict, unless a spec on that route opted out with
 offlineShotsNotTaken({ reason, network?, operations? }).
 
+--check also reads the frozen HTML and names each control (aria-expanded,
+aria-selected, aria-pressed, <details>) that no screenshot shows open or
+selected: a page's own controls in that route's screenshots, a layout's in any.
+data-qits-state="<name>" on a control names it. Report-only unless
+--enforce-states is given.
+
   --check              List the orphans; exit 1 if there are any.
   --prune              Delete the orphans (the screenshot baselines job does this).
   --root <dir>         The project root (default: the current directory).
@@ -83,6 +93,7 @@ offlineShotsNotTaken({ reason, network?, operations? }).
   --routes <dir>       The routes directory the outcomes are scoped by
                        (default: ${DEFAULT_ROUTES}).
   --enforce-outcomes   Exit 1 on an outcome gap too.
+  --enforce-states     Exit 1 on a control never shown open too.
   --verbose            Also list the specs that were not judged, and why.
 `;
 
@@ -115,6 +126,7 @@ export function screenshots(args, io = {}) {
   let freezes = DEFAULT_FREEZE_DIRECTORY;
   let routes = DEFAULT_ROUTES;
   let enforceOutcomes = false;
+  let enforceStates = false;
   let verbose = false;
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
@@ -130,6 +142,7 @@ export function screenshots(args, io = {}) {
     else if (arg === '--freezes' && i + 1 < args.length) freezes = args[++i];
     else if (arg === '--routes' && i + 1 < args.length) routes = args[++i];
     else if (arg === '--enforce-outcomes') enforceOutcomes = true;
+    else if (arg === '--enforce-states') enforceStates = true;
     else if (arg === '--verbose') verbose = true;
     else if (arg === '--help' || arg === '-h') {
       out(USAGE);
@@ -149,7 +162,42 @@ export function screenshots(args, io = {}) {
   const outcomeCode = checkOutcomes({ root, freezes, routes, enforceOutcomes, env, out, err });
   const schemeCode = checkColorSchemes({ root, freezes, env, out, err });
   const offlineCode = checkOffline({ root, freezes, env, out, err });
-  return Math.max(orphanCode, outcomeCode, schemeCode, offlineCode);
+  const stateCode = checkStates({ root, freezes, routes, enforceStates, env, out, err });
+  return Math.max(orphanCode, outcomeCode, schemeCode, offlineCode, stateCode);
+}
+
+/**
+ * The controls no screenshot shows open or selected (ticket qits-4746), on stderr; nothing at all
+ * without a manifest. Exit 1 only with `--enforce-states`, and never in an update run.
+ */
+function checkStates({ root, freezes, routes, enforceStates, env, out, err }) {
+  const freezesDir = resolve(root, freezes);
+  let manifest;
+  try {
+    manifest = JSON.parse(readFileSync(join(freezesDir, MANIFEST), 'utf8'));
+  } catch {
+    return 0;
+  }
+  const gaps = stateGaps({ manifest, freezesDir, routes });
+  if (gaps.length === 0) {
+    out('qits-angular screenshots: every fold, tab and toggle is shown open or selected.');
+    return 0;
+  }
+  const lines = gaps.map((gap) => `  ${gap}`);
+  const heading = `qits-angular screenshots: ${gaps.length} state(s) no screenshot shows`;
+  if (isUpdateRun(env)) {
+    out(
+      [
+        `${heading}:`,
+        ...lines,
+        'This is an update run (UPDATE_SNAPSHOT): the gaps are listed only.',
+      ].join('\n'),
+    );
+    return 0;
+  }
+  const mode = enforceStates ? '' : ', report-only (they fail the check with --enforce-states)';
+  err([`${heading}${mode}:`, ...lines].join('\n'));
+  return enforceStates ? 1 : 0;
 }
 
 /**

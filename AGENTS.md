@@ -505,6 +505,9 @@ viewportSpecs, colorSchemes })`, all off by default so a bump changes nothing un
   `--enforce-outcomes`; an app with no declaration prints nothing; an update run only lists them.
   `--freezes <dir>` names the manifest's directory. The root page's route `''` also takes `null`,
   since `currentRoutePattern()` reports the empty route as `null`.
+  States (ticket qits-4746): `states.mjs` `stateGaps()` reads the controls from the frozen HTML
+  (`frozenControls()`). A control's key is its element path below the routed host (the element after
+  the innermost `<router-outlet>`), or `data-qits-state`. **Report-only** unless `--enforce-states`.
   Colour schemes (ticket qits-2083): `freezeScreenshots({ colorSchemes, themeAttribute })` takes
   every shot of every spec (no spec filter) at each width once per scheme, LIGHT then DARK: the
   fourth command, `qitsColorScheme` (`FREEZE_COLOR_SCHEME_COMMAND` in both halves), calls

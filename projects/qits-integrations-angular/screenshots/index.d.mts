@@ -336,6 +336,18 @@ export declare function outcomeGaps(input: {
 }): string[];
 
 /**
+ * The controls no screenshot shows open or selected (ticket qits-4746), one message each, as
+ * `qits-angular screenshots --check` names them: a page's own in the route's screenshots, a
+ * layout's in any. `freezesDir` holds the manifest and the frozen HTML; `routes` is the routes
+ * directory (default `src/app/routes`).
+ */
+export declare function stateGaps(input: {
+  manifest?: FreezeManifest;
+  freezesDir: string;
+  routes?: string;
+}): string[];
+
+/**
  * The full paths of the forwards in `manifest.routes` (ticket qits-2076): routes that render a
  * component (not `rendersNothing`, no string `redirectTo`, `path` not `**`), whose declared entries
  * for exactly their full path (any `global`; `route: null` never counts) exist and are all `exit()`s

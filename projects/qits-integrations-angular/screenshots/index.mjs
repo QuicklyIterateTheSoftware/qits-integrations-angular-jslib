@@ -45,3 +45,4 @@ export {
   pageRoutes,
 } from './outcomes.mjs';
 export { DEFAULT_RECORD, readRecord } from './record.mjs';
+export { stateGaps } from './states.mjs';
