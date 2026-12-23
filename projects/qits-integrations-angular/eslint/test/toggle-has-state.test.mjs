@@ -19,7 +19,8 @@ const filename = join(app, 'panel.ts');
 const code = (template, body = '') =>
   `@Component({ template: \`${template}\` })\nexport class Panel {\n  open = signal(false);\n  ${body}\n}`;
 const TOGGLE = 'toggle() { this.open.set(!this.open()); }';
-const at = (line, column) => [{ messageId: 'silent', line, column }];
+const at = (line, column, messageId = 'silent') => [{ messageId, line, column }];
+const FORM = '@if (open()) {\n<form></form>\n} @else {\n<button (click)="show()">Edit</button>\n}';
 
 new RuleTester({ languageOptions: { parser: tseslint.parser } }).run(
   'toggle-has-state',
@@ -30,9 +31,30 @@ new RuleTester({ languageOptions: { parser: tseslint.parser } }).run(
       code('<button [attr.aria-expanded]="open()" (click)="open.set(!open())">More</button>'),
       code('<button [attr.aria-pressed]="open()" (click)="toggle()">Wrap</button>', TOGGLE),
       code('<button [aria-expanded]="open()" (click)="toggle()">More</button>', TOGGLE),
-      // Only opens, or only closes.
+      // Writes a signal that shows and hides nothing here; only closes.
       code('<button (click)="open.set(true)">Edit</button>'),
       code('<button (click)="show()">Edit</button>', 'show() { this.open.set(true); }'),
+      code('@if (open()) {<button (click)="open.set(false)">Close</button>}'),
+      code(
+        '@if (open()) {<button (click)="hide()">Close</button>}',
+        'hide() { this.open.set(null); }',
+      ),
+      // Opens, and says so: on itself, on the control it chooses for, or by an outcome.
+      code(
+        '<button [attr.aria-expanded]="open()" (click)="open.set(true)">Edit</button>@if (open()) {<p></p>}',
+      ),
+      code(
+        '<b role="tab" [attr.aria-selected]="open()" (click)="open.set(true)"></b><a (click)="open.set(true)">Go</a>@if (open()) {<p></p>}',
+      ),
+      code(FORM, 'show() { this.open.set(true); this.editing.opened.reach(); }'),
+      // Says how far a write is.
+      code(FORM, 'async show() { this.open.set(true); await this.save(); this.open.set(false); }'),
+      // State held elsewhere: said on the element or on its row; a read or a write that is no toggle.
+      code('<button [attr.aria-pressed]="on()" (click)="store.toggleRow(1)">More</button>'),
+      code('<li [attr.aria-expanded]="on()"><button (click)="toggled.emit()">More</button></li>'),
+      code('<button (click)="toggle.reload()">Again</button>'),
+      code('<button (click)="run()">Again</button>', 'run() { this.toggle.reload(); }'),
+      code('<button (click)="setQuery({ wrap: null })">Clear</button>'),
       // Negates another value than the one it writes.
       code('<button (click)="open.set(!busy())">Run</button>'),
       code('<button (click)="run()">Run</button>', 'run() { this.open.set(!this.busy()); }'),
@@ -70,6 +92,53 @@ new RuleTester({ languageOptions: { parser: tseslint.parser } }).run(
         code: code(
           '<button (click)="fold(key)">More</button>',
           'fold(key) { const next = new Set(this.open()); if (!next.delete(key)) next.add(key); this.open.set(next); }',
+        ),
+        errors: at(1, 25),
+      },
+      // Only opens.
+      { code: code(FORM, 'show() { this.open.set(true); }'), errors: at(4, 1, 'opens') },
+      {
+        code: code('<b (click)="open.set(row.id)">Edit</b>@if (open() === row.id) {<p></p>}'),
+        errors: at(1, 25, 'opens'),
+      },
+      {
+        code: code('<b (click)="open.set(1)">Edit</b>@switch (open()) { @case (1) {<p></p>} }'),
+        errors: at(1, 25, 'opens'),
+      },
+      {
+        code: code(
+          '<b (click)="open.set(1)">Edit</b>@if (shown()) {<p></p>}',
+          'shown = computed(() => this.open() !== null);',
+        ),
+        errors: at(1, 25, 'opens'),
+      },
+      // State held elsewhere: a store, the parent, the URL.
+      { code: code('<b (click)="store.toggleRow(1)">More</b>'), errors: at(1, 25) },
+      { code: code('<b (click)="toggled.emit()">More</b>'), errors: at(1, 25) },
+      { code: code('<b (click)="openChange.emit(!open())">More</b>'), errors: at(1, 25) },
+      {
+        code: code('<b (click)="setQuery({ wrap: wrap() ? null : \'on\' })">Wrap</b>'),
+        errors: at(1, 25),
+      },
+      {
+        code: code('<b (click)="fold()">More</b>', 'fold() { this.store.toggleRow(1); }'),
+        errors: at(1, 25),
+      },
+      {
+        code: code('<b (click)="fold()">More</b>', 'fold() { this.toggled.emit(); }'),
+        errors: at(1, 25),
+      },
+      {
+        code: code(
+          '<b (click)="fold()">More</b>',
+          'fold() { this.store.setOpen(!this.store.open()); }',
+        ),
+        errors: at(1, 25),
+      },
+      {
+        code: code(
+          '<b (click)="wrap()">Wrap</b>',
+          "wrap() { void this.router.navigate([], { wrap: this.on() ? null : 'on' }); }",
         ),
         errors: at(1, 25),
       },
