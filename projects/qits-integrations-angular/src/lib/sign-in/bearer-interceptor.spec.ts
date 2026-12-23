@@ -213,4 +213,16 @@ describe('qitsBearerInterceptor', () => {
     await expect(answer).rejects.toMatchObject({ status: 500 });
     expect(tokens.refreshes).toBe(0);
   });
+
+  it('sends no bearer to a public host, and does not sign in for its 401 (qits-5079)', async () => {
+    const url = 'https://a.public.qits.example:8443/x';
+    const answer = firstValueFrom(client.get(url));
+    await settle();
+    const request = http.expectOne(url);
+    expect(request.request.headers.has('authorization')).toBe(false);
+    request.flush('', { status: 401, statusText: 'Unauthorized' });
+    await expect(answer).rejects.toMatchObject({ status: 401 });
+    expect(tokens.refreshes).toBe(0);
+    expect(leave).not.toHaveBeenCalled();
+  });
 });

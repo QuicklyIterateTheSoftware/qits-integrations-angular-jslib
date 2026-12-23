@@ -131,8 +131,16 @@ describe('QitsBearerFetch', () => {
   });
 
   it('sends no bearer to any other host', async () => {
-    replies.push(new Response('', { status: 200 }));
-    await service().fetch('https://elsewhere.example/a.png');
-    expect(calls).toEqual([{ url: 'https://elsewhere.example/a.png', authorization: null }]);
+    const fetcher = service();
+    for (const url of [
+      'https://elsewhere.example/a.png',
+      'https://public.qits.example:8443/a.png',
+    ]) {
+      calls = [];
+      replies.push(new Response('', { status: 401 }));
+      await fetcher.fetch(url);
+      expect(calls).toEqual([{ url, authorization: null }]);
+    }
+    expect(leave).not.toHaveBeenCalled();
   });
 });

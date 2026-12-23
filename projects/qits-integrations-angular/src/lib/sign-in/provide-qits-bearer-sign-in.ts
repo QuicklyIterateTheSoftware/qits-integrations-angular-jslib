@@ -1,4 +1,5 @@
 import {
+  DOCUMENT,
   inject,
   makeEnvironmentProviders,
   provideEnvironmentInitializer,
@@ -14,6 +15,7 @@ import { QitsSession } from './qits-session';
 import { QitsTokens } from './qits-tokens';
 import { QitsSessionExpiry } from './session-expiry';
 import {
+  isPublicUrl,
   QITS_SIGN_IN,
   resolveSignInSettings,
   type QitsBearerSignInOptions,
@@ -35,7 +37,8 @@ import {
  * - `auth/callback` ({@link QitsAuthCallbackPage}) in front of the app's routes, unless
  *   `callbackRoute: false`. The redirect URI is `<page origin>/auth/callback`.
  * - {@link QITS_EVENT_SOURCE} opens a {@link FetchEventSource} (onopen, reconnect after a drop,
- *   one refresh on a 401); {@link QITS_WEB_SOCKET} a {@link BearerWebSocket}.
+ *   one refresh on a 401); {@link QITS_WEB_SOCKET} a {@link BearerWebSocket}. On a public host
+ *   (`isPublicUrl`) the stream is read without the bearer, and the socket is not opened (1006).
  * - {@link QitsBearerFetch}: `fetch()` with the bearer, and object URLs for `<img>`s and downloads.
  *
  * Not wired here, because `HttpClient` takes it only there: add `qitsBearerInterceptor` to
@@ -52,20 +55,24 @@ export function provideQitsBearerSignIn(options: QitsBearerSignInOptions): Envir
       provide: QITS_EVENT_SOURCE,
       useFactory: () => {
         const tokens = inject(QitsTokens);
+        const isPublic = publicHosts();
         return (url: string) =>
-          new FetchEventSource(url, () => tokens.accessToken(), undefined, {
-            retryToken: (used) => tokens.retryToken(used),
-          });
+          isPublic(url)
+            ? new FetchEventSource(url, async () => null)
+            : new FetchEventSource(url, () => tokens.accessToken(), undefined, {
+                retryToken: (used) => tokens.retryToken(used),
+              });
       },
     },
     {
       provide: QITS_WEB_SOCKET,
       useFactory: () => {
         const tokens = inject(QitsTokens);
+        const isPublic = publicHosts();
         return (url: string, protocols?: string[]) =>
           new BearerWebSocket(
             url,
-            () => tokens.accessToken(),
+            async () => (isPublic(url) ? null : tokens.accessToken()),
             (to, offered) => new WebSocket(to, offered) as WebSocketLike,
             protocols,
           );
@@ -76,6 +83,13 @@ export function provideQitsBearerSignIn(options: QitsBearerSignInOptions): Envir
     providers.push(provideEnvironmentInitializer(prependCallbackRoute));
   }
   return makeEnvironmentProviders(providers);
+}
+
+/** Whether a URL of this page is on a public host, which gets no bearer. */
+function publicHosts(): (url: string) => boolean {
+  const { platformDomain } = inject(QITS_SIGN_IN);
+  const location = inject(DOCUMENT).location;
+  return (url) => isPublicUrl(url, location.href, platformDomain);
 }
 
 /**

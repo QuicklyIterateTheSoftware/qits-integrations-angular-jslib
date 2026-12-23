@@ -129,7 +129,9 @@ sign-in, `core/auth/dev-*.ts`, with the `dev` naming dropped):
   `lastFailure()` records only refreshes: an unavailable code swap with no tokens held must not
   make the guard report an outage without ever asking the idp again (`complete()` throws instead).
 - `sign-in-settings.ts` — `platformDomainOf()` (first label `qits` = apex) and `isPlatformUrl()`
-  (same origin, or `https` at/under the platform domain): the only hosts that see the bearer.
+  (same origin, or `https` at/under the platform domain; never `public.<platform domain>` or below,
+  `isPublicUrl`, qits-5079, not even as the page's own origin): the only hosts that see the bearer. The
+  event source and the socket take any URL and check `isPublicUrl` in the provider.
 - `bearer-web-socket.ts` / `fetch-event-source.ts` — the `qits.bearer` subprotocol offer and the
   `fetch`-based SSE reader; neither reconnects by itself.
 
