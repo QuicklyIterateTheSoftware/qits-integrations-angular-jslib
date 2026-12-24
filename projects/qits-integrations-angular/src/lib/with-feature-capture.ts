@@ -9,7 +9,8 @@ import {
 import { QitsCaptureButton } from './capture-button.component';
 import { captureOptions, captureRelay, setCaptureOptions } from './capture-config';
 import type { CaptureFeatureOptions } from './capture-config';
-import { captureApiAvailable } from './capture-transport';
+import { captureApiAvailable, type CaptureFetch } from './capture-transport';
+import { QitsBearerFetch } from './sign-in/bearer-fetch';
 import type { QitsIntegrationFeature } from './provide-qits-integration';
 
 /**
@@ -31,7 +32,12 @@ export function withFeatureCapture(options?: CaptureFeatureOptions): QitsIntegra
           // constructed there; bootstrap listeners run after it exists).
           const appRef = inject(ApplicationRef);
           const environmentInjector = inject(EnvironmentInjector);
-          return () => mountCaptureButton(appRef, environmentInjector);
+          // The probe carries the bearer, as the POST does: the ingress refuses it without one.
+          const bearerFetch = inject(QitsBearerFetch, { optional: true });
+          const fetchFn: CaptureFetch | undefined = bearerFetch
+            ? (u, i) => bearerFetch.fetch(u, i)
+            : undefined;
+          return () => mountCaptureButton(appRef, environmentInjector, fetchFn);
         },
       },
     ],
@@ -44,6 +50,7 @@ let mounted = false;
 export async function mountCaptureButton(
   appRef: ApplicationRef,
   environmentInjector: EnvironmentInjector,
+  fetchFn?: CaptureFetch,
 ): Promise<void> {
   const relay = captureRelay();
   if (mounted || !relay || !captureOptions().renderButton) {
@@ -51,7 +58,7 @@ export async function mountCaptureButton(
   }
   // The relay proves intent; the OPTIONS probe proves the ingest exists AND is reachable from
   // this browser (a 404-ing or unreachable target keeps the button hidden instead of doomed).
-  if (!(await captureApiAvailable(relay)) || mounted) {
+  if (!(await captureApiAvailable(relay, fetchFn)) || mounted) {
     return;
   }
   mounted = true;

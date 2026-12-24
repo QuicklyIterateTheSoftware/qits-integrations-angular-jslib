@@ -80,6 +80,29 @@ describe('withFeatureCapture', () => {
     expect(probe).toHaveBeenCalledWith(RELAY.ingestUrl, { method: 'OPTIONS' });
   });
 
+  it('probes through the bearer-carrying fetch when one is given (the ingress 401s without)', async () => {
+    const global = stubProbe(401);
+    const bearer = vi.fn().mockResolvedValue({ ok: true, status: 204 });
+    setCaptureRelay(RELAY);
+    TestBed.configureTestingModule({ providers: [provideQitsIntegration(withFeatureCapture())] });
+    await mountCaptureButton(
+      TestBed.inject(ApplicationRef),
+      TestBed.inject(EnvironmentInjector),
+      bearer,
+    );
+    expect(bearer).toHaveBeenCalledWith(RELAY.ingestUrl, { method: 'OPTIONS' });
+    expect(global).not.toHaveBeenCalled();
+    expect(document.querySelectorAll('qits-capture-button')).toHaveLength(1);
+  });
+
+  it('hides the button when the probe answers 401 (no credential reached the ingress)', async () => {
+    stubProbe(401);
+    setCaptureRelay(RELAY);
+    TestBed.configureTestingModule({ providers: [provideQitsIntegration(withFeatureCapture())] });
+    await mount();
+    expect(document.querySelector('qits-capture-button')).toBeNull();
+  });
+
   it('hides the button when the probe 404s (backend without the ingest)', async () => {
     stubProbe(404);
     setCaptureRelay(RELAY);

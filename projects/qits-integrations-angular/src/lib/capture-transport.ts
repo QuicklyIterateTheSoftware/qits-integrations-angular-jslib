@@ -2,13 +2,19 @@ import type { CaptureRelay } from './capture-config';
 import type { CapturePayload } from './capture-payload';
 
 /**
- * Probe the capture ingest with a bare OPTIONS: qits' CORS route answers 204 where the API
- * exists; a backend without it 404s and an unreachable host throws — both mean "hide the
- * button". A relayed config section proves intent, this proves the POST would actually land.
+ * Probe the capture ingest with an OPTIONS: qits' CORS route answers 204 where the API exists; a
+ * backend without it 404s and an unreachable host throws — both mean "hide the button". A relayed
+ * config section proves intent, this proves the POST would actually land. The platform's ingress
+ * gate refuses an OPTIONS that is not a preflight and carries no credential (401), so a caller
+ * passes `fetchFn` that carries the person's bearer, as for the POST (qits-5088); the default
+ * resolves `window.fetch` at call time.
  */
-export async function captureApiAvailable(relay: CaptureRelay): Promise<boolean> {
+export async function captureApiAvailable(
+  relay: CaptureRelay,
+  fetchFn: CaptureFetch = (u, i) => window.fetch(u, i),
+): Promise<boolean> {
   try {
-    const response = await fetch(relay.ingestUrl, { method: 'OPTIONS' });
+    const response = await fetchFn(relay.ingestUrl, { method: 'OPTIONS' });
     return response.ok;
   } catch {
     return false;

@@ -52,6 +52,15 @@ describe('captureApiAvailable', () => {
     window.fetch = vi.fn().mockRejectedValue(new Error('offline')) as unknown as typeof fetch;
     await expect(captureApiAvailable(RELAY)).resolves.toBe(false);
   });
+
+  it('probes through the fetch it is given, the bearer-carrying one (qits-5088)', async () => {
+    const global = vi.fn().mockResolvedValue({ ok: false, status: 401 });
+    window.fetch = global as unknown as typeof fetch;
+    const bearer = vi.fn().mockResolvedValue({ ok: true, status: 204 });
+    await expect(captureApiAvailable(RELAY, bearer)).resolves.toBe(true);
+    expect(bearer).toHaveBeenCalledWith(RELAY.ingestUrl, { method: 'OPTIONS' });
+    expect(global).not.toHaveBeenCalled();
+  });
 });
 
 describe('postCapture', () => {
