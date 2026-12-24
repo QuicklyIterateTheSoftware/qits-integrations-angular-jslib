@@ -1,11 +1,12 @@
-import { ChangeDetectionStrategy, Component, signal } from '@angular/core';
-import { navigateTop } from './capture-navigation';
+import { ChangeDetectionStrategy, Component, inject, signal } from '@angular/core';
 import { captureNow } from './capture-now';
 import { pickElement } from './element-picker';
+import { QitsBearerFetch } from './sign-in/bearer-fetch';
 
 /**
- * The floaty capture button: press → pick an element → spinner → snapshot → POST → navigate the
- * top window to the created workspace. Bottom-LEFT, to avoid colliding with qits' own bottom-right
+ * The floaty capture button: press → pick an element → spinner → snapshot → POST (with the bearer, when
+ * the app provides the sign-in) → a "Filed qits-N" toast naming the created ticket; nothing
+ * navigates. Bottom-LEFT, to avoid colliding with qits' own bottom-right
  * floaties when the app runs framed in the web view. Styles are self-contained — no dependency on
  * the host app's CSS framework. On failure a retry-able toast, the app undisturbed.
  *
@@ -24,6 +25,9 @@ import { pickElement } from './element-picker';
   template: `
     @if (state() === 'error') {
       <div class="qits-capture-toast" role="alert">Capture failed — press to retry</div>
+    }
+    @if (state() === 'filed') {
+      <div class="qits-capture-toast qits-capture-filed" role="status">Filed {{ filed() }}</div>
     }
     <button
       type="button"
@@ -106,15 +110,22 @@ import { pickElement } from './element-picker';
       max-width: 260px;
       box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
     }
+    .qits-capture-toast.qits-capture-filed {
+      background: #14532d;
+      color: #f0fdf4;
+    }
   `,
 })
 export class QitsCaptureButton {
-  protected readonly state = signal<'idle' | 'picking' | 'busy' | 'error'>('idle');
+  private readonly bearerFetch = inject(QitsBearerFetch, { optional: true });
+  protected readonly state = signal<'idle' | 'picking' | 'busy' | 'filed' | 'error'>('idle');
+  protected readonly filed = signal('');
 
   protected async capture(): Promise<void> {
     if (this.state() === 'busy' || this.state() === 'picking') {
       return;
     }
+    this.filed.set('');
     this.state.set('picking');
     const target = await pickElement(document);
     if (!target) {
@@ -123,9 +134,12 @@ export class QitsCaptureButton {
     }
     this.state.set('busy');
     try {
-      const result = await captureNow(target);
-      navigateTop(result.url);
-      this.state.set('idle');
+      const result = await captureNow(
+        target,
+        this.bearerFetch ? (u, i) => this.bearerFetch!.fetch(u, i) : undefined,
+      );
+      this.filed.set(result.qualifiedId);
+      this.state.set('filed'); // the button stays pressable — a new capture clears the toast
     } catch {
       this.state.set('error'); // the button stays pressable — the toast says retry
     }

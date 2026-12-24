@@ -7,6 +7,7 @@ export { withFeatureCapture } from './lib/with-feature-capture';
 export type { CaptureFeatureOptions } from './lib/capture-config';
 export { captureNow } from './lib/capture-now';
 export type { CaptureResult } from './lib/capture-now';
+export type { CaptureFetch } from './lib/capture-transport';
 export { freezeDocument, freezeElement } from './lib/document-freeze';
 export type { FrozenDocument } from './lib/document-freeze';
 export { pickElement } from './lib/element-picker';

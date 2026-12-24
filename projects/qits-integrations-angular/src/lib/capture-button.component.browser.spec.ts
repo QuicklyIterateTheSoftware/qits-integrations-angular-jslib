@@ -1,7 +1,6 @@
 import { TestBed, type ComponentFixture } from '@angular/core/testing';
 import { QitsCaptureButton } from './capture-button.component';
 import { resetCaptureForTesting, setCaptureRelay } from './capture-config';
-import { setNavigateTopForTesting } from './capture-navigation';
 import type { CapturePayload } from './capture-payload';
 
 /**
@@ -22,13 +21,12 @@ async function gunzipJson(body: ArrayBuffer): Promise<CapturePayload> {
 describe('QitsCaptureButton', () => {
   let fixture: ComponentFixture<QitsCaptureButton>;
   let originalFetch: typeof fetch;
-  let navigate: ReturnType<typeof vi.fn<(url: string) => void>>;
+  let hrefBefore: string;
   let target: HTMLElement;
 
   beforeEach(() => {
     originalFetch = window.fetch;
-    navigate = vi.fn<(url: string) => void>();
-    setNavigateTopForTesting(navigate);
+    hrefBefore = location.href;
     setCaptureRelay(RELAY);
     // The pick target: a leaf inside a custom app-* component, appended to the real document.
     target = document.createElement('app-widget');
@@ -40,7 +38,6 @@ describe('QitsCaptureButton', () => {
 
   afterEach(() => {
     window.fetch = originalFetch;
-    setNavigateTopForTesting(undefined);
     resetCaptureForTesting();
     target.remove();
     document.querySelectorAll('[data-qits-pick-overlay]').forEach((n) => {
@@ -66,7 +63,7 @@ describe('QitsCaptureButton', () => {
     element.dispatchEvent(new MouseEvent('click', { bubbles: true }));
   }
 
-  it('press → pick → gzip POST carrying the frozen page, picked component and identity → navigate', async () => {
+  it('press → pick → gzip POST carrying the frozen page, picked component and identity → filed toast', async () => {
     let releaseIngest!: (r: Partial<Response>) => void;
     const mock = stubFetch(new Promise<Partial<Response>>((r) => (releaseIngest = r)));
 
@@ -81,8 +78,17 @@ describe('QitsCaptureButton', () => {
     pick(target.querySelector('#go')!);
     await vi.waitFor(() => expect(mock).toHaveBeenCalled());
 
-    releaseIngest({ status: 201, json: () => Promise.resolve({ url: 'http://qits/new-ws' }) });
-    await vi.waitFor(() => expect(navigate).toHaveBeenCalledWith('http://qits/new-ws'));
+    releaseIngest({
+      status: 201,
+      json: () => Promise.resolve({ work: { qualifiedId: 'qits-1' } }),
+    });
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      expect(
+        (fixture.nativeElement as HTMLElement).querySelector('.qits-capture-filed')?.textContent,
+      ).toContain('Filed qits-1');
+    });
+    expect(location.href).toBe(hrefBefore);
 
     const [url, init] = mock.mock.calls[0] as [string, RequestInit];
     expect(url).toBe(RELAY.ingestUrl);
@@ -102,7 +108,10 @@ describe('QitsCaptureButton', () => {
   });
 
   it('cancelling the pick (Escape) returns to idle without posting', async () => {
-    const mock = stubFetch({ status: 201, json: () => Promise.resolve({ url: 'x' }) });
+    const mock = stubFetch({
+      status: 201,
+      json: () => Promise.resolve({ work: { qualifiedId: 'qits-1' } }),
+    });
 
     pressButton();
     document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
@@ -114,10 +123,10 @@ describe('QitsCaptureButton', () => {
       expect(button.disabled).toBe(false);
     });
     expect(mock).not.toHaveBeenCalled();
-    expect(navigate).not.toHaveBeenCalled();
+    expect(location.href).toBe(hrefBefore);
   });
 
-  it('a failed ingest shows a retry-able toast, never navigates — and a re-pick re-posts', async () => {
+  it('a failed ingest shows a retry-able toast — and a re-pick re-posts', async () => {
     const failing = stubFetch({ status: 500 } as Partial<Response>);
 
     pressButton();
@@ -128,15 +137,19 @@ describe('QitsCaptureButton', () => {
         (fixture.nativeElement as HTMLElement).querySelector('.qits-capture-toast'),
       ).not.toBeNull();
     });
-    expect(navigate).not.toHaveBeenCalled();
+    expect(location.href).toBe(hrefBefore);
     expect(failing).toHaveBeenCalledTimes(1);
 
     // The app is undisturbed and the button pressable — the next press re-arms the whole gesture.
-    stubFetch({ status: 201, json: () => Promise.resolve({ url: 'http://qits/new-ws' }) });
+    stubFetch({ status: 201, json: () => Promise.resolve({ work: { qualifiedId: 'qits-2' } }) });
     pressButton();
     pick(target.querySelector('#go')!);
-    await vi.waitFor(() => expect(navigate).toHaveBeenCalledWith('http://qits/new-ws'));
-    fixture.detectChanges();
-    expect((fixture.nativeElement as HTMLElement).querySelector('.qits-capture-toast')).toBeNull();
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      expect(
+        (fixture.nativeElement as HTMLElement).querySelector('.qits-capture-filed')?.textContent,
+      ).toContain('Filed qits-2');
+    });
+    expect((fixture.nativeElement as HTMLElement).querySelector('[role="alert"]')).toBeNull();
   });
 });

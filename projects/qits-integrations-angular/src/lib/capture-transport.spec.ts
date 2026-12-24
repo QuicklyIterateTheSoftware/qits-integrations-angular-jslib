@@ -77,11 +77,11 @@ describe('postCapture', () => {
   it('gzip-POSTs the payload; the body decompresses back to the JSON document', async () => {
     const mock = stubFetch({
       status: 201,
-      json: () => Promise.resolve({ url: 'http://qits/workspace' }),
+      json: () => Promise.resolve({ work: { qualifiedId: 'qits-1' } }),
     } as Partial<Response>);
     const result = await postCapture(payload(), 'http://qits:8080/api/capture');
 
-    expect(result).toEqual({ url: 'http://qits/workspace' });
+    expect(result).toEqual({ qualifiedId: 'qits-1' });
     const [url, init] = mock.mock.calls[0] as [string, RequestInit];
     expect(url).toBe('http://qits:8080/api/capture');
     expect(init.method).toBe('POST');
@@ -104,10 +104,31 @@ describe('postCapture', () => {
     );
   });
 
-  it('rejects when a 201 carries no workspace URL', async () => {
+  it('rejects when a 201 carries no filed ticket', async () => {
     stubFetch({ status: 201, json: () => Promise.resolve({}) } as Partial<Response>);
-    await expect(postCapture(payload(), 'http://x/api/capture')).rejects.toThrow(
-      'no workspace URL',
-    );
+    await expect(postCapture(payload(), 'http://x/api/capture')).rejects.toThrow('no filed ticket');
+  });
+
+  it('rejects when a 201 work carries no qualifiedId', async () => {
+    stubFetch({ status: 201, json: () => Promise.resolve({ work: {} }) } as Partial<Response>);
+    await expect(postCapture(payload(), 'http://x/api/capture')).rejects.toThrow('no filed ticket');
+  });
+
+  it('rejects a 401 as a CaptureError', async () => {
+    stubFetch({ status: 401 } as Partial<Response>);
+    await expect(postCapture(payload(), 'http://x/api/capture')).rejects.toThrowError(CaptureError);
+  });
+
+  it('posts through a passed fetchFn, not window.fetch', async () => {
+    const global = stubFetch({ status: 201 } as Partial<Response>);
+    const passed = vi.fn().mockResolvedValue({
+      status: 201,
+      json: () => Promise.resolve({ work: { qualifiedId: 'qits-7' } }),
+    });
+    await expect(postCapture(payload(), 'http://x/api/capture', passed)).resolves.toEqual({
+      qualifiedId: 'qits-7',
+    });
+    expect(passed).toHaveBeenCalledTimes(1);
+    expect(global).not.toHaveBeenCalled();
   });
 });

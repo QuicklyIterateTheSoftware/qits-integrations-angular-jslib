@@ -38,8 +38,8 @@ only thing it reads.
 
 The library also ships **feature capture** (`withFeatureCapture()`): a floaty button that
 snapshots the running app — the rendered DOM with effective styles frozen inline, route, viewport
-metadata — POSTs it to qits' capture ingest, and lands the user in a freshly created qits
-workspace whose goal carries the captured context. Gated by the relay's `capture` section, same
+metadata — POSTs it to qits' capture ingest, and files a qits ticket whose description
+carries the captured context. Gated by the relay's `capture` section, same
 dark-by-default stance. **State snapshots** ride along: state the app registers (one line per
 `@ngrx/signals` store via `withQitsSnapshot`, or `registerCaptureState` for anything else) lands
 in the capture's goal as JSON — what the app _knew_, not just what it rendered.
@@ -158,12 +158,13 @@ ingest answers an `OPTIONS` availability probe — qits' CORS route replies 204 
 exists; a backend without it 404s and an unreachable target throws, both of which keep the
 button hidden instead of doomed. Pressing it is
 the whole gesture: spinner → document-scoped style freeze → gzip POST to the ingest → on `201`
-the **top** window navigates to the created workspace (so a capture from inside the qits web view
-lands the qits tab there, not the framed app). On failure: a retry-able toast, the app
+a "Filed qits-N" toast names the created ticket (nothing navigates). The ingest requires a
+person's bearer: the button sends it through `QitsBearerFetch` when the app provides
+`provideQitsBearerSignIn`. On failure: a retry-able toast, the app
 undisturbed.
 
 Bring your own trigger with `withFeatureCapture({ renderButton: false })` and the exported
-`captureNow(): Promise<{url}>` — it resolves instead of navigating. `maxDomBytes` (default 2 MB
+`captureNow(target?, fetchFn?): Promise<{qualifiedId}>` — it resolves the filed ticket's qualified id (pass a bearer-carrying `fetchFn`, e.g. `QitsBearerFetch.fetch`). `maxDomBytes` (default 2 MB
 pre-compression) caps the frozen DOM; over it the snapshot truncates depth-first and sets
 `dom.truncated`. The freeze core is exported as `freezeDocument()` for reuse.
 
@@ -173,7 +174,7 @@ Where the POST goes: the button posts to the relayed `ingestUrl` verbatim, which
 ### State snapshots
 
 A frozen DOM shows the symptom; state shows the cause. Registered state is serialized into the
-capture payload's `state` field and rendered as JSON in the workspace goal. For an
+capture payload's `state` field and rendered as JSON in the filed ticket. For an
 `@ngrx/signals` store, one self-registering line:
 
 ```ts

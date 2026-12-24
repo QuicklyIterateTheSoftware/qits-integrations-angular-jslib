@@ -17,12 +17,23 @@ export async function captureApiAvailable(relay: CaptureRelay): Promise<boolean>
 
 export class CaptureError extends Error {}
 
-/** Gzip-POST the payload; resolves the created workspace's browser URL from the 201 body. */
-export async function postCapture(payload: CapturePayload, url: string): Promise<{ url: string }> {
+/** The `fetch` a capture POST goes through: the global one, or e.g. the bearer-carrying one. */
+export type CaptureFetch = (url: string, init: RequestInit) => Promise<Response>;
+
+/**
+ * Gzip-POST the payload; resolves the qualified id of the filed ticket from the 201 body
+ * (`{"work":{"qualifiedId":"qits-1"}}`). The ingest requires a person's bearer, so a caller
+ * passes `fetchFn` that carries it; the default resolves `window.fetch` at call time.
+ */
+export async function postCapture(
+  payload: CapturePayload,
+  url: string,
+  fetchFn: CaptureFetch = (u, i) => window.fetch(u, i),
+): Promise<{ qualifiedId: string }> {
   const body = await gzip(JSON.stringify(payload));
   let response: Response;
   try {
-    response = await fetch(url, {
+    response = await fetchFn(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'Content-Encoding': 'gzip' },
       body,
@@ -33,11 +44,12 @@ export async function postCapture(payload: CapturePayload, url: string): Promise
   if (response.status !== 201) {
     throw new CaptureError(`Capture ingest answered ${response.status}`);
   }
-  const created = (await response.json()) as { url?: string };
-  if (!created.url) {
-    throw new CaptureError('Capture ingest returned no workspace URL');
+  const created = (await response.json()) as { work?: { qualifiedId?: unknown } };
+  const qualifiedId = created?.work?.qualifiedId;
+  if (typeof qualifiedId !== 'string' || !qualifiedId.trim()) {
+    throw new CaptureError('Capture ingest answered no filed ticket');
   }
-  return { url: created.url };
+  return { qualifiedId };
 }
 
 // Buffered, not streamed: a streaming fetch body needs `duplex`, and the DOM dominates the

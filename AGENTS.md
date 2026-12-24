@@ -3,10 +3,9 @@
 The integration library for Angular apps managed by [qits](https://github.com/wohlben/qits):
 config.json-gated browser OTEL telemetry (traces + logs, route/interaction/caller enrichment,
 error shipping), feature capture (`withFeatureCapture()` — a floaty button that style-freezes
-the page, POSTs it to qits' capture ingest, and navigates the top window to the created
-workspace), and state snapshots (`withQitsSnapshot('name')` on an `@ngrx/signals` store, or
+the page, POSTs it to qits' capture ingest, and shows the filed ticket's id), and state snapshots (`withQitsSnapshot('name')` on an `@ngrx/signals` store, or
 `registerCaptureState()` for anything else — registered state rides the capture payload's
-`state` field into the workspace goal). See `README.md` for the consumer contract.
+`state` field into the filed ticket). See `README.md` for the consumer contract.
 
 ## Shape of the integration (traps are load-bearing — don't "clean them up")
 
@@ -78,15 +77,15 @@ style:
   not streamed — streaming fetch bodies need `duplex`. `captureApiAvailable()` probes the same
   target with a bare `OPTIONS` before the button mounts: 204 (qits' CORS route) ⇒ show, 404 or
   unreachable ⇒ stay hidden — the relay proves intent, the probe proves the POST would land.
-- `capture-navigation.ts` — `window.top.location.assign` behind a seam (unstubable in browser
-  specs); **top** window so a capture from inside the qits web view lands the qits tab on the
-  new workspace.
+- `postCapture(payload, url, fetchFn)` — the ingest requires a person's bearer and answers
+  `201 {"work":{"qualifiedId"}}` (a filed ticket, not a workspace). `fetchFn` defaults to
+  `window.fetch` resolved at call time (specs replace it); the button passes `QitsBearerFetch`.
 - `with-feature-capture.ts` / `capture-button.component.ts` — the button mounts via
   `APP_BOOTSTRAP_LISTENER` (an app initializer cannot inject the still-under-construction
   `ApplicationRef`), `createComponent` + `appRef.attachView` + append to `document.body`. The
   button host carries `data-qits-pick-overlay`: excluded from its own freeze, from its own picker,
   _and_ from qits' element picker. The press is a two-step gesture: `idle → picking` (arms
-  `pickElement`) → on pick `busy` (`captureNow(target)` → navigate), on Escape/right-click back to
+  `pickElement`) → on pick `busy` (`captureNow(target, bearerFetch)` → `filed` toast naming the ticket; nothing navigates), on Escape/right-click back to
   `idle`. `captureNow(target?)` stays public and target-optional — a `renderButton: false` trigger
   can capture with no pick (whole-body snapshot, no `selection`).
 

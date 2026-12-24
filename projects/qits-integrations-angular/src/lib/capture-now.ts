@@ -1,23 +1,24 @@
 import { nearestAppComponent } from './app-component';
 import { captureOptions, captureRelay } from './capture-config';
 import { buildCapturePayload, type CaptureSelection } from './capture-payload';
-import { CaptureError, postCapture } from './capture-transport';
+import { CaptureError, postCapture, type CaptureFetch } from './capture-transport';
 import { freezeDocument, freezeElement } from './document-freeze';
 import { selectorFor } from './element-selector';
 
 export interface CaptureResult {
-  /** Browser URL of the created qits workspace — navigate there, or don't; your trigger, your call. */
-  url: string;
+  /** The qualified id of the filed ticket, e.g. qits-1234. */
+  qualifiedId: string;
 }
 
 /**
  * Snapshot the running app into qits: freeze the page (its `<body>`), and — when a picked element
  * is supplied — the nearest enclosing `app-*` component's subtree alongside it, then POST both to
- * the capture ingest and resolve the created workspace's URL. Resolves instead of navigating — the
- * shipped button picks an element then navigates the top window on success; custom triggers
+ * the capture ingest and resolve the qualified id of the filed ticket. The ingest requires a
+ * person's bearer: pass `fetchFn` (e.g. `QitsBearerFetch.fetch`) to carry it; the default is the
+ * global fetch. The shipped button picks an element and shows the filed ticket; custom triggers
  * (withFeatureCapture({renderButton: false})) supply their own target (or none) and follow-through.
  */
-export async function captureNow(target?: Element): Promise<CaptureResult> {
+export async function captureNow(target?: Element, fetchFn?: CaptureFetch): Promise<CaptureResult> {
   const relay = captureRelay();
   if (!relay) {
     throw new CaptureError(
@@ -30,7 +31,7 @@ export async function captureNow(target?: Element): Promise<CaptureResult> {
     throw new CaptureError('Could not freeze the document');
   }
   const selection = target ? buildSelection(target, maxBytes) : undefined;
-  return postCapture(buildCapturePayload(dom, relay, selection), relay.ingestUrl);
+  return postCapture(buildCapturePayload(dom, relay, selection), relay.ingestUrl, fetchFn);
 }
 
 /**
