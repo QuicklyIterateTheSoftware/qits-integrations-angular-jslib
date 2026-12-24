@@ -467,15 +467,21 @@ export function freezeScreenshots(options: FreezeScreenshotsOptions = {}): void 
           )(payload);
         };
 
+        const html = document.documentElement;
+        const before = html.getAttribute(themeAttribute);
+        const emulate = schemes ? await command(FREEZE_COLOR_SCHEME_COMMAND) : null;
+
         /**
-         * The shot at the current width (`viewport`, `null` for the test's own), once per scheme
-         * when the app takes them, the theme attribute and the emulation put back afterwards.
+         * The shot at one width (`null` for the test's own), once per scheme when the app takes
+         * them. What changes for a shot, the width and the scheme, changes together and settles
+         * once (qits-5204); the test's own width and scheme come back after the last shot.
          */
         const shootSchemes = async (
           viewport: ScreenshotViewport | null,
           size: { width: number; height: number } | null,
         ) => {
-          if (!schemes) {
+          if (!schemes || !emulate) {
+            if (viewport) await settle();
             try {
               await shoot(viewport ? viewportName(name, viewport) : request.name, viewport, null);
             } catch (error) {
@@ -483,43 +489,38 @@ export function freezeScreenshots(options: FreezeScreenshotsOptions = {}): void 
             }
             return;
           }
-          const html = document.documentElement;
-          const before = html.getAttribute(themeAttribute);
-          const emulate = await command(FREEZE_COLOR_SCHEME_COMMAND);
-          try {
-            for (const scheme of schemes) {
-              await emulate(scheme.toLowerCase());
-              html.setAttribute(themeAttribute, scheme.toLowerCase());
-              await settle();
-              try {
-                await shoot(viewportName(name, viewport, scheme), viewport, scheme);
-              } catch (error) {
-                throw atShot(error, { viewport, size, scheme });
-              }
-            }
-          } finally {
-            if (before === null) html.removeAttribute(themeAttribute);
-            else html.setAttribute(themeAttribute, before);
-            await emulate(RESET_COLOR_SCHEME);
+          for (const scheme of schemes) {
+            await emulate(scheme.toLowerCase());
+            html.setAttribute(themeAttribute, scheme.toLowerCase());
             await settle();
+            try {
+              await shoot(viewportName(name, viewport, scheme), viewport, scheme);
+            } catch (error) {
+              throw atShot(error, { viewport, size, scheme });
+            }
           }
         };
 
-        if (!viewports) {
+        if (!viewports && !schemes) {
           await shootSchemes(null, null);
           return;
         }
         const { page } = await import('vitest/browser');
         const own = { width: window.innerWidth, height: window.innerHeight };
         try {
-          for (const viewport of viewports) {
+          if (!viewports) await shootSchemes(null, null);
+          for (const viewport of viewports ?? []) {
             const size = viewportSize(viewport, own);
             await page.viewport(size.width, size.height);
-            await settle();
             await shootSchemes(viewport, size);
           }
         } finally {
-          await page.viewport(own.width, own.height);
+          if (emulate) {
+            if (before === null) html.removeAttribute(themeAttribute);
+            else html.setAttribute(themeAttribute, before);
+            await emulate(RESET_COLOR_SCHEME);
+          }
+          if (viewports) await page.viewport(own.width, own.height);
           await settle();
         }
       },
@@ -538,41 +539,68 @@ const nativeFrame: (callback: () => void) => unknown =
     : (callback) => setTimeout(callback, 16);
 
 /**
- * How many more real frames a shot waits for the app to be stable before it is taken anyway. A
- * count of frames, not a time (qits-3360): the wait ends only when stability never comes, and then
- * the frames are what the app needs, while a fixed 250 ms added 3.25 s to every `PENDING` route
- * shot (13 waits).
+ * The most drawing rounds a shot waits for a page that keeps changing, or an app that is never
+ * stable: as many real frames as the fixed wait of qits-3360 took. A count, not a time: a `PENDING`
+ * shot keeps the app unstable on purpose (an unflushed request is a pending task).
  */
-const STABLE_WAIT_FRAMES = 2;
+const MAX_SETTLE_ROUNDS = 4;
 
 /**
- * Lets the layout settle after a resize: two real animation frames (style, layout and the resize
- * observers run between them), then the TestBed app's `ApplicationRef.whenStable()`, when a test
- * module exists, so change detection a breakpoint signal scheduled has run.
+ * Lets the page settle after the width or the colour scheme changed, before a shot: real drawing
+ * rounds until one changes nothing (qits-5204), at most {@link MAX_SETTLE_ROUNDS}.
  *
- * - The stability wait is bounded ({@link STABLE_WAIT_FRAMES}): a `PENDING` shot keeps the app
- *   unstable on purpose (an unflushed request is a pending task), so stability is waited for, not
- *   required. Zoneless change detection runs on the next `setTimeout` or frame, whichever comes
- *   first, so after these frames the change detection a resize or a scheme switch scheduled has
- *   run. Vitest's matcher then takes screenshots until two in a row are equal.
- * - Under fake timers it is skipped: zoneless change detection is scheduled on `setTimeout` and
- *   `requestAnimationFrame`, both fake then, so the app is stable only when the test's clock runs.
- *   The frames are the native ones, so the CSS (media queries need no change detection) follows the
- *   width all the same.
+ * - One round ({@link drawn}) is a real frame and the tasks after it: media query listeners and
+ *   resize observers run in the frame, and the change detection they schedule (zoneless, on the
+ *   next `setTimeout` or frame) comes right after it, or keeps the app unstable until it has run.
+ * - The page has settled when the round changed no node, attribute or text of the document and the
+ *   TestBed's app, when a test module exists, is stable (`whenStable()` resolved). Most switches
+ *   are plain CSS and end after one round, where the fixed wait took up to four frames each.
+ * - Under fake timers stability is not asked: zoneless change detection is scheduled on
+ *   `setTimeout` and `requestAnimationFrame`, both fake then, so the app is stable only when the
+ *   test's clock runs. The rounds are the page's own frames, so the CSS follows the width all the
+ *   same.
  * - The test module is looked up without creating one (`TestBed.inject` would compile an empty
  *   module and lock the TestBed's configuration for the rest of the test).
  */
 async function settle(): Promise<void> {
-  await frames(2);
-  if (vi.isFakeTimers()) return;
-  const app = testBedApplication();
-  if (!app) return;
-  await Promise.race([app.whenStable(), frames(STABLE_WAIT_FRAMES)]);
+  let changed = false;
+  const observer = new MutationObserver(() => (changed = true));
+  observer.observe(document, {
+    subtree: true,
+    childList: true,
+    attributes: true,
+    characterData: true,
+  });
+  const app = vi.isFakeTimers() ? undefined : testBedApplication();
+  try {
+    for (let round = 1; round <= MAX_SETTLE_ROUNDS; round++) {
+      changed = false;
+      await drawn();
+      // Asked after the round: change detection the round scheduled makes the app unstable again.
+      let stable = !app;
+      void app?.whenStable().then(() => (stable = true));
+      await turn();
+      if (stable && !changed && observer.takeRecords().length === 0) return;
+    }
+  } finally {
+    observer.disconnect();
+  }
 }
 
-/** `count` real animation frames. */
-async function frames(count: number): Promise<void> {
-  for (let i = 0; i < count; i++) await new Promise<void>((resolve) => nativeFrame(resolve));
+/** One real frame drawn (its resize observers run after its callbacks), and the task after it. */
+async function drawn(): Promise<void> {
+  await new Promise<void>((resolve) => nativeFrame(resolve));
+  await turn();
+}
+
+const channel = new MessageChannel();
+
+/** One turn of the event loop, never of a fake clock: a message, which no fake timer replaces. */
+function turn(): Promise<void> {
+  return new Promise((resolve) => {
+    channel.port1.onmessage = () => resolve();
+    channel.port2.postMessage(null);
+  });
 }
 
 /** The TestBed's `ApplicationRef` when a test module exists, else undefined (never creates one). */

@@ -154,6 +154,49 @@ function readRef(path) {
   return match ? { sha256: match[1], size: Number(match[2]) } : null;
 }
 
+/** Playwright's `enclosingIntRect`: the whole pixels an element's box covers. */
+function wholePixels({ x, y, width, height }) {
+  const left = Math.floor(x + 1e-3);
+  const top = Math.floor(y + 1e-3);
+  return {
+    x: left,
+    y: top,
+    width: Math.ceil(x + width - 1e-3) - left,
+    height: Math.ceil(y + height - 1e-3) - top,
+  };
+}
+
+/**
+ * The bytes of one capture of an element that lies whole inside the page's viewport, or `null` when
+ * this cannot take it (another provider, a mask or a style of the shot's own, an element that is
+ * larger, scrolled away or not drawn); Vitest's own capture command takes that one.
+ *
+ * Playwright's element screenshot first waits until the element has the same box in two frames and
+ * scrolls it into view: 28 ms of a 66 ms capture (qits-5204). Here the page has settled before the
+ * shot (`freezeScreenshots()`) and there is nowhere to scroll, so this asks Chromium for the same
+ * pixels as the page screenshot clipped to the element's box. The caller keeps the bytes only when
+ * their hash is the reference's, so a capture that came too early can only miss, never pass.
+ */
+async function captureInView(context, element, screenshotOptions) {
+  const page = context.page;
+  if (typeof page?.screenshot !== 'function' || typeof page.viewportSize !== 'function')
+    return null;
+  if (!element?.selector || typeof context.iframe?.locator !== 'function') return null;
+  if (screenshotOptions.mask || screenshotOptions.style) return null;
+  const viewport = page.viewportSize();
+  const box = viewport && (await context.iframe.locator(element.selector).boundingBox());
+  if (!box) return null;
+  const clip = wholePixels(box);
+  const inView =
+    clip.x >= 0 &&
+    clip.y >= 0 &&
+    clip.width > 0 &&
+    clip.height > 0 &&
+    clip.x + clip.width <= viewport.width &&
+    clip.y + clip.height <= viewport.height;
+  return inView ? page.screenshot({ ...screenshotOptions, fullPage: false, clip }) : null;
+}
+
 /**
  * The hash fast path of `toMatchScreenshot` (ticket qits-3418), for a reference that is in the
  * working tree only as its `.ref`. Vitest's matcher needs the old image: it reads the reference
@@ -205,16 +248,16 @@ export async function matchByHash(context, name, testName, options, refs) {
   if (existsSync(path)) return null;
   const ref = readRef(join(root, refs, `${toPosix(relative(root, path))}.ref`));
   if (ref === null) return null;
-  const { buffer } = await context.triggerCommand(
-    CAPTURE_COMMAND,
-    `${Date.now()}-${basename(path)}`,
-    {
-      ...resolved.screenshotOptions,
-      save: false,
-      element: options?.element,
-      target: options?.target,
-    },
-  );
+  const buffer =
+    (await captureInView(context, options?.element, resolved.screenshotOptions)) ??
+    (
+      await context.triggerCommand(CAPTURE_COMMAND, `${Date.now()}-${basename(path)}`, {
+        ...resolved.screenshotOptions,
+        save: false,
+        element: options?.element,
+        target: options?.target,
+      })
+    ).buffer;
   const bytes = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer ?? []);
   if (
     bytes.length !== ref.size ||
