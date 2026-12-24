@@ -166,27 +166,42 @@ function wholePixels({ x, y, width, height }) {
   };
 }
 
+/** Playwright page → its DevTools session, one for all captures; `null` where there is none. */
+const devtools = new WeakMap();
+
+function devtoolsOf(page) {
+  if (!devtools.has(page)) {
+    // Only Chromium has one; any other browser rejects.
+    const session = Promise.resolve()
+      .then(() => page.context().newCDPSession(page))
+      .catch(() => null);
+    devtools.set(page, session);
+  }
+  return devtools.get(page);
+}
+
 /**
  * The bytes of one capture of an element that lies whole inside the page's viewport, or `null` when
- * this cannot take it (another provider, a mask or a style of the shot's own, an element that is
- * larger, scrolled away or not drawn); Vitest's own capture command takes that one.
+ * this cannot take it (not Chromium through Playwright, a shot with options of its own, an element
+ * that is larger, scrolled away or not drawn); Vitest's own capture command takes that one.
  *
- * Playwright's element screenshot first waits until the element has the same box in two frames and
- * scrolls it into view: 28 ms of a 66 ms capture (qits-5204). Here the page has settled before the
- * shot (`freezeScreenshots()`) and there is nowhere to scroll, so this asks Chromium for the same
- * pixels as the page screenshot clipped to the element's box. The caller keeps the bytes only when
- * their hash is the reference's, so a capture that came too early can only miss, never pass.
+ * It is the DevTools call Playwright's own screenshot ends in, with the same clip, without what
+ * Playwright does around it (qits-5204): waiting until the element has the same box in two frames,
+ * scrolling it into view, and a style sheet put into the page and taken out again. The page has
+ * settled before the shot (`freezeScreenshots()`). The caller keeps the bytes only when their hash
+ * is the reference's, so a capture that came too early, or that needed that style sheet, can only
+ * miss and be taken again by Vitest, never pass.
  */
 async function captureInView(context, element, screenshotOptions) {
   const page = context.page;
-  if (typeof page?.screenshot !== 'function' || typeof page.viewportSize !== 'function')
-    return null;
+  if (typeof page?.context !== 'function' || typeof page.viewportSize !== 'function') return null;
   if (!element?.selector || typeof context.iframe?.locator !== 'function') return null;
-  if (screenshotOptions.mask || screenshotOptions.style) return null;
+  const { mask, style, omitBackground, scale } = screenshotOptions;
+  if (mask || style || omitBackground || scale !== 'device') return null;
   const viewport = page.viewportSize();
   const box = viewport && (await context.iframe.locator(element.selector).boundingBox());
   if (!box) return null;
-  const clip = wholePixels(box);
+  const clip = { ...wholePixels(box), scale: 1 };
   const inView =
     clip.x >= 0 &&
     clip.y >= 0 &&
@@ -194,7 +209,14 @@ async function captureInView(context, element, screenshotOptions) {
     clip.height > 0 &&
     clip.x + clip.width <= viewport.width &&
     clip.y + clip.height <= viewport.height;
-  return inView ? page.screenshot({ ...screenshotOptions, fullPage: false, clip }) : null;
+  const session = inView ? await devtoolsOf(page) : null;
+  if (!session) return null;
+  const { data } = await session.send('Page.captureScreenshot', {
+    format: 'png',
+    clip,
+    captureBeyondViewport: false,
+  });
+  return Buffer.from(data, 'base64');
 }
 
 /**

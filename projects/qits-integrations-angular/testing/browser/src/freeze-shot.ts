@@ -546,7 +546,7 @@ function filterRule(
   scope: string,
 ): string | undefined {
   if (rule instanceof CSSStyleRule) {
-    if (!splitSelectors(rule.selectorText).some((s) => matches(s, filter))) return undefined;
+    if (!strippedSelectors(rule.selectorText).some((s) => matches(s, filter))) return undefined;
     let text = rule.cssText;
     if (text.startsWith(rule.selectorText)) {
       text =
@@ -593,8 +593,24 @@ function filterRule(
   return undefined; // @keyframes, @starting-style, @page, @namespace, …
 }
 
-function matches(selector: string, filter: Filter): boolean {
-  const stripped = stripPseudo(selector);
+/** selector list → its selectors, each through {@link stripPseudo} */
+const strippedLists = new Map<string, readonly string[]>();
+
+/**
+ * The selectors of a list as {@link matches} takes them. Kept for the life of the page: the text
+ * alone decides them, and every shot asks for the same few thousand rules (qits-5204).
+ */
+function strippedSelectors(list: string): readonly string[] {
+  let stripped = strippedLists.get(list);
+  if (!stripped) {
+    stripped = splitSelectors(list).map((selector) => stripPseudo(selector));
+    strippedLists.set(list, stripped);
+  }
+  return stripped;
+}
+
+/** Whether a selector that went through {@link stripPseudo} matches anything frozen. */
+function matches(stripped: string, filter: Filter): boolean {
   let hit = filter.matched.get(stripped);
   if (hit === undefined) {
     try {

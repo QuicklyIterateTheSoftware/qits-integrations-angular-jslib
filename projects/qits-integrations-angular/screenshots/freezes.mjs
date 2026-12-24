@@ -125,12 +125,14 @@ import {
   copyFileSync,
   existsSync,
   mkdirSync,
+  mkdtempSync,
   readFileSync,
   readdirSync,
   rmSync,
   rmdirSync,
   writeFileSync,
 } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { basename, dirname, extname, join, posix, relative, resolve } from 'node:path';
 import { toPosix } from './record.mjs';
 import { DEFAULT_ROUTES, declaredOutcomes, markForwards } from './outcomes.mjs';
@@ -453,7 +455,28 @@ export function freezeWriter({
   routes: routesDir = DEFAULT_ROUTES,
 }) {
   const base = resolve(root, dir);
-  /** spec → Map(file → { entry, html, assets: Map(name → source), outcomes, shot }) */
+  /**
+   * Where the run's HTML waits until its spec is complete (qits-5204): on disk, not in this process,
+   * where the freezes of a large app took several hundred MB. Made with the first freeze, removed at
+   * the end of the run or of the process.
+   */
+  let staging;
+  const stage = (html) => {
+    if (staging === undefined) {
+      staging = mkdtempSync(join(tmpdir(), 'qits-freezes-'));
+      process.once('exit', unstage);
+    }
+    const path = join(staging, `${++staged}.html`);
+    writeFileSync(path, html);
+    return path;
+  };
+  let staged = 0;
+  function unstage() {
+    process.removeListener('exit', unstage);
+    if (staging !== undefined) rmSync(staging, { recursive: true, force: true });
+    staging = undefined;
+  }
+  /** spec → Map(file → { entry, html: its staged file, assets: Map(name → source), outcomes, shot }) */
   let pending = new Map();
   /** spec → Map(test → the test's fired records, in order) */
   let pendingOutcomes = new Map();
@@ -491,6 +514,7 @@ export function freezeWriter({
 
   return {
     start() {
+      unstage();
       pending = new Map();
       pendingOutcomes = new Map();
       shots = 0;
@@ -599,7 +623,7 @@ export function freezeWriter({
         dataMarks: dataMarksOf(dataMarks),
       };
       const freezes = pending.get(spec) ?? new Map();
-      freezes.set(file, { entry, html: rewritten, assets, outcomes: outcomes ?? 0, shot: ++shots });
+      freezes.set(file, { entry, html: stage(rewritten), assets, outcomes: outcomes ?? 0, shot: ++shots });
       pending.set(spec, freezes);
     },
 
@@ -659,7 +683,7 @@ export function freezeWriter({
         optOuts.push(...(pendingOptOuts.get(spec) ?? []));
         const freezes = pending.get(spec) ?? new Map();
         for (const [file, { entry, html, assets }] of freezes) {
-          writeIfChanged(join(base, file), html);
+          writeIfChanged(join(base, file), readFileSync(html, 'utf8'));
           for (const [name, source] of assets) copyIfChanged(source, join(base, ASSETS, name));
           entries.set(file, entry);
         }
@@ -781,6 +805,7 @@ export function freezeWriter({
         },
       };
       writeIfChanged(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+      unstage();
     },
   };
 }
