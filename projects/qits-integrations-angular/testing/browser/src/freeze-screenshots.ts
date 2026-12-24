@@ -588,6 +588,8 @@ const MAX_SETTLE_ROUNDS = 4;
  * - The page has settled when the round changed no node, attribute or text of the document and the
  *   TestBed's app, when a test module exists, is stable (`whenStable()` resolved). Most switches
  *   are plain CSS and end after one round, where the fixed wait took up to four frames each.
+ * - An app that stays unstable (a request the spec leaves open) has settled after two such rounds in
+ *   a row: what change detection was scheduled has run by then, and the request does not end alone.
  * - Under fake timers stability is not asked: zoneless change detection is scheduled on
  *   `setTimeout` and `requestAnimationFrame`, both fake then, so the app is stable only when the
  *   test's clock runs. The rounds are the page's own frames, so the CSS follows the width all the
@@ -599,14 +601,15 @@ async function settle(): Promise<void> {
   const changes = documentChanges();
   const app = vi.isFakeTimers() ? undefined : testBedApplication();
   try {
-    for (let round = 1; round <= MAX_SETTLE_ROUNDS; round++) {
+    for (let round = 1, quiet = 0; round <= MAX_SETTLE_ROUNDS; round++) {
       changes.any();
       await drawn();
       // Asked after the round: change detection the round scheduled makes the app unstable again.
       let stable = !app;
       void app?.whenStable().then(() => (stable = true));
       await turn();
-      if (stable && !changes.any()) return;
+      quiet = changes.any() ? 0 : quiet + 1;
+      if (quiet === 2 || (quiet === 1 && stable)) return;
     }
   } finally {
     changes.stop();
