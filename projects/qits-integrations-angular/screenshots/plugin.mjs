@@ -217,13 +217,11 @@ async function captureInView(context, name, element, screenshotOptions) {
   shotBoxes.delete(page);
   const box =
     given?.name === name ? given.box : await context.iframe.locator(element.selector).boundingBox();
-  if (!viewport || !box) return null;
+  if (!viewport || !box || !(box.width > 0 && box.height > 0)) return null;
   const clip = { ...wholePixels(box), scale: 1 };
   const inView =
     clip.x >= 0 &&
     clip.y >= 0 &&
-    clip.width > 0 &&
-    clip.height > 0 &&
     clip.x + clip.width <= viewport.width &&
     clip.y + clip.height <= viewport.height;
   const session = inView ? await devtoolsOf(page) : null;
