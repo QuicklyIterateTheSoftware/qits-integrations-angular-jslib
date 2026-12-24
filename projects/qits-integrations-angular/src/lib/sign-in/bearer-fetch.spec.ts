@@ -135,6 +135,7 @@ describe('QitsBearerFetch', () => {
     for (const url of [
       'https://elsewhere.example/a.png',
       'https://public.qits.example:8443/a.png',
+      'https://web1.nodes.example/a.png',
     ]) {
       calls = [];
       replies.push(new Response('', { status: 401 }));

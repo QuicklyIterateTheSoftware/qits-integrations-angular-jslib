@@ -103,6 +103,8 @@ describe('BearerWebSocket', () => {
 });
 
 describe('provideQitsBearerSignIn', () => {
+  const OPTIONS = { clientId: 'qits-spa', platformDomain: 'qits.example', callbackRoute: false };
+
   it('makes QITS_WEB_SOCKET offer the current access token', async () => {
     const real = vi.fn(function (this: object, url: string, protocols: string[]) {
       Object.assign(this, { url, protocols, readyState: 0 });
@@ -111,7 +113,7 @@ describe('provideQitsBearerSignIn', () => {
     try {
       TestBed.configureTestingModule({
         providers: [
-          provideQitsBearerSignIn({ clientId: 'qits-spa', callbackRoute: false }),
+          provideQitsBearerSignIn(OPTIONS),
           { provide: QitsTokens, useValue: { accessToken: async () => 'A1' } },
         ],
       });
@@ -131,7 +133,7 @@ describe('provideQitsBearerSignIn', () => {
     try {
       TestBed.configureTestingModule({
         providers: [
-          provideQitsBearerSignIn({ clientId: 'qits-spa', callbackRoute: false }),
+          provideQitsBearerSignIn(OPTIONS),
           { provide: QitsTokens, useValue: { accessToken: async () => 'A1' } },
         ],
       });
@@ -153,7 +155,7 @@ describe('provideQitsBearerSignIn', () => {
       const retryToken = vi.fn(async () => 'A2');
       TestBed.configureTestingModule({
         providers: [
-          provideQitsBearerSignIn({ clientId: 'qits-spa', callbackRoute: false }),
+          provideQitsBearerSignIn(OPTIONS),
           { provide: QitsTokens, useValue: { accessToken: async () => 'A1', retryToken } },
         ],
       });

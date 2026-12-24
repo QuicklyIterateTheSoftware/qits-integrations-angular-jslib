@@ -79,6 +79,94 @@ describe('isPlatformUrl', () => {
     expect(isPlatformUrl('/x', 'https://public.example/', '')).toBe(true);
   });
 
+  const BELOW_NODES = [
+    'https://web1.nodes.example.org/x',
+    'https://WEB1.Nodes.example.org./x',
+    'https://web1.nodes.example.org:8443/x',
+    'https://public.web1.nodes.example.org/x',
+    'https://acme.public.web1.nodes.example.org:8443/x',
+    'https://public.nodes.example.org/x',
+  ];
+
+  it('takes exactly https://nodes.<domain> (qits-5014)', () => {
+    const at = 'https://ci.qits.example.org/runs';
+    for (const url of [
+      'https://nodes.example.org',
+      'https://nodes.example.org/nodes/api/nodes?a=b',
+      'https://nodes.example.org?a',
+      'https://nodes.example.org#a',
+      'https://nodes.example.org:443/x',
+    ]) {
+      expect(isPlatformUrl(url, at, 'qits.example.org'), url).toBe(true);
+      expect(isPlatformUrl(url, at, '.Qits.Example.org.'), url).toBe(true);
+      expect(isPlatformUrl(url, 'http://localhost:4200/', 'qits.example.org'), url).toBe(true);
+    }
+  });
+
+  it('refuses what only looks like nodes.<domain>, and every name below it', () => {
+    const at = 'https://ci.qits.example.org/runs';
+    for (const url of [
+      ...BELOW_NODES,
+      'http://nodes.example.org/x',
+      'http://nodes.example.org:443/x',
+      '//nodes.example.org/x',
+      'HTTPS://nodes.example.org/x',
+      'https://nodes.example.org:8443/x',
+      'https://nodes.example.org./x',
+      'https://NODES.example.org/x',
+      'https://nodes.Example.org/x',
+      'https://user:pw@nodes.example.org/x',
+      'https://@nodes.example.org/x',
+      'https://nodes.example.org@evil.test/x',
+      'https://nodes.example.org:443@evil.test/x',
+      'https://nodes.example.org.evil/x',
+      'https://nodes.example.organic/x',
+      'https://xnodes.example.org/x',
+      'https://x-nodes.example.org/x',
+      'https://node.example.org/x',
+      'https://nodes.example.com/x',
+      'https://nodes.org/x',
+      'https://\uff4eodes.example.org/x',
+      'https://nodes\u3002example.org/x',
+      'https://example.org/x',
+    ]) {
+      expect(isPlatformUrl(url, at, 'qits.example.org'), url).toBe(false);
+    }
+  });
+
+  it('knows no nodes host without a platform domain of the form qits.<domain>', () => {
+    const at = 'https://ci.qits.example.org/runs';
+    for (const [url, domain] of [
+      ['https://nodes.example.org/x', ''],
+      ['https://nodes.example.org/x', 'other.example.org'],
+      ['https://nodes.example.org/x', 'example.org.evil'],
+      ['https://nodes.dev/x', 'qits.dev'], // <domain> would be a top-level domain
+      ['https://nodes./x', 'qits.'],
+    ]) {
+      expect(isPlatformUrl(url, at, domain), `${url} ${domain}`).toBe(false);
+    }
+  });
+
+  it('refuses a node to a page on it, its own origin included', () => {
+    for (const own of BELOW_NODES) {
+      expect(isPlatformUrl('/x', own, 'qits.example.org'), own).toBe(false);
+    }
+  });
+
+  it('refuses public.<domain> and every name under it, to a page on it too', () => {
+    for (const own of [
+      'https://public.example.org/x',
+      'https://PUBLIC.Example.org./x',
+      'https://acme.public.example.org:8443/x',
+      'https://a.b.public.example.org/x',
+      'https://public.qits.example.org/x',
+      'https://nodes.public.example.org/x',
+    ]) {
+      expect(isPlatformUrl(own, 'https://qits.example.org/', 'qits.example.org'), own).toBe(false);
+      expect(isPlatformUrl('/x', own, 'qits.example.org'), own).toBe(false);
+    }
+  });
+
   it('takes the loopback page’s own calls under ng serve', () => {
     expect(isPlatformUrl('/projects/api', 'http://localhost:4200/', 'qits.example')).toBe(true);
   });
@@ -122,7 +210,7 @@ describe('provideQitsBearerSignIn', () => {
     expect(() => settings({ clientId: '' })).toThrow(/clientId/);
   });
 
-  describe('streams and sockets (qits-5079)', () => {
+  describe('streams and sockets', () => {
     const sockets: { url: string; protocols?: string[] }[] = [];
     const requests: { url: string; authorization: string | null }[] = [];
     const retryToken = vi.fn(async () => 'A2');
@@ -148,7 +236,9 @@ describe('provideQitsBearerSignIn', () => {
           { provide: PLATFORM_ID, useValue: 'browser' },
           {
             provide: DOCUMENT,
-            useValue: { location: { hostname: 'qits.example', href: 'https://qits.example/' } },
+            useValue: {
+              location: { hostname: 'qits.example.org', href: 'https://qits.example.org/' },
+            },
           },
           provideQitsBearerSignIn({ clientId: 'qits-spa', callbackRoute: false }),
           { provide: QitsTokens, useValue: { accessToken: async () => 'A1', retryToken } },
@@ -158,36 +248,84 @@ describe('provideQitsBearerSignIn', () => {
 
     afterEach(() => vi.unstubAllGlobals());
 
-    it('opens no socket to a public host, since it could only sign in', async () => {
+    // Without a scheme: 'https' for a stream, 'wss' for a socket.
+    const REFUSED = [
+      '://a.Public.qits.example.org:8443/s',
+      '://public.qits.example.org./s',
+      '://acme.public.example.org:8443/s',
+      '://web1.nodes.example.org/s',
+      '://public.web1.nodes.example.org/s',
+      '://nodes.example.org.evil/s',
+      '://xnodes.example.org/s',
+      '://nodes.example.org./s',
+      '://NODES.example.org/s',
+      '://user:pw@nodes.example.org/s',
+      '://nodes.example.org:8443/s',
+      '://elsewhere.test/s',
+    ];
+
+    it('opens no socket to a host that gets no bearer, since it could only sign in (qits-5079, qits-5014)', async () => {
       const open = TestBed.inject(QITS_WEB_SOCKET);
-      const refused = open('wss://a.Public.qits.example:8443/s');
-      const closed = vi.fn();
-      refused.onclose = closed;
-      await vi.waitFor(() => expect(closed).toHaveBeenCalled());
+      for (const url of [
+        ...REFUSED.map((rest) => `wss${rest}`),
+        'ws://ci.qits.example.org/s',
+        'ws://nodes.example.org/s',
+      ]) {
+        const closed = vi.fn();
+        open(url).onclose = closed;
+        await vi.waitFor(() => expect(closed, url).toHaveBeenCalled());
+      }
       expect(sockets).toEqual([]);
-      open('wss://ci.qits.example/s');
+    });
+
+    it('opens a socket to a platform host with the bearer', async () => {
+      const open = TestBed.inject(QITS_WEB_SOCKET);
+      const urls = [
+        'wss://ci.qits.example.org/s',
+        'wss://qits.example.org/s',
+        'wss://nodes.example.org/s',
+      ];
+      for (const url of urls) open(url);
       await vi.waitFor(() =>
-        expect(sockets).toEqual([
-          { url: 'wss://ci.qits.example/s', protocols: ['qits.bearer', 'A1'] },
-        ]),
+        expect(sockets).toEqual(urls.map((url) => ({ url, protocols: ['qits.bearer', 'A1'] }))),
       );
     });
 
-    it('reads a stream of a public host without the bearer, on the retry too', async () => {
+    it('opens a plain socket of the page itself, under ng serve', async () => {
+      TestBed.overrideProvider(DOCUMENT, {
+        useValue: { location: { hostname: 'localhost', href: 'http://localhost:4200/' } },
+      });
+      TestBed.inject(QITS_WEB_SOCKET)('ws://localhost:4200/s');
+      await vi.waitFor(() => expect(sockets).toHaveLength(1));
+    });
+
+    it('reads a stream of such a host without the bearer, on the retry too', async () => {
       const open = TestBed.inject(QITS_EVENT_SOURCE);
-      const failed = vi.fn();
-      open('https://public.qits.example./s').onerror = failed;
-      await vi.waitFor(() => expect(failed).toHaveBeenCalled());
-      expect(requests.map((request) => request.authorization)).toEqual([null]);
+      for (const url of REFUSED.map((rest) => `https${rest}`)) {
+        requests.length = 0;
+        const failed = vi.fn();
+        open(url).onerror = failed;
+        await vi.waitFor(() => expect(failed, url).toHaveBeenCalled());
+        expect(
+          requests.map((request) => request.authorization),
+          url,
+        ).toEqual([null]);
+      }
       expect(retryToken).not.toHaveBeenCalled();
-      requests.length = 0;
-      open('https://ci.qits.example/s').onerror = failed;
-      await vi.waitFor(() =>
-        expect(requests.map((request) => request.authorization)).toEqual([
-          'Bearer A1',
-          'Bearer A2',
-        ]),
-      );
+    });
+
+    it('reads a stream of a platform host with the bearer', async () => {
+      const open = TestBed.inject(QITS_EVENT_SOURCE);
+      for (const url of ['/s', 'https://ci.qits.example.org/s', 'https://nodes.example.org/s']) {
+        requests.length = 0;
+        open(url);
+        await vi.waitFor(() =>
+          expect(requests.map((request) => request.authorization)).toEqual([
+            'Bearer A1',
+            'Bearer A2',
+          ]),
+        );
+      }
     });
   });
 

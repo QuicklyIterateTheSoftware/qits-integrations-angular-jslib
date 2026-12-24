@@ -281,10 +281,13 @@ providers: [
   `qitsAuthCallbackRoute` first in your routes yourself.
 - **`qitsBearerInterceptor`** is the one piece the provider cannot wire (`HttpClient` takes functional
   interceptors only in `provideHttpClient`). It sends the bearer to this page's own origin (relative
-  URLs included) and to `https` hosts at or under the platform domain, nowhere else. Never to
-  `public.<platform domain>` or a name under it, on any port (`isPlatformUrl` is false there, also for
-  a page on that host): it serves the public internet. `QitsBearerFetch` has the same rule; an event
-  stream there is read without the bearer, and a `BearerWebSocket` is not opened. A 401 gets one
+  URLs included), to `https` hosts at or under the platform domain `qits.<domain>`, and to exactly
+  `https://nodes.<domain>` (qits-5014), nowhere else. Write that one as it stands: with user info,
+  upper case, a trailing dot or another port it gets none. Never to `public.<domain>`,
+  `public.qits.<domain>` (they serve the public internet) or a name under them, on any port, nor to a
+  name under `nodes.<domain>`, a node (`isPlatformUrl` is false there, also for a page on that host).
+  `QitsBearerFetch`, the event stream and the socket have the same rule (`wss` counts as `https`):
+  anywhere else a stream is read without the bearer, and a `BearerWebSocket` is not opened. A 401 gets one
   refresh and one retry, then the sign-in, back to the current page.
 - **`qitsSignedInGuard`** / **`QitsSession.ensure(url)`**: start the sign-in before a page renders.
   Offline (`navigator.onLine === false`), a visitor without a usable token whom the device

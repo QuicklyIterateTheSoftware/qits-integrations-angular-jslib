@@ -64,15 +64,17 @@ export function resolveSignInSettings(options: QitsBearerSignInOptions): QitsSig
 }
 
 /**
- * True for a URL on `public.<platform domain>` or a name under it, whatever its scheme or port. That
- * host serves the public internet and may be hostile, so no token goes there (qits-3523, qits-5079).
+ * True for a URL on `public.<platform domain>`, on `public.<domain>` (the platform domain is
+ * `qits.<domain>`) or on a name under either, whatever its scheme or port. Those hosts serve the
+ * public internet and may be hostile, so no token goes there (qits-3523, qits-5005, qits-5079).
  */
 export function isPublicUrl(url: string, base: string, platformDomain: string): boolean {
-  const domain = bareHost(platformDomain);
-  if (!domain || !URL.canParse(url, base)) return false;
+  if (!URL.canParse(url, base)) return false;
   // The URL parser has mapped a host outside ASCII already (a fullwidth p, an ideographic full stop).
   const host = bareHost(new URL(url, base).hostname);
-  return host === `public.${domain}` || host.endsWith(`.public.${domain}`);
+  return [bareHost(platformDomain), domainOf(platformDomain)].some(
+    (domain) => !!domain && (host === `public.${domain}` || host.endsWith(`.public.${domain}`)),
+  );
 }
 
 /** Lower case, without dots at either end. */
@@ -80,13 +82,43 @@ function bareHost(host: string): string {
   return host.toLowerCase().replace(/^\.+|\.+$/g, '');
 }
 
+/** `<domain>` of a platform domain `qits.<domain>`; `''` for any other. */
+function domainOf(platformDomain: string): string {
+  const domain = bareHost(platformDomain);
+  return domain.startsWith('qits.') ? domain.slice('qits.'.length) : '';
+}
+
 /**
- * True for a URL that gets the bearer: this page's own origin (a relative URL included), or an
- * `https` host that is the platform domain or a name under it. Nothing else ever sees the token.
+ * True for exactly `https://nodes.<domain>` on the default port, the service that manages the nodes
+ * (qits-5014). It compares the URL as written: user info, upper case, a trailing dot or another port
+ * is no match. A `<domain>` of one label has no such host: `nodes.dev` would be somebody else's.
+ */
+function isNodesUrl(url: string, target: URL, platformDomain: string): boolean {
+  const domain = domainOf(platformDomain);
+  const origin = `https://nodes.${domain}`;
+  return (
+    domain.includes('.') &&
+    target.origin === origin &&
+    !target.username &&
+    !target.password &&
+    /^(:443)?([/?#]|$)/.test(url.startsWith(origin) ? url.slice(origin.length) : 'x')
+  );
+}
+
+/** True for a name under `nodes.<domain>`: a node, or what it serves (`public.<node>.nodes.<domain>`). */
+function isBelowNodes(target: URL, platformDomain: string): boolean {
+  const domain = domainOf(platformDomain);
+  return !!domain && bareHost(target.hostname).endsWith(`.nodes.${domain}`);
+}
+
+/**
+ * True for a URL that gets the bearer: this page's own origin (a relative URL included), an `https`
+ * host that is the platform domain or a name under it, or exactly `https://nodes.<domain>`, where
+ * the platform domain is `qits.<domain>`. Nothing else ever sees the token.
  *
- * Never a public host ({@link isPublicUrl}), not even for a page on it: being the page's own origin
- * does not make that host the platform's. Its calls go out without the bearer, and its 401 starts no
- * sign-in.
+ * Never a public host ({@link isPublicUrl}) or a name under `nodes.<domain>`, not even for a page on
+ * it: being the page's own origin does not make that host the platform's. Its calls go out without
+ * the bearer, and its 401 starts no sign-in.
  */
 export function isPlatformUrl(url: string, base: string, platformDomain: string): boolean {
   let target: URL;
@@ -97,9 +129,18 @@ export function isPlatformUrl(url: string, base: string, platformDomain: string)
   } catch {
     return false;
   }
-  if (isPublicUrl(url, base, platformDomain)) return false;
+  if (isPublicUrl(url, base, platformDomain) || isBelowNodes(target, platformDomain)) return false;
   if (target.origin === page.origin) return true;
   if (!platformDomain || target.protocol !== 'https:') return false;
   const host = target.hostname;
-  return host === platformDomain || host.endsWith(`.${platformDomain}`);
+  return (
+    host === platformDomain ||
+    host.endsWith(`.${platformDomain}`) ||
+    isNodesUrl(url, target, platformDomain)
+  );
+}
+
+/** {@link isPlatformUrl} for a WebSocket: `wss` counts as `https`, and `ws` as `http`. */
+export function isPlatformSocketUrl(url: string, base: string, platformDomain: string): boolean {
+  return isPlatformUrl(url.replace(/^ws(s?:)/i, 'http$1'), base, platformDomain);
 }

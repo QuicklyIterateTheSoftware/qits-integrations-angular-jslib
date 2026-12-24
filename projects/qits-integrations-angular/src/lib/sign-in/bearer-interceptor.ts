@@ -14,9 +14,9 @@ import { isPlatformUrl, QITS_SIGN_IN } from './sign-in-settings';
 
 /**
  * Puts `Authorization: Bearer` on every call to a platform URL (`isPlatformUrl`: this page's own
- * origin, or an `https` host under the platform domain), and on nothing else. A 401 gets one
- * refresh and one retry; when there is nothing to refresh with, the visitor leaves for the idp to
- * sign in, back to this page, through the declared outcome `session-expired:signedOut`
+ * origin, an `https` host under the platform domain, or `https://nodes.<domain>`), and on nothing
+ * else. A 401 gets one refresh and one retry; when there is nothing to refresh with, the visitor
+ * leaves for the idp to sign in, back to this page, through the declared outcome `session-expired:signedOut`
  * ({@link QitsSessionExpiry}).
  *
  * `HttpClient` takes functional interceptors only through `provideHttpClient`, so this is the one
