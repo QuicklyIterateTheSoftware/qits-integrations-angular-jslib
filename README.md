@@ -216,8 +216,10 @@ web-view path prefix alike):
   service name gets a `-browser` suffix). Override the path via
   `initQitsIntegration({ configUrl: … })`. Feature capture reads its own independently-nullable
   section from the same relay: `{ "capture": { "ingestUrl": …, "resourceAttributes": … } }` —
-  built from `QITS_CAPTURE_ENDPOINT` under a qits daemon, an `application.properties` value in a
-  deployed build; `capture: null` hides the button. The library self-stamps the relayed
+  written by the app's own backend: `ingestUrl` is qits-workspaces' capture ingest
+  (`https://workspaces.qits.<domain>/workspaces/api/capture`), and `qits.repository.id` comes from
+  the `OTEL_RESOURCE_ATTRIBUTES` the qits deployer gives every container (qits-5088; the
+  qits-landing-app server is the reference). `capture: null` hides the button. The library self-stamps the relayed
   `qits.repository.id`/`qits.workspace.id` into the payload; the ingest fails closed on identity
   it can't resolve.
 - `POST api/otel/v1/{traces|logs}` — verbatim OTLP protobuf passthrough to the real collector,
