@@ -284,10 +284,17 @@ export async function matchByHash(context, name, testName, options, refs) {
   });
   if (existsSync(path)) return null;
   const ref = readRef(join(root, refs, `${toPosix(relative(root, path))}.ref`));
-  if (ref === null) return null;
+  // `UPDATE_SNAPSHOT=all`: a new or changed picture is written (see below).
+  const updating = project.serializedConfig?.snapshotOptions?.updateSnapshot === 'all';
+  if (ref === null && !updating) return null;
   const same = (bytes) =>
-    bytes?.length === ref.size && createHash('sha256').update(bytes).digest('hex') === ref.sha256;
-  let bytes = await captureInView(context, name, options?.element, resolved.screenshotOptions);
+    ref !== null &&
+    bytes?.length === ref.size &&
+    createHash('sha256').update(bytes).digest('hex') === ref.sha256;
+  const quick = await captureInView(context, name, options?.element, resolved.screenshotOptions);
+  if (ref === null && quick === null) return null;
+  let bytes = quick;
+  let outcome = 'matched-immediately';
   if (!same(bytes)) {
     // Not taken, or not the reference: Vitest's own capture decides, as it did before the quick one.
     const { buffer } = await context.triggerCommand(
@@ -301,11 +308,17 @@ export async function matchByHash(context, name, testName, options, refs) {
       },
     );
     bytes = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer ?? []);
-    if (!same(bytes)) return null;
+    if (!same(bytes)) {
+      // Vitest writes a new reference once two captures in a row are equal, and decodes and compares
+      // each for that, which takes several times as long (qits-5204: every picture, when the frame
+      // around the pages changes). These two are in a row: with the same bytes, it is written here.
+      if (!updating || quick === null || !quick.equals(bytes)) return null;
+      outcome = 'update-reference';
+    }
   }
   mkdirSync(dirname(path), { recursive: true });
   writeFileSync(path, bytes);
-  return { pass: true, outcome: 'matched-immediately' };
+  return { pass: true, outcome };
 }
 
 /**

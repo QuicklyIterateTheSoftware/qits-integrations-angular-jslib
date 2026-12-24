@@ -548,6 +548,31 @@ describe('the hash fast path of toMatchScreenshot (qits-3418)', () => {
       assert.equal(await run(changed), null);
       assert.equal(changed.calls.length, 1);
     });
+
+    it('writes a changed or new picture in an update run when both captures are equal', async () => {
+      const now = Buffer.from('the page looks different now');
+      const updating = (root, page) => {
+        const ctx = chromium(root, page);
+        ctx.project.serializedConfig.snapshotOptions = { updateSnapshot: 'all' };
+        return ctx;
+      };
+      for (const root of [withRef(), tree()]) {
+        const ctx = updating(root, { quick: now, captured: now });
+        assert.deepEqual(await run(ctx), { pass: true, outcome: 'update-reference' });
+        assert.deepEqual(readFileSync(join(root, reference)), now);
+      }
+      // The page still moves, or there is only one capture: Vitest takes it until it is stable.
+      for (const page of [
+        { quick: png, captured: now },
+        { box: null, captured: now },
+      ]) {
+        const root = tree();
+        assert.equal(await run(updating(root, page)), null);
+        assert.ok(!existsSync(join(root, reference)));
+      }
+      // A compare run never writes a new picture as a reference.
+      assert.equal(await run(chromium(tree(), { quick: now, captured: now })), null);
+    });
   });
 
   it('leaves the shot to Vitest when the capture has other bytes, writing nothing', async () => {
