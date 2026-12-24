@@ -1,9 +1,20 @@
 import { APP_BASE_HREF } from '@angular/common';
+import { Component } from '@angular/core';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
-import { provideRouter, Router } from '@angular/router';
+import { provideRouter, Router, type CanActivateFn } from '@angular/router';
+import { RouterTestingHarness } from '@angular/router/testing';
 import { ɵsetOutcomeRecorder, type OutcomeRecord } from '../outcomes/outcome-recorder';
-import { QitsAuthCallbackPage } from './auth-callback.page';
-import { QitsSignInError, QitsSignInFailure, QitsTokens } from './qits-tokens';
+import { QITS_LEAVE_APP } from '../outcomes/outcomes';
+import { QitsAuthCallbackPage, qitsAuthCallbackRoute } from './auth-callback.page';
+import { QitsBearerFetch } from './bearer-fetch';
+import { provideQitsBearerSignIn } from './provide-qits-bearer-sign-in';
+import {
+  pendingKey,
+  QITS_SIGN_IN_FETCH,
+  QitsSignInError,
+  QitsSignInFailure,
+  QitsTokens,
+} from './qits-tokens';
 
 /** The page's work runs after a few awaits; let them run. */
 const settle = () => new Promise((resolve) => setTimeout(resolve));
@@ -134,5 +145,180 @@ describe('QitsAuthCallbackPage', () => {
     expect(fixture.nativeElement.textContent).toContain(sentence);
     const link = fixture.nativeElement.querySelector('a[href="/"]') as HTMLAnchorElement;
     expect(link.textContent).toContain('Start again');
+  });
+});
+
+@Component({ template: 'target page' })
+class TargetPage {}
+
+/** The page with the library's own sign-in and a real router: what it does once signed in. */
+describe('QitsAuthCallbackPage leaving for the return path (qits-5167)', () => {
+  const CLIENT_ID = 'qits-spa';
+  const CALLBACK = '/auth/callback?code=C&state=S';
+  const NOT_OPENED = 'You are signed in, but the page did not open.';
+  const never = () => new Promise<never>(() => undefined);
+  const swapped = async () =>
+    new Response(JSON.stringify({ access_token: 'T', expires_in: 900 }), { status: 200 });
+
+  let error: ReturnType<typeof vi.spyOn>;
+  let leave: ReturnType<typeof vi.fn>;
+  let swap: ReturnType<typeof vi.fn<() => Promise<Response>>>;
+  let records: OutcomeRecord[];
+
+  /** Opens the callback of a sign-in that started on `returnPath`. */
+  async function openCallback(
+    returnPath: string,
+    guard: CanActivateFn = () => true,
+  ): Promise<RouterTestingHarness> {
+    sessionStorage.setItem(
+      pendingKey(CLIENT_ID, 'S'),
+      JSON.stringify({ verifier: 'V', returnPath }),
+    );
+    // The page reads the document's address, the router its own.
+    history.replaceState({}, '', CALLBACK);
+    TestBed.configureTestingModule({
+      providers: [
+        provideRouter([
+          qitsAuthCallbackRoute,
+          { path: '**', component: TargetPage, canActivate: [guard] },
+        ]),
+        { provide: APP_BASE_HREF, useValue: '/' },
+        provideQitsBearerSignIn({
+          clientId: CLIENT_ID,
+          platformDomain: 'qits.example.test',
+          callbackRoute: false,
+        }),
+        {
+          provide: QITS_SIGN_IN_FETCH,
+          // Every platform call but the code swap is refused.
+          useValue: (url: string) =>
+            url.endsWith('/idp/token')
+              ? swap()
+              : Promise.resolve(new Response(null, { status: 401 })),
+        },
+        { provide: QITS_LEAVE_APP, useValue: leave },
+      ],
+    });
+    const harness = await RouterTestingHarness.create();
+    await harness.navigateByUrl(CALLBACK);
+    return harness;
+  }
+
+  async function text(harness: RouterTestingHarness): Promise<string> {
+    await harness.fixture.whenStable();
+    return harness.routeNativeElement?.textContent ?? '';
+  }
+
+  async function expectNotOpened(harness: RouterTestingHarness): Promise<void> {
+    expect(await text(harness)).toContain(NOT_OPENED);
+    expect(harness.routeNativeElement?.querySelector('h1')?.textContent).toBe('Page not opened');
+    const link = harness.routeNativeElement?.querySelector('a[href="/"]');
+    expect(link?.textContent).toContain('Start again');
+    expect(error).toHaveBeenCalledOnce();
+    // The sign-in itself worked: no second outcome.
+    expect(records.map(({ interaction, outcome }) => `${interaction}:${outcome}`)).toEqual([
+      'sign-in:succeeded',
+    ]);
+  }
+
+  beforeEach(() => {
+    error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    leave = vi.fn();
+    swap = vi.fn(swapped);
+    records = [];
+    ɵsetOutcomeRecorder((record) => records.push(record));
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    ɵsetOutcomeRecorder(null);
+    sessionStorage.clear();
+    localStorage.clear();
+    history.replaceState({}, '', '/');
+    error.mockRestore();
+  });
+
+  it('starts no second sign-in when a platform call gets a 401 during the code swap', async () => {
+    swap.mockImplementation(never);
+    const harness = await openCallback('/projects/qits');
+    const response = await TestBed.inject(QitsBearerFetch).fetch(
+      'https://workspaces.qits.example.test/workspaces/api/capture',
+    );
+    await settle();
+    expect(response.status).toBe(401);
+    expect(leave).not.toHaveBeenCalled();
+    // Nor is one pending: the page took the first one's entry.
+    const pending = pendingKey(CLIENT_ID, '');
+    expect(Object.keys(sessionStorage).filter((key) => key.startsWith(pending))).toEqual([]);
+    expect(await text(harness)).toContain('Signing you in…');
+  });
+
+  it('opens the root when the return path is the callback itself', async () => {
+    const harness = await openCallback('/auth/callback?code=C1&state=S1');
+    await settle();
+    expect(TestBed.inject(Router).url).toBe('/');
+    expect(await text(harness)).toBe('target page');
+    expect(swap).toHaveBeenCalledOnce();
+    expect(error).not.toHaveBeenCalled();
+  });
+
+  it('opens a normal return path, and says nothing after it left', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const harness = await openCallback('/projects/qits?tab=work');
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(TestBed.inject(Router).url).toBe('/projects/qits?tab=work');
+    expect(await text(harness)).toBe('target page');
+    expect(error).not.toHaveBeenCalled();
+  });
+
+  it('says that the page did not open when a guard refuses it', async () => {
+    const harness = await openCallback('/projects/qits', () => false);
+    await settle();
+    await expectNotOpened(harness);
+  });
+
+  it('says that the page did not open when the navigation throws, with the cause', async () => {
+    const cause = new Error('chunk not loaded');
+    const harness = await openCallback('/projects/qits', () => {
+      throw cause;
+    });
+    await settle();
+    await expectNotOpened(harness);
+    expect(error).toHaveBeenCalledWith(expect.any(String), cause);
+  });
+
+  it('says that the page did not open when the router ends on the callback again', async () => {
+    const harness = await openCallback('/projects/qits', () =>
+      TestBed.inject(Router).parseUrl('/auth/callback'),
+    );
+    await settle();
+    await expectNotOpened(harness);
+  });
+
+  it('says once that the page did not open when the navigation has not ended after 15 s', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    let refuse!: (allowed: boolean) => void;
+    const harness = await openCallback(
+      '/projects/qits',
+      () => new Promise<boolean>((resolve) => (refuse = resolve)),
+    );
+    await vi.advanceTimersByTimeAsync(14_900);
+    expect(error).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(200);
+    expect(error).toHaveBeenCalledOnce();
+    refuse(false);
+    await vi.advanceTimersByTimeAsync(20_000);
+    vi.useRealTimers();
+    await expectNotOpened(harness);
+  });
+
+  it('says nothing after 15 s when the page was left while the navigation was pending', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const harness = await openCallback('/projects/qits', never);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(records).toHaveLength(1);
+    harness.fixture.destroy();
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(error).not.toHaveBeenCalled();
   });
 });

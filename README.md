@@ -156,7 +156,9 @@ bottom-right floaties when the app runs framed in the qits web view; styling is 
 The button appears only when the config relay reports a `capture` section (below) **and** the
 ingest answers an `OPTIONS` availability probe — qits' CORS route replies 204 where the API
 exists; a backend without it 404s and an unreachable target throws, both of which keep the
-button hidden instead of doomed. Pressing it is
+button hidden instead of doomed. In an app with a router the probe waits for the first navigation
+that ends on a page other than `/auth/callback` (qits-5167): there is no bearer on the callback page
+yet, and the probe runs once per page load. Without a router it is sent at bootstrap. Pressing it is
 the whole gesture: spinner → document-scoped style freeze → gzip POST to the ingest → on `201`
 a "Filed qits-N" toast names the created ticket (nothing navigates). The ingest requires a
 person's bearer: the button sends it through `QitsBearerFetch` when the app provides
@@ -279,6 +281,10 @@ providers: [
   by the provider, ahead of any guard or `**`. The redirect URI is `<page origin>/auth/callback`, so
   the app must be served at its host's root. `callbackRoute: false` opts out; then place
   `qitsAuthCallbackRoute` first in your routes yourself.
+- **After the sign-in** (qits-5167) the callback page opens the page the sign-in started from. A
+  sign-in that started on `/auth/callback` itself opens `/`. When the navigation is refused, throws,
+  or has not ended after 15 s, the page says "You are signed in, but the page did not open." under the
+  heading "Page not opened", with the Start again link, and logs the cause with `console.error`.
 - **`qitsBearerInterceptor`** is the one piece the provider cannot wire (`HttpClient` takes functional
   interceptors only in `provideHttpClient`). It sends the bearer to this page's own origin (relative
   URLs included), to `https` hosts at or under the platform domain `qits.<domain>`, and to exactly
@@ -288,7 +294,8 @@ providers: [
   name under `nodes.<domain>`, a node (`isPlatformUrl` is false there, also for a page on that host).
   `QitsBearerFetch`, the event stream and the socket have the same rule (`wss` counts as `https`):
   anywhere else a stream is read without the bearer, and a `BearerWebSocket` is not opened. A 401 gets one
-  refresh and one retry, then the sign-in, back to the current page.
+  refresh and one retry, then the sign-in, back to the current page. On `/auth/callback` a 401 starts
+  no sign-in (qits-5167): that page is already finishing one, or shows why it failed.
 - **`qitsSignedInGuard`** / **`QitsSession.ensure(url)`**: start the sign-in before a page renders.
   Offline (`navigator.onLine === false`), a visitor without a usable token whom the device
   remembers is let through instead (the idp cannot load), and the sign-in starts, back to the
@@ -1190,7 +1197,9 @@ in one of its own screenshots (ticket qits-2225, above).
 
 **The library's own outcomes count too** (ticket qits-2044). The sign-in callback page declares
 `sign-in` (`succeeded`, a return; `failed`, a stay; both `triggered: false`) and `sign-in-failed`
-(`restarted`, its Start again link, an exit to `''`) on `auth/callback`; the session guard declares
+(`restarted`, its Start again link, an exit to `''`) on `auth/callback`. A sign-in that worked but
+whose page did not open (qits-5167) records `succeeded` only, and shows the same Start again link. The
+session guard declares
 `session-guard:signedOut` (an external to `idp`, `triggered: false`) app-wide; and the bearer
 interceptor and `QitsBearerFetch`, when a platform call answers 401 and no refresh helps, leave
 through `session-expired:signedOut` (the same, app-wide, ticket qits-2052). With the idp

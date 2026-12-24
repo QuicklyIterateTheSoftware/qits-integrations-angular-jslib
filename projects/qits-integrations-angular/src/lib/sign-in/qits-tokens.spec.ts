@@ -163,6 +163,19 @@ describe('QitsTokens', () => {
     expect(JSON.parse(sessionStorage.getItem(TOKENS_KEY) ?? '{}').refreshToken).toBe('R1');
   });
 
+  it.each([
+    ['/auth/callback', '/'],
+    ['/auth/callback?code=C1&state=S1', '/'],
+    ['/auth/callback#top', '/'],
+    ['/auth/callbacks', '/auth/callbacks'],
+    ['/projects?from=/auth/callback', '/projects?from=/auth/callback'],
+  ])('answers a sign-in started on %s with %s (qits-5167)', async (returnPath, answered) => {
+    const service = tokens();
+    const state = (await login(service, returnPath)).searchParams.get('state') ?? '';
+    replies.push(async () => answer('A1', 'R1'));
+    expect(await service.complete(new URLSearchParams({ code: 'C', state }))).toBe(answered);
+  });
+
   it('refuses a state this tab did not start, and a state used twice', async () => {
     const service = tokens();
     await expect(

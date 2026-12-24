@@ -2,15 +2,18 @@ import {
   APP_BOOTSTRAP_LISTENER,
   ApplicationRef,
   createComponent,
+  DestroyRef,
   EnvironmentInjector,
   inject,
   provideEnvironmentInitializer,
 } from '@angular/core';
+import { NavigationEnd, Router, ROUTES } from '@angular/router';
 import { QitsCaptureButton } from './capture-button.component';
 import { captureOptions, captureRelay, setCaptureOptions } from './capture-config';
 import type { CaptureFeatureOptions } from './capture-config';
 import { captureApiAvailable, type CaptureFetch } from './capture-transport';
 import { QitsBearerFetch } from './sign-in/bearer-fetch';
+import { isCallbackUrl } from './sign-in/sign-in-settings';
 import type { QitsIntegrationFeature } from './provide-qits-integration';
 
 /**
@@ -18,6 +21,9 @@ import type { QitsIntegrationFeature } from './provide-qits-integration';
  * QitsCaptureButton), gated by config.json's `capture` relay — standalone runs and capture-less
  * backends show no button. The code always ships; the button appears only where a qits can
  * receive. `renderButton: false` keeps everything but the button: trigger via captureNow().
+ *
+ * In an app with a router the ingest is probed once a page other than `/auth/callback` has opened
+ * (qits-5167): on the callback page there is no bearer yet, and the probe runs once per page load.
  */
 export function withFeatureCapture(options?: CaptureFeatureOptions): QitsIntegrationFeature {
   return {
@@ -37,14 +43,52 @@ export function withFeatureCapture(options?: CaptureFeatureOptions): QitsIntegra
           const fetchFn: CaptureFetch | undefined = bearerFetch
             ? (u, i) => bearerFetch.fetch(u, i)
             : undefined;
-          return () => mountCaptureButton(appRef, environmentInjector, fetchFn);
+          return () => {
+            if (!buttonWanted()) return;
+            onceOffCallback(
+              environmentInjector,
+              () => void mountCaptureButton(appRef, environmentInjector, fetchFn),
+            );
+          };
         },
       },
     ],
   };
 }
 
+/**
+ * Runs `action` once a navigation has ended outside the sign-in callback: at once when the last one
+ * already did, or when the app has no router. Never when `injector` is destroyed first.
+ */
+function onceOffCallback(injector: EnvironmentInjector, action: () => void): void {
+  // Router is provided in root, so it can be injected in every app. Only an app that set routing up
+  // provides ROUTES, and only there will a navigation ever end.
+  if (!injector.get(ROUTES, null)) {
+    action();
+    return;
+  }
+  const router = injector.get(Router);
+  // Not `router.navigated` and `router.url`: a cancelled first navigation sets them to true and '/'.
+  const opened = router.lastSuccessfulNavigation()?.finalUrl;
+  if (opened && !isCallbackUrl(router.serializeUrl(opened))) {
+    action();
+    return;
+  }
+  const events = router.events.subscribe((event) => {
+    if (!(event instanceof NavigationEnd) || isCallbackUrl(event.urlAfterRedirects)) return;
+    events.unsubscribe();
+    forget();
+    action();
+  });
+  const forget = injector.get(DestroyRef).onDestroy(() => events.unsubscribe());
+}
+
 let mounted = false;
+
+/** Whether there is a button to probe for: capture is lit, the app wants one, and none is there. */
+function buttonWanted(): boolean {
+  return !mounted && !!captureRelay() && captureOptions().renderButton;
+}
 
 /** Exported for specs; not part of the public API. */
 export async function mountCaptureButton(
@@ -53,7 +97,7 @@ export async function mountCaptureButton(
   fetchFn?: CaptureFetch,
 ): Promise<void> {
   const relay = captureRelay();
-  if (mounted || !relay || !captureOptions().renderButton) {
+  if (!relay || !buttonWanted()) {
     return;
   }
   // The relay proves intent; the OPTIONS probe proves the ingest exists AND is reachable from
