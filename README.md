@@ -1758,7 +1758,11 @@ work from those hashes alone, so CI downloads nothing:
   is there, `toMatchScreenshot` takes one capture with the options Vitest would use. When its
   SHA-256 and size are the ones the `.ref` names, it writes the capture as the reference file and
   passes, as Vitest does for a byte-identical capture. Any other capture goes to Vitest's own
-  matcher, unchanged. This needs Vitest 5, which writes a reference as the browser captured it;
+  matcher, unchanged. An element that lies whole in the viewport is captured first through Chromium's
+  DevTools (`Page.captureScreenshot`), without the frames Playwright waits for around its own
+  capture (qits-5204); when that one has other bytes, Vitest's own capture decides. In an update run
+  (`UPDATE_SNAPSHOT=all`), a new or changed picture is written when those two captures, one right
+  after the other, are equal, which is Vitest's own rule for a stable page. This needs Vitest 5, which writes a reference as the browser captured it;
   Vitest 4 re-encodes it, so there the fast path never matches and only costs one capture.
 - `qits-angular screenshots --check | --prune --refs .baselines`: a `.ref` counts as a reference
   even without its file, by the rules above, and `--prune` deletes an orphan's `.ref` with its file.
@@ -1982,16 +1986,18 @@ width the matcher:
 1. calls `page.viewport(width, height)` (`vitest/browser`), `height` the larger of the preset's and
    the test's own, so a test that set a tall viewport (1040×3400) to show a whole page is not
    cropped;
-2. lets the layout settle: two animation frames, then the TestBed app's
-   `ApplicationRef.whenStable()` when a test module exists (looked up without creating one), waited
-   for at most 250 ms, since a `PENDING` shot keeps the app unstable on purpose. Under
-   `vi.useFakeTimers()` (which fakes `requestAnimationFrame` too) the frames are the page's own,
-   taken when the setup file loaded, and the stability wait is skipped: change detection is
-   scheduled on the faked timers, so it runs when the test's clock does; the CSS follows the width
-   regardless;
+2. lets the layout settle, in rounds of one drawn frame and the task after it, until a round
+   changes no node, attribute or text of the document and the TestBed app is stable
+   (`ApplicationRef.whenStable()`, looked up without creating a test module). Most take one round
+   (qits-5204). A `PENDING` shot keeps the app unstable on purpose, so two quiet rounds in a row end
+   it too, and four rounds always do. Under `vi.useFakeTimers()` (which fakes
+   `requestAnimationFrame` too) the frames are the page's own, taken when the setup file loaded, and
+   stability is not asked: change detection is scheduled on the faked timers, so it runs when the
+   test's clock does; the CSS follows the width regardless;
 3. runs Vitest's matcher with the name suffixed `-phone`, `-tablet` or `-desktop`: the reference is
    `<name>-<viewport>-<browser>-<platform>.png`;
-4. freezes the result as `<name>-<viewport>.html`, with `viewport` on the record.
+4. freezes the result as `<name>-<viewport>.html`, with `viewport` on the record. The page is frozen
+   while its picture is taken, and again after it when the document changed in between.
 
 Afterwards the test's own viewport is restored (and settled), so what the test asserts after the
 shot sees what it saw before. A failure at one width fails the assertion and its message starts
@@ -2028,7 +2034,9 @@ each scheme, the matcher:
    `screenshotReferences({ freezes })` registers it with the other freeze commands;
 2. sets the theme attribute on `<html>` to `light` or `dark`: `themeAttribute`, default
    `data-theme`, for a theme switched by attribute rather than by media query;
-3. settles as after a resize, runs Vitest's matcher and freezes the result.
+3. settles as after a resize, runs Vitest's matcher and freezes the result. The width is always
+   settled before the scheme changes, never together with it: a widget that measures itself on a
+   theme change (xterm.js) must find its new size.
 
 The scheme is the last suffix, on the PNG and on the freeze: `<name>[-<viewport>]-light` and
 `-dark` (`list-phone-dark` is `list-phone-dark-chromium-linux.png` and `<spec>/list-phone-dark.html`).

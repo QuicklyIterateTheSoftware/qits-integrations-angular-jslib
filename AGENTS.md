@@ -536,7 +536,13 @@ viewportSpecs, colorSchemes })`, all off by default so a bump changes nothing un
   before sending; the Node side refuses `null`, so the Vitest 4 runs guard it. The harness sets
   `themeAttribute` (default `data-theme`) on `<html>` to `light` / `dark`, then `settle()` and the
   shot, named `<name>[-<viewport>]-light` / `-dark` (PNG and freeze; `viewportName()`,
-  `freezeFile(spec, name, viewport, colorScheme)`). A `finally` puts the attribute back (removed
+  `freezeFile(spec, name, viewport, colorScheme)`). `settle()` ends after the first drawn round that
+  changed nothing (qits-5204). Keep the settle between `page.viewport()` and the first scheme: without
+  it xterm.js's letter spacing depends on which of the two it sees first. The fifth command,
+  `qitsShotBox`, tells the Node side where the shot's element lies in the browser's page
+  (`boxOnPage()`: the frames around it can be scrolled too), so `captureInView()` need not ask
+  Playwright; a capture it takes counts only by its hash, or when Vitest's own capture equals it.
+  A `finally` puts the attribute back (removed
   when absent) and the emulation reset. A shot opts out with `colorSchemes` and the `reason`
   `viewports` uses (an `OWN_KEYS` entry, stripped for Vitest); without the app option it is ignored.
   The payload carries `colorScheme`, `colorSchemes` (the option) and `colorSchemeReason`. **Without
