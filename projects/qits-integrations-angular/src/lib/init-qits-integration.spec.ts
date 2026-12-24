@@ -94,6 +94,8 @@ describe('initQitsIntegration', () => {
     expect(isCaptureActive()).toBe(false);
   });
 
+  // The one spec that loads the real SDK chunk: its first, cold transform outlasts the default
+  // 5 s on a busy CI node (qintl-rr-10 timed out on ws-proof; locally it takes about 2 s).
   it('goes lit on a relay: patches window.fetch (caller attribution + instrumentation)', async () => {
     const mock = stubConfig({
       telemetry: { serviceName: 'demo', resourceAttributes: { 'qits.workspace.id': 'w1' } },
@@ -102,7 +104,7 @@ describe('initQitsIntegration', () => {
     expect(isTelemetryActive()).toBe(true);
     // installFetchCallerAttribution + FetchInstrumentation both wrap the stubbed fetch.
     expect(window.fetch).not.toBe(mock);
-  });
+  }, 30_000);
 
   describe('the lazily loaded SDK', () => {
     const lit = { telemetry: { serviceName: 'demo', resourceAttributes: {} } };
