@@ -256,7 +256,7 @@ export function conflictAnswer(request: TestRequest, current: unknown): void {
 type Command = (...args: unknown[]) => Promise<unknown>;
 
 /** A browser command by name, or undefined when no plugin registered it (this library's own run). */
-async function optionalCommand(name: string): Promise<Command | undefined> {
+export async function optionalCommand(name: string): Promise<Command | undefined> {
   try {
     const { commands } = await import('vitest/browser');
     return (commands as unknown as Record<string, Command | undefined>)[name];

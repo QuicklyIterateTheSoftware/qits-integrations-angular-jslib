@@ -27,7 +27,7 @@ import {
   screenshotReferences,
 } from '../index.mjs';
 import { DEFAULT_RECORD, fileHash } from '../record.mjs';
-import { MATCHER_COMMAND, emulateColorScheme, matchByHash } from '../plugin.mjs';
+import { MATCHER_COMMAND, emulateColorScheme, matchByHash, setShotBox } from '../plugin.mjs';
 import {
   checkedRoutes,
   forwardRoutes,
@@ -449,6 +449,107 @@ describe('the hash fast path of toMatchScreenshot (qits-3418)', () => {
     assert.ok(existsSync(join(root, reference)), 'a .png name resolves to the same reference');
   });
 
+  describe('the quick capture through DevTools (qits-5204)', () => {
+    const inView = { x: 10.4, y: 20, width: 99.8, height: 50 };
+    /** The context with a Playwright page whose DevTools capture answers `quick`. */
+    function chromium(root, { box = inView, quick = png, session = true, captured } = {}) {
+      const ctx = context(root, captured);
+      const sent = [];
+      let asked = 0;
+      const page = {
+        viewportSize: () => ({ width: 400, height: 300 }),
+        context: () => ({
+          newCDPSession: async () => {
+            if (!session) throw new Error('CDP session is only available in Chromium');
+            return {
+              send: async (method, params) => {
+                sent.push([method, params]);
+                return { data: quick.toString('base64') };
+              },
+            };
+          },
+        }),
+      };
+      const locator = () => ({ boundingBox: async () => (asked++, box) });
+      return Object.assign(ctx, { page, iframe: { locator }, sent, asked: () => asked });
+    }
+    const run = (ctx, options = {}) =>
+      matchByHash(
+        ctx,
+        'card-light',
+        'card',
+        { element: { selector: '#x' }, target: 'element', ...options },
+        '.baselines',
+      );
+    const withRef = () => tree({ [`.baselines/${reference}.ref`]: refOf(png) });
+
+    it('takes an element in view with one DevTools call, clipped to whole pixels', async () => {
+      const root = withRef();
+      const ctx = chromium(root);
+      assert.deepEqual(await run(ctx), { pass: true, outcome: 'matched-immediately' });
+      assert.deepEqual(readFileSync(join(root, reference)), png);
+      assert.equal(ctx.calls.length, 0);
+      assert.deepEqual(ctx.sent, [
+        [
+          'Page.captureScreenshot',
+          {
+            format: 'png',
+            clip: { x: 10, y: 20, width: 101, height: 50, scale: 1 },
+            captureBeyondViewport: false,
+          },
+        ],
+      ]);
+    });
+
+    it('takes the box it was given for this shot, once, and asks Playwright for any other', async () => {
+      const root = withRef();
+      const ctx = chromium(root);
+      setShotBox(ctx, 'card-light', { x: 0, y: 0, width: 5, height: 6 });
+      await run(ctx);
+      assert.equal(ctx.asked(), 0);
+      assert.equal(ctx.sent[0][1].clip.height, 6);
+      rmSync(join(root, reference));
+      await run(ctx);
+      assert.equal(ctx.asked(), 1);
+      rmSync(join(root, reference));
+      setShotBox(ctx, 'another', { x: 0, y: 0, width: 5, height: 6 });
+      await run(ctx);
+      assert.equal(ctx.asked(), 2);
+      assert.equal(ctx.sent[2][1].clip.height, 50);
+    });
+
+    it("leaves what it cannot take to Vitest's own capture", async () => {
+      const cases = [
+        [{ box: { ...inView, y: -4 } }],
+        [{ box: { ...inView, height: 290 } }],
+        [{ box: { ...inView, width: 0 } }],
+        [{ box: null }],
+        [{ session: false }],
+        [{}, { screenshotOptions: { mask: ['.m'] } }],
+        [{}, { screenshotOptions: { scale: 'css' } }],
+        [{}, { screenshotOptions: { omitBackground: true } }],
+      ];
+      for (const [page, options] of cases) {
+        const ctx = chromium(withRef(), page);
+        assert.ok(await run(ctx, options), JSON.stringify([page, options]));
+        assert.equal(ctx.sent.length, 0, JSON.stringify([page, options]));
+        assert.equal(ctx.calls.length, 1);
+      }
+    });
+
+    it("lets Vitest's own capture decide when the quick one has other bytes", async () => {
+      const other = Buffer.from('taken too early');
+      const root = withRef();
+      const ctx = chromium(root, { quick: other });
+      assert.ok(await run(ctx));
+      assert.equal(ctx.calls.length, 1);
+      assert.deepEqual(readFileSync(join(root, reference)), png);
+      const changed = chromium(withRef(), { quick: other, captured: other });
+      assert.equal(await run(changed), null);
+      assert.equal(changed.calls.length, 1);
+    });
+  });
+
   it('leaves the shot to Vitest when the capture has other bytes, writing nothing', async () => {
     const root = tree({ [`.baselines/${reference}.ref`]: refOf(Buffer.from('the old png')) });
     const ctx = context(root);
@@ -821,6 +922,7 @@ describe('screenshot freezes', () => {
       'qitsFreezeRoutes',
       'qitsOutcomes',
       'qitsColorScheme',
+      'qitsShotBox',
       'qitsOfflineOptOut',
     ]);
     assert.equal(screenshotReferences().config({}), undefined);

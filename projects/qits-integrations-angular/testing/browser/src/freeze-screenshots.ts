@@ -49,7 +49,12 @@ import {
   currentTestRecords,
   type TestRecord,
 } from './golden-master-guard';
-import { resetOfflineState, shotConnectivity, type ShotConnectivity } from './offline-shots';
+import {
+  optionalCommand,
+  resetOfflineState,
+  shotConnectivity,
+  type ShotConnectivity,
+} from './offline-shots';
 import { outcomeRecords } from './record-outcomes';
 import {
   type ColorScheme,
@@ -80,6 +85,12 @@ export const FREEZE_ROUTES_COMMAND = 'qitsFreezeRoutes';
  * `screenshotReferences({ freezes })` registers it.
  */
 export const FREEZE_COLOR_SCHEME_COMMAND = 'qitsColorScheme';
+
+/**
+ * The browser command that is told where the next shot's element lies, `(name, { x, y, width, height })`,
+ * so its capture need not ask. An app whose plugin does not register it takes its shots all the same.
+ */
+export const SHOT_BOX_COMMAND = 'qitsShotBox';
 
 /**
  * What {@link FREEZE_COLOR_SCHEME_COMMAND} is sent to reset the emulation: a string, never `null`.
@@ -425,7 +436,34 @@ export function freezeScreenshots(options: FreezeScreenshotsOptions = {}): void 
           viewport: ScreenshotViewport | null,
           colorScheme: ColorScheme | null,
         ) => {
-          await original.apply(this, vitestArgs(as, request.options));
+          const target = shotTarget(chai.util.flag(this, 'object'));
+          const frozen = () => ({
+            // On the live DOM, before the serializer: the HTML cannot tell a hidden mark from a shown one.
+            triggers: visibleTriggers(target, document),
+            dataMarks: visibleDataMarks(target, document),
+            freeze: freezeShot(target, document, {
+              renameClasses,
+              dropInlineStyles,
+              emptyElements,
+            }),
+          });
+          // The page is frozen while Chromium still encodes the picture (qits-5204). What changed
+          // the document since, such as the style sheet Playwright's own screenshot puts in and
+          // takes out again, freezes it anew after the match; a failed match freezes nothing.
+          const box = as !== undefined && target ? boxOnPage(target) : null;
+          if (box) void (await optionalCommand(SHOT_BOX_COMMAND))?.(as, box);
+          const matched = Promise.resolve(original.apply(this, vitestArgs(as, request.options)));
+          matched.catch(() => undefined); // awaited below, whatever happens before
+          const changes = documentChanges();
+          let shot: ReturnType<typeof frozen> | undefined;
+          try {
+            await Promise.race([matched, turn().then(turn)]);
+            shot = frozen();
+            await matched;
+            if (changes.any()) shot = undefined;
+          } finally {
+            changes.stop();
+          }
           const why = routeSpecs.test(testPath) ? notThroughRoutes(options.routes) : undefined;
           if (why) {
             throw await refuse(
@@ -436,15 +474,7 @@ export function freezeScreenshots(options: FreezeScreenshotsOptions = {}): void 
                 'before the shot.',
             );
           }
-          const target = shotTarget(chai.util.flag(this, 'object'));
-          // On the live DOM, before the serializer: the HTML cannot tell a hidden mark from a shown one.
-          const triggers = visibleTriggers(target, document);
-          const dataMarks = visibleDataMarks(target, document);
-          const freeze = freezeShot(target, document, {
-            renameClasses,
-            dropInlineStyles,
-            emptyElements,
-          });
+          const { triggers, dataMarks, freeze } = shot ?? frozen();
           const payload: ScreenshotFreezePayload = {
             name,
             test,
@@ -512,6 +542,9 @@ export function freezeScreenshots(options: FreezeScreenshotsOptions = {}): void 
           for (const viewport of viewports ?? []) {
             const size = viewportSize(viewport, own);
             await page.viewport(size.width, size.height);
+            // Before the scheme changes, always: a widget that measures itself when its theme changes
+            // (xterm.js) must find its new size, not race with it.
+            if (schemes) await settle();
             await shootSchemes(viewport, size);
           }
         } finally {
@@ -563,6 +596,25 @@ const MAX_SETTLE_ROUNDS = 4;
  *   module and lock the TestBed's configuration for the rest of the test).
  */
 async function settle(): Promise<void> {
+  const changes = documentChanges();
+  const app = vi.isFakeTimers() ? undefined : testBedApplication();
+  try {
+    for (let round = 1; round <= MAX_SETTLE_ROUNDS; round++) {
+      changes.any();
+      await drawn();
+      // Asked after the round: change detection the round scheduled makes the app unstable again.
+      let stable = !app;
+      void app?.whenStable().then(() => (stable = true));
+      await turn();
+      if (stable && !changes.any()) return;
+    }
+  } finally {
+    changes.stop();
+  }
+}
+
+/** Watches the document: `any()` says whether a node, attribute or text changed since it was asked last. */
+function documentChanges(): { any(): boolean; stop(): void } {
   let changed = false;
   const observer = new MutationObserver(() => (changed = true));
   observer.observe(document, {
@@ -571,20 +623,34 @@ async function settle(): Promise<void> {
     attributes: true,
     characterData: true,
   });
-  const app = vi.isFakeTimers() ? undefined : testBedApplication();
-  try {
-    for (let round = 1; round <= MAX_SETTLE_ROUNDS; round++) {
+  return {
+    any: () => {
+      const since = observer.takeRecords().length > 0 || changed;
       changed = false;
-      await drawn();
-      // Asked after the round: change detection the round scheduled makes the app unstable again.
-      let stable = !app;
-      void app?.whenStable().then(() => (stable = true));
-      await turn();
-      if (stable && !changed && observer.takeRecords().length === 0) return;
-    }
-  } finally {
-    observer.disconnect();
+      return since;
+    },
+    stop: () => observer.disconnect(),
+  };
+}
+
+/**
+ * Where an element lies in the browser's page: its box in this document, moved by the frames around
+ * it (Vitest runs the tests in one, and `scrollIntoView()` scrolls the page around it too). `null`
+ * where a frame cannot be read or is drawn at another scale; the capture then asks Playwright.
+ */
+export function boxOnPage(element: Element): DOMRectInit | null {
+  let { x, y } = element.getBoundingClientRect();
+  const { width, height } = element.getBoundingClientRect();
+  for (let view = element.ownerDocument.defaultView; view && view !== view.parent;) {
+    const frame = view.frameElement;
+    if (!frame) return null;
+    const around = frame.getBoundingClientRect();
+    if (around.width !== view.innerWidth || around.height !== view.innerHeight) return null;
+    x += around.x;
+    y += around.y;
+    view = view.parent as typeof view;
   }
+  return { x, y, width, height };
 }
 
 /** One real frame drawn (its resize observers run after its callbacks), and the task after it. */

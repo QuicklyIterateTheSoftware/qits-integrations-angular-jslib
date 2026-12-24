@@ -37,6 +37,7 @@ import {
   FREEZE_ROUTES_COMMAND,
   OFFLINE_OPT_OUT_COMMAND,
   OUTCOMES_COMMAND,
+  SHOT_BOX_COMMAND,
   freezeWriter,
 } from './freezes.mjs';
 
@@ -166,6 +167,19 @@ function wholePixels({ x, y, width, height }) {
   };
 }
 
+/** Playwright page → the box of the shot about to be taken: `{ name, box }`. */
+const shotBoxes = new WeakMap();
+
+/**
+ * The `qitsShotBox` command: where the element of the shot `name` lies in the test page, which
+ * `freezeScreenshots()` knows at once and Playwright takes two round trips to find out. Named, so a
+ * box can only ever serve its own shot.
+ */
+export function setShotBox(context, name, box) {
+  if (context?.page) shotBoxes.set(context.page, { name, box });
+  return null;
+}
+
 /** Playwright page → its DevTools session, one for all captures; `null` where there is none. */
 const devtools = new WeakMap();
 
@@ -192,15 +206,18 @@ function devtoolsOf(page) {
  * is the reference's, so a capture that came too early, or that needed that style sheet, can only
  * miss and be taken again by Vitest, never pass.
  */
-async function captureInView(context, element, screenshotOptions) {
+async function captureInView(context, name, element, screenshotOptions) {
   const page = context.page;
   if (typeof page?.context !== 'function' || typeof page.viewportSize !== 'function') return null;
   if (!element?.selector || typeof context.iframe?.locator !== 'function') return null;
   const { mask, style, omitBackground, scale } = screenshotOptions;
   if (mask || style || omitBackground || scale !== 'device') return null;
   const viewport = page.viewportSize();
-  const box = viewport && (await context.iframe.locator(element.selector).boundingBox());
-  if (!box) return null;
+  const given = shotBoxes.get(page);
+  shotBoxes.delete(page);
+  const box =
+    given?.name === name ? given.box : await context.iframe.locator(element.selector).boundingBox();
+  if (!viewport || !box) return null;
   const clip = { ...wholePixels(box), scale: 1 };
   const inView =
     clip.x >= 0 &&
@@ -270,22 +287,23 @@ export async function matchByHash(context, name, testName, options, refs) {
   if (existsSync(path)) return null;
   const ref = readRef(join(root, refs, `${toPosix(relative(root, path))}.ref`));
   if (ref === null) return null;
-  const buffer =
-    (await captureInView(context, options?.element, resolved.screenshotOptions)) ??
-    (
-      await context.triggerCommand(CAPTURE_COMMAND, `${Date.now()}-${basename(path)}`, {
+  const same = (bytes) =>
+    bytes?.length === ref.size && createHash('sha256').update(bytes).digest('hex') === ref.sha256;
+  let bytes = await captureInView(context, name, options?.element, resolved.screenshotOptions);
+  if (!same(bytes)) {
+    // Not taken, or not the reference: Vitest's own capture decides, as it did before the quick one.
+    const { buffer } = await context.triggerCommand(
+      CAPTURE_COMMAND,
+      `${Date.now()}-${basename(path)}`,
+      {
         ...resolved.screenshotOptions,
         save: false,
         element: options?.element,
         target: options?.target,
-      })
-    ).buffer;
-  const bytes = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer ?? []);
-  if (
-    bytes.length !== ref.size ||
-    createHash('sha256').update(bytes).digest('hex') !== ref.sha256
-  ) {
-    return null;
+      },
+    );
+    bytes = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer ?? []);
+    if (!same(bytes)) return null;
   }
   mkdirSync(dirname(path), { recursive: true });
   writeFileSync(path, bytes);
@@ -417,6 +435,7 @@ export function screenshotReferences(options = {}) {
       return null;
     },
     [FREEZE_COLOR_SCHEME_COMMAND]: emulateColorScheme,
+    [SHOT_BOX_COMMAND]: setShotBox,
     [OFFLINE_OPT_OUT_COMMAND]: (context, optOut) => {
       writerFor(context).addOfflineOptOut(context.testPath, optOut);
       return null;

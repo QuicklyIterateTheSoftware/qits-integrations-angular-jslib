@@ -153,6 +153,7 @@ export const FREEZE_ROUTES_COMMAND = 'qitsFreezeRoutes';
 export const OUTCOMES_COMMAND = 'qitsOutcomes';
 export const FREEZE_COLOR_SCHEME_COMMAND = 'qitsColorScheme';
 export const OFFLINE_OPT_OUT_COMMAND = 'qitsOfflineOptOut';
+export const SHOT_BOX_COMMAND = 'qitsShotBox';
 
 /**
  * What the browser sends `qitsColorScheme` to reset the emulation (`RESET_COLOR_SCHEME` there): a
@@ -623,7 +624,13 @@ export function freezeWriter({
         dataMarks: dataMarksOf(dataMarks),
       };
       const freezes = pending.get(spec) ?? new Map();
-      freezes.set(file, { entry, html: stage(rewritten), assets, outcomes: outcomes ?? 0, shot: ++shots });
+      freezes.set(file, {
+        entry,
+        html: stage(rewritten),
+        assets,
+        outcomes: outcomes ?? 0,
+        shot: ++shots,
+      });
       pending.set(spec, freezes);
     },
 
