@@ -3,6 +3,7 @@ import {
   ChangeDetectionStrategy,
   Component,
   computed,
+  DestroyRef,
   DOCUMENT,
   inject,
   PLATFORM_ID,
@@ -14,19 +15,25 @@ import { exit, outcomes, returnTo, stay } from '../outcomes/outcomes';
 import { QitsExit } from '../outcomes/qits-exit.directive';
 import { QitsSignInError, QitsTokens, type QitsSignInFailure } from './qits-tokens';
 
-/** What the page shows for each failure reason; `null` is an error that is not a {@link QitsSignInError}. */
-const MESSAGES: Record<QitsSignInFailure | 'null', string> = {
+/** How long the page waits for the router to open the return path before it says that it did not. */
+const OPEN_TIMEOUT_MS = 15_000;
+
+/** Why the page shows its failure state: the sign-in failed, or it worked and the page did not open. */
+type Failure = QitsSignInFailure | 'not-opened';
+
+/** What the page shows for each failure; `null` is an error that is not a {@link QitsSignInError}. */
+const MESSAGES: Record<Failure | 'null', string> = {
   refused: 'The sign-in service refused the sign-in.',
   'unknown-state': 'This sign-in was started in another tab, or by an old link.',
   'no-code': 'The sign-in came back incomplete.',
   'not-swapped': 'The sign-in could not be finished: its code was wrong, already used or expired.',
   unavailable: 'The sign-in service cannot be reached right now. Try again in a moment.',
+  'not-opened': 'You are signed in, but the page did not open.',
   null: 'Something went wrong while signing in.',
 };
 
 type State =
-  | { readonly kind: 'signing-in' }
-  | { readonly kind: 'failed'; readonly reason: QitsSignInFailure | null };
+  { readonly kind: 'signing-in' } | { readonly kind: 'failed'; readonly reason: Failure | null };
 
 /**
  * Where the idp sends the visitor back after signing in (`<page origin>/auth/callback`): finishes
@@ -38,6 +45,10 @@ type State =
  * next sign-in, and a refusal would loop — while still logging the technical reason to the
  * console. Without `provideQitsBearerSignIn` nothing signs in this way, and the page goes on to
  * the root.
+ *
+ * A sign-in that worked must also leave this page (qits-5167). When the navigation has ended, or has
+ * not ended after {@link OPEN_TIMEOUT_MS}, and the page is still here, it shows the failure state
+ * with a message of its own. That records no second outcome: `sign-in:succeeded` already stands.
  *
  * Both ends are declared outcomes: `sign-in` (`succeeded`, the return; `failed`, the stay) has no
  * trigger on the page, so it is `triggered: false`; `sign-in-failed:restarted` is the link.
@@ -56,7 +67,7 @@ type State =
       }
       @case ('failed') {
         <div>
-          <h1>Sign-in failed</h1>
+          <h1>{{ heading() }}</h1>
           <p>{{ message() }}</p>
           <a [qitsExit]="failure.restarted">Start again</a>
         </div>
@@ -108,17 +119,29 @@ export class QitsAuthCallbackPage {
   );
   protected readonly failure = outcomes('sign-in-failed', { restarted: exit('') });
   protected readonly state = signal<State>({ kind: 'signing-in' });
+  /** Not "Sign-in failed" when the sign-in worked and only the page did not open. */
+  protected readonly heading = computed(() => {
+    const state = this.state();
+    return state.kind === 'failed' && state.reason === 'not-opened'
+      ? 'Page not opened'
+      : 'Sign-in failed';
+  });
   protected readonly message = computed(() => {
     const state = this.state();
     return state.kind === 'failed' ? MESSAGES[state.reason ?? 'null'] : '';
   });
 
+  /** The page was destroyed, or already said that the return path did not open. */
+  private done = false;
+  private openTimer: ReturnType<typeof setTimeout> | undefined;
+
   constructor() {
     if (!isPlatformBrowser(inject(PLATFORM_ID))) return;
+    inject(DestroyRef).onDestroy(() => this.finish());
     const tokens = inject(QitsTokens, { optional: true });
     const query = new URLSearchParams(inject(DOCUMENT).location.search);
     (tokens ? tokens.complete(query) : Promise.resolve('/')).then(
-      (path) => this.signIn.succeeded.go(path, { replaceUrl: true }),
+      (path) => this.open(path),
       (error: unknown) => {
         console.error('Sign-in failed; open / to try again.', error);
         this.signIn.failed.reach();
@@ -128,6 +151,38 @@ export class QitsAuthCallbackPage {
         });
       },
     );
+  }
+
+  /**
+   * Goes on to `path`. Any end of the navigation that leaves this page standing is a failure, also
+   * `true`: the router answers that for a navigation to the route it is already on.
+   */
+  private async open(path: string): Promise<void> {
+    if (!this.done) {
+      this.openTimer = setTimeout(
+        () => this.notOpened(`The navigation did not end within ${OPEN_TIMEOUT_MS} ms.`),
+        OPEN_TIMEOUT_MS,
+      );
+    }
+    try {
+      const answer = await this.signIn.succeeded.go(path, { replaceUrl: true });
+      this.notOpened(`The navigation ended with ${answer}.`);
+    } catch (error) {
+      this.notOpened(error);
+    }
+  }
+
+  /** Shows that the return path did not open; nothing once the page is {@link done}. */
+  private notOpened(cause: unknown): void {
+    if (this.done) return;
+    this.finish();
+    console.error('Signed in, but the page did not open; open / to try again.', cause);
+    this.state.set({ kind: 'failed', reason: 'not-opened' });
+  }
+
+  private finish(): void {
+    this.done = true;
+    clearTimeout(this.openTimer);
   }
 }
 

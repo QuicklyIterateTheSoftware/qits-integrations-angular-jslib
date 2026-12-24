@@ -10,7 +10,7 @@ import {
   type Signal,
 } from '@angular/core';
 import { randomToken, s256Challenge } from './pkce';
-import { CALLBACK_PATH, QITS_SIGN_IN } from './sign-in-settings';
+import { CALLBACK_PATH, isCallbackUrl, QITS_SIGN_IN } from './sign-in-settings';
 
 /** Refresh this long before the access token expires. */
 export const REFRESH_AHEAD_MS = 60_000;
@@ -210,7 +210,9 @@ export class QitsTokens {
 
   /**
    * Finishes a sign-in that came back to `/auth/callback` (`QitsAuthCallbackPage`): takes the
-   * callback's query, answers the path to go on to, or throws.
+   * callback's query, answers the path to go on to, or throws. A sign-in that started on the
+   * callback page goes on to `/`: the callback's own address would keep the same page open
+   * (qits-5167).
    */
   async complete(query: URLSearchParams): Promise<string> {
     const state = query.get('state') ?? '';
@@ -248,7 +250,7 @@ export class QitsTokens {
     if (typeof answer === 'string') {
       throw new QitsSignInError('not-swapped', 'The idp did not swap the code for tokens.');
     }
-    return pending.returnPath;
+    return isCallbackUrl(pending.returnPath) ? '/' : pending.returnPath;
   }
 
   /** A valid access token, refreshed first when needed; null when there is no way to get one. */

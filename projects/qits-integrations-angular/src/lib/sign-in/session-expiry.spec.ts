@@ -18,13 +18,12 @@ describe('QitsSessionExpiry', () => {
   let navigate: ReturnType<typeof vi.spyOn>;
   let records: OutcomeRecord[];
 
-  function expiry(): QitsSessionExpiry {
+  function expiry(
+    location = { pathname: '/projects/qits', search: '?tab=work' },
+  ): QitsSessionExpiry {
     TestBed.configureTestingModule({
       providers: [
-        {
-          provide: DOCUMENT,
-          useValue: { location: { pathname: '/projects/qits', search: '?tab=work' } },
-        },
+        { provide: DOCUMENT, useValue: { location } },
         {
           provide: QitsTokens,
           useValue: {
@@ -90,4 +89,17 @@ describe('QitsSessionExpiry', () => {
       },
     ]);
   });
+
+  it.each<QitsTokenFailure>(['refused', 'unavailable'])(
+    'does nothing on the callback page when the last refresh was %s (qits-5167)',
+    async (lastFailure) => {
+      failure = lastFailure;
+      expiry({ pathname: '/auth/callback', search: '?code=C&state=S' }).signIn();
+      await settle();
+      expect(signIns).toEqual([]);
+      expect(leave).not.toHaveBeenCalled();
+      expect(navigate).not.toHaveBeenCalled();
+      expect(records).toEqual([]);
+    },
+  );
 });

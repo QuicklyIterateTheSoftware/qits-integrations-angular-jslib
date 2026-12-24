@@ -77,6 +77,11 @@ style:
   not streamed — streaming fetch bodies need `duplex`. `captureApiAvailable()` probes the same
   target with a bare `OPTIONS` before the button mounts: 204 (qits' CORS route) ⇒ show, 404 or
   unreachable ⇒ stay hidden — the relay proves intent, the probe proves the POST would land.
+  With a router, `with-feature-capture.ts` sends it only once a navigation has ended outside
+  `/auth/callback` (qits-5167): it runs once per page load, and there is no bearer on that page yet.
+  `ROUTES` tells whether the app has a router, because `Router` is provided in root and always
+  injects. A navigation that already ended is read from `lastSuccessfulNavigation()`, because a
+  cancelled first one leaves `navigated` true and `url` `/`.
 - `postCapture(payload, url, fetchFn)` — the ingest requires a person's bearer and answers
   `201 {"work":{"qualifiedId"}}` (a filed ticket, not a workspace). `fetchFn` defaults to
   `window.fetch` resolved at call time (specs replace it); the button passes `QitsBearerFetch`.
@@ -127,6 +132,12 @@ sign-in, `core/auth/dev-*.ts`, with the `dev` naming dropped):
   5xx, a rejected fetch or the timeout is `unavailable` (tokens kept), a 4xx `refused` (logout).
   `lastFailure()` records only refreshes: an unavailable code swap with no tokens held must not
   make the guard report an outage without ever asking the idp again (`complete()` throws instead).
+  `complete()` answers `/` for a return path that is the callback itself (qits-5167): the router
+  would stay on the same route, keep the page and still answer `true`.
+- `auth-callback.page.ts` — finishes the sign-in, then opens the return path. Whatever the
+  navigation answers (`true` too), a page that is still there afterwards, or after 15 s, shows its
+  `not-opened` message with Start again and logs the cause (qits-5167). That reason stays local to
+  the page, and records no `sign-in:failed`: `sign-in:succeeded` is already recorded.
 - `sign-in-settings.ts` — `platformDomainOf()` (first label `qits` = apex) and `isPlatformUrl()`
   (same origin, `https` at/under the platform domain `qits.<domain>`, or exactly
   `https://nodes.<domain>`, compared as written, qits-5014; never `public.<domain>`,
@@ -193,7 +204,8 @@ declared once and checked by the compiler.
   `session-expired:unavailable`, the same exit through `go()`, qits-2250),
   which `qitsBearerInterceptor` (resolved lazily through its `Injector`, because `outcomes()`
   injects the `Router` only that path needs) and `QitsBearerFetch` call on a 401 that no refresh
-  helps, in place of `login()`; its `provides` are `qitsBearerInterceptor` and `QitsBearerFetch`.
+  helps, in place of `login()`. On `/auth/callback` its `signIn()` does nothing (qits-5167): a second
+  sign-in from there would return to the callback itself. Its `provides` are `qitsBearerInterceptor` and `QitsBearerFetch`.
   Their specs provide `provideRouter([])`, `QitsSessionExpiry` and a `QITS_LEAVE_APP` spy, as any
   test reaching an external does. These slugs are the library's; an app must not reuse them.
   `scripts/library-outcomes.mjs` (`pnpm outcomes:library`) reads them with the screenshot reader's

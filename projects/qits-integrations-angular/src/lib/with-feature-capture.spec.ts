@@ -1,7 +1,21 @@
-import { ApplicationRef, EnvironmentInjector } from '@angular/core';
+import { APP_BASE_HREF } from '@angular/common';
+import { MOCK_PLATFORM_LOCATION_CONFIG } from '@angular/common/testing';
+import {
+  ApplicationRef,
+  Component,
+  EnvironmentInjector,
+  type EnvironmentProviders,
+  type Provider,
+} from '@angular/core';
 import { TestBed } from '@angular/core/testing';
+import { provideRouter, Router, RouterOutlet, type Routes } from '@angular/router';
+import type { Subscription } from 'rxjs';
 import { captureOptions, resetCaptureForTesting, setCaptureRelay } from './capture-config';
+import type { CaptureFeatureOptions } from './capture-config';
 import { provideQitsIntegration } from './provide-qits-integration';
+import { qitsAuthCallbackRoute } from './sign-in/auth-callback.page';
+import { provideQitsBearerSignIn } from './sign-in/provide-qits-bearer-sign-in';
+import { pendingKey, QITS_SIGN_IN_FETCH } from './sign-in/qits-tokens';
 import {
   mountCaptureButton,
   resetCaptureButtonMountForTesting,
@@ -117,5 +131,207 @@ describe('withFeatureCapture', () => {
     TestBed.configureTestingModule({ providers: [provideQitsIntegration(withFeatureCapture())] });
     await mount();
     expect(document.querySelector('qits-capture-button')).toBeNull();
+  });
+});
+
+@Component({
+  selector: 'qits-capture-spec-root',
+  imports: [RouterOutlet],
+  template: '<router-outlet />',
+})
+class RoutedRoot {}
+
+@Component({ selector: 'qits-capture-spec-root', template: '' })
+class PlainRoot {}
+
+@Component({ template: 'page' })
+class Page {}
+
+/** The bootstrap listener in a bootstrapped app: when it probes (qits-5167). */
+describe('withFeatureCapture at bootstrap', () => {
+  const INGEST_URL = 'https://workspaces.qits.example.test/workspaces/api/capture';
+  const CALLBACK = '/auth/callback?code=C&state=S';
+  const PAGES: Routes = [
+    { path: 'auth/callback', component: Page },
+    { path: '**', component: Page },
+  ];
+
+  let originalFetch: typeof fetch;
+  let probe: ReturnType<typeof vi.fn>;
+  let host: HTMLElement;
+  let subscriptions: Subscription[];
+
+  /** An app opened at `url`, up to the point where it bootstraps. */
+  function configure(
+    providers: (Provider | EnvironmentProviders)[],
+    { url = '/', options }: { url?: string; options?: CaptureFeatureOptions } = {},
+  ): void {
+    TestBed.configureTestingModule({
+      providers: [
+        { provide: APP_BASE_HREF, useValue: '/' },
+        {
+          provide: MOCK_PLATFORM_LOCATION_CONFIG,
+          useValue: { startUrl: `http://localhost${url}` },
+        },
+        provideQitsIntegration(withFeatureCapture(options)),
+        ...providers,
+      ],
+    });
+  }
+
+  /** Bootstraps `root`, which runs the listeners and the router's initial navigation. */
+  async function bootstrap(root: typeof RoutedRoot | typeof PlainRoot = RoutedRoot): Promise<void> {
+    // From here on, so not the route telemetry's own, which an app initializer opened.
+    const events = TestBed.inject(Router).events;
+    const subscribe = events.subscribe.bind(events) as (next: unknown) => Subscription;
+    vi.spyOn(events, 'subscribe').mockImplementation(((next: unknown) => {
+      const subscription = subscribe(next);
+      subscriptions.push(subscription);
+      return subscription;
+    }) as typeof events.subscribe);
+    TestBed.inject(ApplicationRef).bootstrap(root, host);
+    await settle();
+  }
+
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
+  const buttons = () => document.querySelectorAll('qits-capture-button').length;
+  /** Whether the bootstrap left a subscription to the router's events open. */
+  const waiting = () => subscriptions.some((subscription) => !subscription.closed);
+
+  beforeEach(() => {
+    originalFetch = window.fetch;
+    subscriptions = [];
+    probe = vi.fn().mockResolvedValue({ ok: true, status: 204 });
+    window.fetch = probe as unknown as typeof fetch;
+    host = document.body.appendChild(document.createElement('qits-capture-spec-root'));
+    setCaptureRelay({ ingestUrl: INGEST_URL, resourceAttributes: {} });
+  });
+
+  afterEach(() => {
+    window.fetch = originalFetch;
+    TestBed.resetTestingModule();
+    host.remove();
+    resetCaptureForTesting();
+    resetCaptureButtonMountForTesting();
+    document.querySelectorAll('qits-capture-button').forEach((el) => el.remove());
+    sessionStorage.clear();
+    localStorage.clear();
+    history.replaceState({}, '', '/');
+  });
+
+  it('waits for a fresh sign-in, then probes once with its bearer and mounts the button', async () => {
+    const clientId = 'qits-spa';
+    const calls: { url: string; authorization: string | null }[] = [];
+    let answerSwap!: (response: Response) => void;
+    sessionStorage.setItem(
+      pendingKey(clientId, 'S'),
+      JSON.stringify({ verifier: 'V', returnPath: '/projects/qits' }),
+    );
+    history.replaceState({}, '', CALLBACK);
+    configure(
+      [
+        provideRouter([qitsAuthCallbackRoute, { path: '**', component: Page }]),
+        provideQitsBearerSignIn({ clientId, platformDomain: 'qits.example.test' }),
+        {
+          provide: QITS_SIGN_IN_FETCH,
+          useValue: async (url: string, init: RequestInit) => {
+            if (url.endsWith('/idp/token')) {
+              return new Promise<Response>((resolve) => (answerSwap = resolve));
+            }
+            const authorization = new Headers(init.headers).get('authorization');
+            calls.push({ url, authorization });
+            return new Response(null, { status: authorization ? 204 : 401 });
+          },
+        },
+      ],
+      { url: CALLBACK },
+    );
+    await bootstrap();
+    expect(TestBed.inject(Router).url).toBe(CALLBACK);
+    expect(calls).toEqual([]);
+
+    answerSwap(new Response(JSON.stringify({ access_token: 'T', expires_in: 900 })));
+    await settle();
+    expect(TestBed.inject(Router).url).toBe('/projects/qits');
+    expect(calls).toEqual([{ url: INGEST_URL, authorization: 'Bearer T' }]);
+    expect(buttons()).toBe(1);
+
+    await TestBed.inject(Router).navigateByUrl('/elsewhere');
+    await settle();
+    expect(calls).toHaveLength(1);
+    expect(waiting()).toBe(false);
+  });
+
+  it('probes after the first navigation of an app that opens on another page', async () => {
+    configure([provideRouter(PAGES)], { url: '/projects/qits?from=/auth/callback' });
+    await bootstrap();
+    expect(probe).toHaveBeenCalledExactlyOnceWith(INGEST_URL, { method: 'OPTIONS' });
+    expect(buttons()).toBe(1);
+  });
+
+  it('judges a navigation by where its redirects end', async () => {
+    configure([provideRouter([{ path: 'old', redirectTo: 'auth/callback' }, ...PAGES])], {
+      url: '/old',
+    });
+    await bootstrap();
+    expect(TestBed.inject(Router).url).toBe('/auth/callback');
+    expect(probe).not.toHaveBeenCalled();
+  });
+
+  it('probes at once when a navigation to a page has already ended', async () => {
+    configure([provideRouter(PAGES)]);
+    await TestBed.inject(Router).navigateByUrl('/projects/qits');
+    await bootstrap();
+    expect(probe).toHaveBeenCalledOnce();
+    expect(waiting()).toBe(false);
+  });
+
+  it('still waits when the navigation that has already ended opened the callback', async () => {
+    configure([provideRouter(PAGES)], { url: CALLBACK });
+    await TestBed.inject(Router).navigateByUrl(CALLBACK);
+    await bootstrap();
+    expect(probe).not.toHaveBeenCalled();
+    await TestBed.inject(Router).navigateByUrl('/projects/qits');
+    await settle();
+    expect(probe).toHaveBeenCalledOnce();
+  });
+
+  it('still waits when the only navigation so far was refused', async () => {
+    configure([
+      provideRouter([{ path: 'refused', component: Page, canActivate: [() => false] }, ...PAGES]),
+    ]);
+    await TestBed.inject(Router).navigateByUrl('/refused');
+    await bootstrap();
+    expect(probe).not.toHaveBeenCalled();
+    expect(waiting()).toBe(true);
+  });
+
+  it('probes at once in an app without a router', async () => {
+    configure([]);
+    await bootstrap(PlainRoot);
+    expect(probe).toHaveBeenCalledOnce();
+    expect(buttons()).toBe(1);
+  });
+
+  it('stops waiting when the app is destroyed on the callback page', async () => {
+    configure([provideRouter(PAGES)], { url: CALLBACK });
+    await bootstrap();
+    expect(waiting()).toBe(true);
+    TestBed.resetTestingModule();
+    expect(waiting()).toBe(false);
+    expect(probe).not.toHaveBeenCalled();
+  });
+
+  it.each<[string, boolean, CaptureFeatureOptions]>([
+    ['capture is dark', false, {}],
+    ['the app renders no button', true, { renderButton: false }],
+  ])('neither waits nor probes when %s', async (_name, lit, options) => {
+    if (!lit) setCaptureRelay(null);
+    configure([provideRouter(PAGES)], { url: CALLBACK, options });
+    await bootstrap();
+    expect(waiting()).toBe(false);
+    await TestBed.inject(Router).navigateByUrl('/projects/qits');
+    await settle();
+    expect(probe).not.toHaveBeenCalled();
   });
 });

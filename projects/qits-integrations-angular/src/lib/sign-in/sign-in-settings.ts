@@ -37,6 +37,11 @@ export interface QitsSignInSettings {
 /** The route the idp sends the visitor back to; the redirect URI is `<page origin>/auth/callback`. */
 export const CALLBACK_PATH = '/auth/callback';
 
+/** Whether an in-app URL is {@link CALLBACK_PATH}, whatever its query and fragment (qits-5167). */
+export function isCallbackUrl(url: string): boolean {
+  return url.split(/[?#]/, 1)[0] === CALLBACK_PATH;
+}
+
 /** The sign-in's settings. `provideQitsBearerSignIn` provides it; a spec may give its own. */
 export const QITS_SIGN_IN = new InjectionToken<QitsSignInSettings>('QITS_SIGN_IN');
 
