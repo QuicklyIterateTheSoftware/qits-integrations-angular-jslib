@@ -13,6 +13,7 @@ import type { Subscription } from 'rxjs';
 import { captureOptions, resetCaptureForTesting, setCaptureRelay } from './capture-config';
 import type { CaptureFeatureOptions } from './capture-config';
 import { provideQitsIntegration } from './provide-qits-integration';
+import { resetRouteContextForTesting } from './route-context';
 import { qitsAuthCallbackRoute } from './sign-in/auth-callback.page';
 import { provideQitsBearerSignIn } from './sign-in/provide-qits-bearer-sign-in';
 import { pendingKey, QITS_SIGN_IN_FETCH } from './sign-in/qits-tokens';
@@ -211,6 +212,7 @@ describe('withFeatureCapture at bootstrap', () => {
     window.fetch = originalFetch;
     TestBed.resetTestingModule();
     host.remove();
+    resetRouteContextForTesting(); // spec files share a worker's modules, and so this route
     resetCaptureForTesting();
     resetCaptureButtonMountForTesting();
     document.querySelectorAll('qits-capture-button').forEach((el) => el.remove());
