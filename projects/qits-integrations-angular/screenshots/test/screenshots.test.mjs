@@ -894,7 +894,7 @@ describe('screenshot freezes', () => {
     children: { allTests: () => tests.map((t) => ({ result: () => ({ state: t }) })) },
   });
   /** A run: `shots` maps a spec to the freezes it sends (name → html), `modules` its outcomes. */
-  function run(
+  async function run(
     root,
     { shots = {}, modules, routes, options = { freezes: true }, config = {}, specifications = [] },
   ) {
@@ -908,7 +908,7 @@ describe('screenshot freezes', () => {
     for (const [spec, freezes] of Object.entries(shots)) {
       for (const [name, html] of Object.entries(freezes)) {
         const records = [{ provider: 'qits-projects-service', state: 's', operationId: 'op' }];
-        qitsFreeze(
+        await qitsFreeze(
           { testPath: join(root, spec) },
           {
             name,
@@ -972,12 +972,12 @@ describe('screenshot freezes', () => {
     assert.equal(project.config.browser.commands, undefined);
   });
 
-  it('writes each freeze, copies its assets and writes the manifest', () => {
+  it('writes each freeze, copies its assets and writes the manifest', async () => {
     const root = app({ [PAGE]: 'spec', [CARD]: 'spec', 'src/fonts/inter.woff2': 'font' });
     const font =
       '<style>@font-face { src: url("qits-freeze-asset:/src/fonts/inter.woff2"); }</style>';
     const routes = [{ path: 'projects', fullPath: 'projects' }];
-    run(root, {
+    await run(root, {
       routes,
       shots: {
         [PAGE]: { list: `${font}<p>list</p>`, 'menu/open': '<p>menu</p>' },
@@ -1049,7 +1049,7 @@ describe('screenshot freezes', () => {
     ]);
   });
 
-  it('keeps the paths a record answered, and writes no key without one (qits-4747)', () => {
+  it('keeps the paths a record answered, and writes no key without one (qits-4747)', async () => {
     const root = app({ [PAGE]: 'spec' });
     const project = { config: { root, browser: { enabled: true } } };
     const vitest = { config: { reporters: [] } };
@@ -1057,7 +1057,7 @@ describe('screenshot freezes', () => {
     const [reporter] = vitest.config.reporters;
     reporter.onTestRunStart([]);
     const op = { provider: 'p', state: 's', operationId: 'op' };
-    project.config.browser.commands.qitsFreeze(
+    await project.config.browser.commands.qitsFreeze(
       { testPath: join(root, PAGE) },
       {
         name: 'list',
@@ -1077,13 +1077,15 @@ describe('screenshot freezes', () => {
     ]);
   });
 
-  it('names the route of the page and layout specs under the routes directory only', () => {
+  it('names the route of the page and layout specs under the routes directory only', async () => {
     const LAYOUT = 'src/app/routes/projects/[slug]/work/work.layout.browser.spec.ts';
     const PATTERN = 'src/app/patterns/list/list.page.browser.spec.ts';
     const SHELL = 'src/app/layout/shell/shell.layout.browser.spec.ts';
     const specs = [PAGE, LAYOUT, PATTERN, SHELL];
     const root = app(Object.fromEntries(specs.map((spec) => [spec, 'spec'])));
-    run(root, { shots: Object.fromEntries(specs.map((spec) => [spec, { shot: '<p>x</p>' }])) });
+    await run(root, {
+      shots: Object.fromEntries(specs.map((spec) => [spec, { shot: '<p>x</p>' }])),
+    });
     const routes = Object.fromEntries(manifest(root).freezes.map((f) => [f.spec, f.route]));
     assert.deepEqual(routes, {
       [PAGE]: 'projects',
@@ -1098,10 +1100,10 @@ describe('screenshot freezes', () => {
     });
   });
 
-  it('replaces only what a run saw completely', () => {
+  it('replaces only what a run saw completely', async () => {
     const gone = 'src/app/gone/gone.browser.spec.ts';
     const root = app({ [PAGE]: 'spec', [CARD]: 'spec', [gone]: 'spec', 'src/a.png': 'png' });
-    run(root, {
+    await run(root, {
       routes: [{ path: 'projects', fullPath: 'projects' }],
       shots: {
         [PAGE]: { list: '<p>1</p>', old: '<img src="qits-freeze-asset:/src/a.png">' },
@@ -1111,7 +1113,7 @@ describe('screenshot freezes', () => {
     });
     rmSync(join(root, gone));
     // PAGE ran completely without "old"; CARD failed after a changed shot; no routes were sent.
-    run(root, {
+    await run(root, {
       shots: { [PAGE]: { list: '<p>2</p>' }, [CARD]: { card: '<p>2</p>' } },
       modules: [module(root, PAGE), module(root, CARD, 'failed')],
     });
@@ -1127,10 +1129,10 @@ describe('screenshot freezes', () => {
     assert.deepEqual(manifest(root).routes, [{ path: 'projects', fullPath: 'projects' }]);
   });
 
-  it('replaces the freezes of a spec whose other tests skip themselves', () => {
+  it('replaces the freezes of a spec whose other tests skip themselves', async () => {
     const root = app({ [CARD]: "it.skip('held', () => {});" });
-    run(root, { shots: { [CARD]: { a: '<p>1</p>', old: '<p>1</p>' } } });
-    run(root, {
+    await run(root, { shots: { [CARD]: { a: '<p>1</p>', old: '<p>1</p>' } } });
+    await run(root, {
       shots: { [CARD]: { a: '<p>2</p>' } },
       modules: [module(root, CARD, 'passed', ['passed', 'skipped'])],
     });
@@ -1143,7 +1145,7 @@ describe('screenshot freezes', () => {
     assert.equal(completeForFreezes(module(root, CARD, 'skipped', ['skipped'])), true);
   });
 
-  it('keeps the freezes of a spec the run narrowed, or that failed or did not finish', () => {
+  it('keeps the freezes of a spec the run narrowed, or that failed or did not finish', async () => {
     const narrowedRuns = [
       { config: { testNamePattern: /a/ } },
       { config: { tagsFilter: ['slow'] } },
@@ -1153,8 +1155,8 @@ describe('screenshot freezes', () => {
     ];
     for (const narrowed of narrowedRuns) {
       const root = app({ [CARD]: 'spec' });
-      run(root, { shots: { [CARD]: { a: '<p>1</p>', b: '<p>1</p>' } } });
-      run(root, {
+      await run(root, { shots: { [CARD]: { a: '<p>1</p>', b: '<p>1</p>' } } });
+      await run(root, {
         ...narrowed,
         specifications: narrowed.specifications?.(root) ?? [],
         shots: { [CARD]: { a: '<p>2</p>' } },
@@ -1166,7 +1168,7 @@ describe('screenshot freezes', () => {
       assert.equal('skipped' in recorded(root).specs[CARD], false, JSON.stringify(narrowed));
     }
     const only = app({ [CARD]: "it.only('a', () => {});" });
-    run(only, {
+    await run(only, {
       shots: { [CARD]: { a: '<p>1</p>' } },
       modules: [module(only, CARD, 'passed', ['passed', 'skipped'])],
     });
@@ -1190,14 +1192,14 @@ describe('screenshot freezes', () => {
 
   // Ticket qits-2046: what each shot says it shows, and the preset width it was taken at.
   /** Sends `payloads` (beside name and test: kind, viewport) for CARD and ends the run. */
-  function send(root, payloads, modules) {
+  async function send(root, payloads, modules) {
     const vitest = { config: { reporters: [] } };
     const project = { config: { root, browser: { enabled: true } } };
     screenshotReferences({ freezes: true }).configureVitest({ vitest, project });
     const [reporter] = vitest.config.reporters;
     reporter.onTestRunStart([]);
     for (const payload of payloads) {
-      project.config.browser.commands.qitsFreeze(
+      await project.config.browser.commands.qitsFreeze(
         { testPath: join(root, CARD) },
         { test: 't', html: `<p>${payload.name}</p>`, route: null, records: [], ...payload },
       );
@@ -1205,9 +1207,9 @@ describe('screenshot freezes', () => {
     reporter.onTestRunEnd(modules ?? [module(root, CARD)]);
   }
 
-  it('records the kind each shot gave, and null for none or one outside the enum', () => {
+  it('records the kind each shot gave, and null for none or one outside the enum', async () => {
     const root = app({ [CARD]: 'spec' });
-    send(root, [
+    await send(root, [
       { name: 'data', kind: 'DATA' },
       { name: 'empty', kind: 'NO_DATA' },
       { name: 'waiting', kind: 'PENDING' },
@@ -1228,9 +1230,9 @@ describe('screenshot freezes', () => {
     );
   });
 
-  it('names the freeze of a shot at a preset width <name>-<viewport>.html, the name unchanged', () => {
+  it('names the freeze of a shot at a preset width <name>-<viewport>.html, the name unchanged', async () => {
     const root = app({ [CARD]: 'spec' });
-    send(root, [
+    await send(root, [
       ...['PHONE', 'TABLET', 'DESKTOP'].map((viewport) => ({
         name: 'menu/open',
         kind: 'DATA',
@@ -1258,9 +1260,9 @@ describe('screenshot freezes', () => {
   // Ticket qits-2083: the colour scheme each shot was taken in, with freezeScreenshots({ colorSchemes }).
   const BOTH = ['LIGHT', 'DARK'];
 
-  it('names the freeze of a shot in a colour scheme with the scheme last, and records the option', () => {
+  it('names the freeze of a shot in a colour scheme with the scheme last, and records the option', async () => {
     const root = app({ [CARD]: 'spec' });
-    send(root, [
+    await send(root, [
       ...['PHONE', 'DESKTOP'].flatMap((viewport) =>
         BOTH.map((colorScheme) => ({
           name: 'list',
@@ -1330,22 +1332,22 @@ describe('screenshot freezes', () => {
     assert.equal(RESET_COLOR_SCHEME, 'reset');
   });
 
-  it('keeps the colour-scheme option across a run that froze nothing, and drops it with the option', () => {
+  it('keeps the colour-scheme option across a run that froze nothing, and drops it with the option', async () => {
     const root = app({ [CARD]: 'spec' });
     const shot = { name: 'list', kind: 'DATA', colorSchemes: BOTH, colorSchemeReason: null };
-    send(
+    await send(
       root,
       BOTH.map((colorScheme) => ({ ...shot, colorScheme })),
     );
     // A run in which CARD did not run: nothing carried the option, the old manifest's stays.
-    send(root, [], []);
+    await send(root, [], []);
     assert.deepEqual(manifest(root).colorSchemes, BOTH);
     assert.deepEqual(
       manifest(root).freezes.map((f) => f.colorScheme),
       ['DARK', 'LIGHT'],
     );
     // A run whose payloads carry no option (the app dropped it): the keys go, as before it.
-    send(root, [{ name: 'list', kind: 'DATA', colorScheme: null, colorSchemes: null }]);
+    await send(root, [{ name: 'list', kind: 'DATA', colorScheme: null, colorSchemes: null }]);
     const written = manifest(root);
     assert.equal('colorSchemes' in written, false);
     assert.deepEqual(
@@ -1354,10 +1356,10 @@ describe('screenshot freezes', () => {
     );
   });
 
-  it('records the colour schemes the payloads carried in the orphan record (qits-2107)', () => {
+  it('records the colour schemes the payloads carried in the orphan record (qits-2107)', async () => {
     const root = app({ [CARD]: 'spec' });
     const shot = { name: 'list', kind: 'DATA', colorSchemes: BOTH, colorSchemeReason: null };
-    send(
+    await send(
       root,
       BOTH.map((colorScheme) => ({ ...shot, colorScheme })),
     );
@@ -1369,10 +1371,10 @@ describe('screenshot freezes', () => {
       'specs',
     ]);
     // Payloads without the option: null.
-    send(root, [{ name: 'list', kind: 'DATA', colorScheme: null, colorSchemes: null }]);
+    await send(root, [{ name: 'list', kind: 'DATA', colorScheme: null, colorSchemes: null }]);
     assert.equal(recorded(root).colorSchemes, null);
     // A run that sent no payload: absent (the manifest keeps its own).
-    send(root, [], []);
+    await send(root, [], []);
     assert.equal('colorSchemes' in recorded(root), false);
   });
 
@@ -1396,7 +1398,7 @@ describe('screenshot freezes', () => {
     assert.equal(calls.length, 2);
   });
 
-  it('reads a manifest written before kind and viewport, and writes its kept entries back with null', () => {
+  it('reads a manifest written before kind and viewport, and writes its kept entries back with null', async () => {
     const root = app({ [PAGE]: 'spec', [CARD]: 'spec' });
     const old = {
       file: `${PAGE}/list.html`,
@@ -1414,7 +1416,7 @@ describe('screenshot freezes', () => {
       `${JSON.stringify({ routes: [], freezes: [old], byRoute: { projects: [old.file] } })}\n`,
     );
     // PAGE did not run: its entry is kept as it was, and reads with the new fields as null.
-    send(root, [{ name: 'card', kind: 'DATA' }]);
+    await send(root, [{ name: 'card', kind: 'DATA' }]);
     assert.deepEqual(manifest(root).freezes, [
       { ...old, kind: null, viewport: null },
       {
@@ -1433,9 +1435,9 @@ describe('screenshot freezes', () => {
     assert.deepEqual(manifest(root).byRoute, { projects: [old.file] });
   });
 
-  it('takes another directory and other route specs', () => {
+  it('takes another directory and other route specs', async () => {
     const root = app({ [CARD]: 'spec' });
-    run(root, {
+    await run(root, {
       options: { freezes: { dir: 'out/freezes', routeSpecs: /card\.browser\.spec\.ts$/ } },
       shots: { [CARD]: { card: '<p>1</p>' } },
     });
@@ -1446,9 +1448,9 @@ describe('screenshot freezes', () => {
   });
 
   // Ticket qits-2141: the data marks (data-qits-source/-item/-field/-derived) a shot shows.
-  it('writes the data marks a shot sent, deduplicated and sorted, and no key when it sent none', () => {
+  it('writes the data marks a shot sent, deduplicated and sorted, and no key when it sent none', async () => {
     const root = app({ [CARD]: 'spec' });
-    send(root, [
+    await send(root, [
       {
         name: 'list',
         kind: 'DATA',
@@ -1517,13 +1519,13 @@ describe('screenshot freezes', () => {
     ]);
   });
 
-  it('keeps the data marks of a freeze kept from a spec the run did not complete', () => {
+  it('keeps the data marks of a freeze kept from a spec the run did not complete', async () => {
     const root = app({ [CARD]: 'spec' });
     const dataMarks = [{ source: 's', item: 'i', field: 'f', derived: [] }];
-    send(root, [{ name: 'list', kind: 'DATA', dataMarks }]);
+    await send(root, [{ name: 'list', kind: 'DATA', dataMarks }]);
     assert.deepEqual(manifest(root).freezes[0].dataMarks, dataMarks);
     // A run that failed before any shot: the old entry, and its data marks, are kept as they were.
-    send(root, [], [module(root, CARD, 'failed')]);
+    await send(root, [], [module(root, CARD, 'failed')]);
     assert.deepEqual(manifest(root).freezes[0].dataMarks, dataMarks);
   });
 });
@@ -2000,7 +2002,7 @@ describe('outcomes in the freeze manifest', () => {
    * `['shot', test, name, outcomes, triggers, viewport?, colorScheme?]` or
    * `['fired', test, ...outcome names]`; `modules` the outcome of each spec (default passed).
    */
-  function run(root, steps, modules) {
+  async function run(root, steps, modules) {
     const vitest = { config: { reporters: [] } };
     const project = { config: { root, browser: { enabled: true } } };
     screenshotReferences({ freezes: true }).configureVitest({ vitest, project });
@@ -2017,7 +2019,7 @@ describe('outcomes in the freeze manifest', () => {
           );
         } else {
           const [name, outcomes, triggers, viewport, colorScheme] = rest;
-          qitsFreeze(context, {
+          await qitsFreeze(context, {
             name,
             test,
             html: '<p></p>',
@@ -2038,9 +2040,9 @@ describe('outcomes in the freeze manifest', () => {
   }
   const manifest = (root) => JSON.parse(readFileSync(join(root, DIR, 'manifest.json'), 'utf8'));
 
-  it('lists the declared and fired outcomes, links each fire to the first shot after it, and the triggers', () => {
+  it('lists the declared and fired outcomes, links each fire to the first shot after it, and the triggers', async () => {
     const root = app({ [PAGE]: 'spec', [CARD]: 'spec', [WORK_CREATE]: DECLARATIONS[WORK_CREATE] });
-    run(root, {
+    await run(root, {
       [PAGE]: [
         ['shot', 'creates', 'empty', 0, ['create-work-item:refused', 'create-work-item:created']],
         ['shot', 'refuses', 'before', 0, []],
@@ -2098,11 +2100,11 @@ describe('outcomes in the freeze manifest', () => {
     ]);
   });
 
-  it('keeps the fired outcomes of a spec a partial run skipped or failed, and drops a gone spec’s', () => {
+  it('keeps the fired outcomes of a spec a partial run skipped or failed, and drops a gone spec’s', async () => {
     const other = 'src/app/routes/projects/projects.page.browser.spec.ts';
     const gone = 'src/app/routes/gone/gone.page.browser.spec.ts';
     const root = app({ [PAGE]: 'spec', [CARD]: 'spec', [other]: 'spec', [gone]: 'spec' });
-    run(root, {
+    await run(root, {
       [PAGE]: [['fired', 'refuses', 'refused']],
       [CARD]: [['fired', 'opens', 'refused']],
       [other]: [['fired', 'lists', 'refused']],
@@ -2110,7 +2112,7 @@ describe('outcomes in the freeze manifest', () => {
     });
     rmSync(join(root, gone));
     // PAGE ran completely and reached nothing now; CARD failed; `other` did not run.
-    run(root, { [PAGE]: [], [CARD]: [['fired', 'opens', 'created']] }, [
+    await run(root, { [PAGE]: [], [CARD]: [['fired', 'opens', 'created']] }, [
       module(root, PAGE),
       module(root, CARD, 'failed'),
     ]);
@@ -2125,11 +2127,11 @@ describe('outcomes in the freeze manifest', () => {
 
   // Ticket qits-2046: a shot at the preset widths is three freezes, PHONE first; the link a
   // reader follows is the DESKTOP one, and the first freeze when the shot has no DESKTOP.
-  it("links a fire to the DESKTOP freeze of the first shot after it, else to that shot's first", () => {
+  it("links a fire to the DESKTOP freeze of the first shot after it, else to that shot's first", async () => {
     const root = app({ [PAGE]: 'spec' });
     const widths = (test, name, outcomes, viewports = ['PHONE', 'TABLET', 'DESKTOP']) =>
       viewports.map((viewport) => ['shot', test, name, outcomes, [], viewport]);
-    run(root, {
+    await run(root, {
       [PAGE]: [
         ...widths('refuses', 'before', 0),
         ...widths('refuses', 'refused', 1),
@@ -2144,13 +2146,13 @@ describe('outcomes in the freeze manifest', () => {
   });
 
   // Ticket qits-2083: of a shot's schemes, the link is the first it took (LIGHT unless left out).
-  it('links a fire to the first colour scheme of the DESKTOP freeze of the shot after it', () => {
+  it('links a fire to the first colour scheme of the DESKTOP freeze of the shot after it', async () => {
     const root = app({ [PAGE]: 'spec' });
     const shots = (test, name, outcomes, schemes) =>
       ['PHONE', 'DESKTOP'].flatMap((viewport) =>
         schemes.map((scheme) => ['shot', test, name, outcomes, [], viewport, scheme]),
       );
-    run(root, {
+    await run(root, {
       [PAGE]: [
         ...shots('refuses', 'before', 0, ['LIGHT', 'DARK']),
         ...shots('refuses', 'refused', 1, ['LIGHT', 'DARK']),
@@ -2164,9 +2166,9 @@ describe('outcomes in the freeze manifest', () => {
     );
   });
 
-  it('replaces what a retried test sent before', () => {
+  it('replaces what a retried test sent before', async () => {
     const root = app({ [PAGE]: 'spec' });
-    run(root, {
+    await run(root, {
       [PAGE]: [
         ['fired', 'refuses', 'refused', 'refused'],
         ['fired', 'refuses', 'created'],
@@ -3020,7 +3022,7 @@ describe('offline shots in the freeze manifest (qits-2151)', () => {
    * a spec to what its offlineShotsNotTaken() sent; `modules` the run's modules (default: every
    * spec sent from, passed).
    */
-  function run(root, { shots = {}, optOuts = {}, modules }) {
+  async function run(root, { shots = {}, optOuts = {}, modules }) {
     const vitest = { config: { reporters: [] } };
     const project = { config: { root, browser: { enabled: true } } };
     screenshotReferences({ freezes: true }).configureVitest({ vitest, project });
@@ -3033,7 +3035,7 @@ describe('offline shots in the freeze manifest (qits-2151)', () => {
     }
     for (const [spec, payloads] of Object.entries(shots)) {
       for (const payload of payloads) {
-        commands.qitsFreeze(
+        await commands.qitsFreeze(
           { testPath: join(root, spec) },
           {
             test: `t ${payload.name}`,
@@ -3064,9 +3066,9 @@ describe('offline shots in the freeze manifest (qits-2151)', () => {
     ...extra,
   });
 
-  it('writes the manifest byte for byte as before without the option', () => {
+  it('writes the manifest byte for byte as before without the option', async () => {
     const root = app({ [PAGE]: 'spec' });
-    run(root, {
+    await run(root, {
       shots: { [PAGE]: [{ name: 'list' }] },
       optOuts: { [PAGE]: [{ reason: 'r', network: true, operations: [] }] },
     });
@@ -3097,9 +3099,9 @@ describe('offline shots in the freeze manifest (qits-2151)', () => {
     );
   });
 
-  it('records the option, each freeze’s connectivity and the specs’ opt-outs with it', () => {
+  it('records the option, each freeze’s connectivity and the specs’ opt-outs with it', async () => {
     const root = app({ [PAGE]: 'spec', [CARD]: 'spec' });
-    run(root, {
+    await run(root, {
       shots: {
         [PAGE]: [
           { name: 'offline', connectivity: connectivity('OFFLINE') },
@@ -3175,10 +3177,10 @@ describe('offline shots in the freeze manifest (qits-2151)', () => {
     assert.equal(OFFLINE_OPT_OUT_COMMAND, 'qitsOfflineOptOut');
   });
 
-  it('keeps each shot’s store reads and the outbox records, dropping malformed entries (qits-2153)', () => {
+  it('keeps each shot’s store reads and the outbox records, dropping malformed entries (qits-2153)', async () => {
     const root = app({ [PAGE]: 'spec' });
     const LIST = 'qits-notes-service#listNotes';
-    run(root, {
+    await run(root, {
       shots: {
         [PAGE]: [
           {
@@ -3247,14 +3249,14 @@ describe('offline shots in the freeze manifest (qits-2151)', () => {
     ]);
   });
 
-  it('keeps the option and the opt-outs across a run that froze nothing, and drops them with it', () => {
+  it('keeps the option and the opt-outs across a run that froze nothing, and drops them with it', async () => {
     const root = app({ [PAGE]: 'spec', [OTHER]: 'spec' });
-    run(root, {
+    await run(root, {
       shots: { [PAGE]: [{ name: 'offline', connectivity: connectivity('OFFLINE') }] },
       optOuts: { [OTHER]: [{ reason: 'no offline view', network: true }] },
     });
     // A run in which neither spec ran: the old manifest's option, freezes and opt-outs stay.
-    run(root, { modules: [] });
+    await run(root, { modules: [] });
     let written = manifest(root);
     assert.equal(written.offline, true);
     assert.deepEqual(written.freezes[0].connectivity, connectivity('OFFLINE'));
@@ -3263,14 +3265,14 @@ describe('offline shots in the freeze manifest (qits-2151)', () => {
       [OTHER],
     );
     // OTHER ran completely and sent no opt-out this time: its opt-out goes.
-    run(root, {
+    await run(root, {
       shots: { [PAGE]: [{ name: 'offline', connectivity: connectivity('OFFLINE') }] },
       modules: [module(root, PAGE), module(root, OTHER)],
     });
     assert.deepEqual(manifest(root).offlineOptOuts, []);
     // A failing spec keeps what it had.
-    run(root, { optOuts: { [OTHER]: [{ reason: 'again', network: true }] } });
-    run(root, {
+    await run(root, { optOuts: { [OTHER]: [{ reason: 'again', network: true }] } });
+    await run(root, {
       shots: { [PAGE]: [{ name: 'offline', connectivity: connectivity('OFFLINE') }] },
       optOuts: { [OTHER]: [{ reason: 'not this one' }] },
       modules: [module(root, PAGE), module(root, OTHER, 'failed')],
@@ -3280,17 +3282,19 @@ describe('offline shots in the freeze manifest (qits-2151)', () => {
       ['again'],
     );
     // A run whose payloads carry no connectivity (the app dropped the option): the keys go.
-    run(root, { shots: { [PAGE]: [{ name: 'offline' }] } });
+    await run(root, { shots: { [PAGE]: [{ name: 'offline' }] } });
     written = manifest(root);
     assert.equal('offline' in written, false);
     assert.equal('offlineOptOuts' in written, false);
     assert.equal('connectivity' in written.freezes[0], false);
   });
 
-  it('writes connectivity null on an entry kept from a run without the option', () => {
+  it('writes connectivity null on an entry kept from a run without the option', async () => {
     const root = app({ [PAGE]: 'spec', [OTHER]: 'spec' });
-    run(root, { shots: { [OTHER]: [{ name: 'board' }] } });
-    run(root, { shots: { [PAGE]: [{ name: 'offline', connectivity: connectivity('OFFLINE') }] } });
+    await run(root, { shots: { [OTHER]: [{ name: 'board' }] } });
+    await run(root, {
+      shots: { [PAGE]: [{ name: 'offline', connectivity: connectivity('OFFLINE') }] },
+    });
     assert.deepEqual(
       manifest(root).freezes.map((f) => [f.name, f.connectivity]),
       [

@@ -132,6 +132,7 @@ import {
   rmdirSync,
   writeFileSync,
 } from 'node:fs';
+import { writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, extname, join, posix, relative, resolve } from 'node:path';
 import { toPosix } from './record.mjs';
@@ -459,7 +460,8 @@ export function freezeWriter({
   /**
    * Where the run's HTML waits until its spec is complete (qits-5204): on disk, not in this process,
    * where the freezes of a large app took several hundred MB. Made with the first freeze, removed at
-   * the end of the run or of the process.
+   * the end of the run or of the process. Never written synchronously: this process answers every
+   * browser page of the run, and all of them stood still while a slow disk took one file.
    */
   let staging;
   const stage = (html) => {
@@ -468,8 +470,7 @@ export function freezeWriter({
       process.once('exit', unstage);
     }
     const path = join(staging, `${++staged}.html`);
-    writeFileSync(path, html);
-    return path;
+    return { path, written: writeFile(path, html) };
   };
   let staged = 0;
   function unstage() {
@@ -563,7 +564,7 @@ export function freezeWriter({
       routes = tree;
     },
 
-    /** The `qitsFreeze` command, for the spec at `testPath`. */
+    /** The `qitsFreeze` command, for the spec at `testPath`. Resolves once the HTML is on disk. */
     add(
       testPath,
       {
@@ -624,14 +625,16 @@ export function freezeWriter({
         dataMarks: dataMarksOf(dataMarks),
       };
       const freezes = pending.get(spec) ?? new Map();
+      const staged = stage(rewritten);
       freezes.set(file, {
         entry,
-        html: stage(rewritten),
+        html: staged.path,
         assets,
         outcomes: outcomes ?? 0,
         shot: ++shots,
       });
       pending.set(spec, freezes);
+      return staged.written;
     },
 
     /**

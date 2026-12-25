@@ -21,6 +21,7 @@
  */
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdir, writeFile } from 'node:fs/promises';
 import { platform } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
 import {
@@ -316,8 +317,10 @@ export async function matchByHash(context, name, testName, options, refs) {
       outcome = 'update-reference';
     }
   }
-  mkdirSync(dirname(path), { recursive: true });
-  writeFileSync(path, bytes);
+  // Not synchronously (qits-5204): this process answers every browser page of the run, and all of them
+  // stood still while a slow disk took one picture. Only the shot itself waits for its file.
+  await mkdir(dirname(path), { recursive: true });
+  await writeFile(path, bytes);
   return { pass: true, outcome };
 }
 
@@ -433,8 +436,8 @@ export function screenshotReferences(options = {}) {
   const writerFor = (context) =>
     (freezes ??= freezeWriter({ root: root ?? context.project.config.root, ...freezeOptions }));
   const freezeCommands = freezeOptions && {
-    [FREEZE_COMMAND]: (context, payload) => {
-      writerFor(context).add(context.testPath, payload);
+    [FREEZE_COMMAND]: async (context, payload) => {
+      await writerFor(context).add(context.testPath, payload);
       return null;
     },
     [FREEZE_ROUTES_COMMAND]: (context, routes) => {
