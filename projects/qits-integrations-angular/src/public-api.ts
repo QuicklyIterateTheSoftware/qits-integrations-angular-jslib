@@ -38,6 +38,8 @@ export type {
 } from './lib/resources/domain-events';
 export { qitsResource } from './lib/resources/qits-resource';
 export type { QitsResourceOptions, QitsResourceRef } from './lib/resources/qits-resource';
+export { QitsStaleReads } from './lib/resources/stale-reads';
+export type { QitsStaleRead } from './lib/resources/stale-reads';
 export { qitsMutation } from './lib/resources/qits-mutation';
 export type {
   QitsMutation,

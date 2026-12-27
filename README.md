@@ -419,6 +419,12 @@ reports the failure through `reloadError()` instead of blanking the page — exc
 params to keep), both of which go to Angular's own `error()` as usual. A mutation's `run()`
 always rejects on failure; it never keeps a stale value, because a write has none to keep.
 
+An app says that in one place for all its reads: `inject(QitsStaleReads).all()` lists every live
+resource that shows an older answer because its latest reload failed (the operation, the error,
+`readAt`, whether it is being read again), and `reload()` reads all of them again. A read whose page
+shows `reloadError()` itself is made with `showsReloadError: true` and is left out. `readAt()` on the
+resource is when the answer on show was read.
+
 Each `run()` sends a fresh `Idempotency-Key` header, so retrying the same run cannot apply twice
 while a second, distinct run is still a second write. `affects` — resources to reload — runs only
 after a successful run, as a plain array or, when a later-created resource needs naming, a

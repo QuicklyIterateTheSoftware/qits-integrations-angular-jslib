@@ -27,6 +27,7 @@ import type { QitsResourceOfflinePolicy } from '../offline/offline-types';
 import { answerValue, QitsApiError } from './api-error';
 import { refreshOnEvents, type QitsRefreshOn } from './domain-events';
 import { identityOf, type QitsOperation, type QitsOperationIdentity } from './operation';
+import { QitsStaleReads, type StaleSource } from './stale-reads';
 import type { QitsResourceStatus } from './status';
 
 /** Options of {@link qitsResource}. */
@@ -48,6 +49,8 @@ export interface QitsResourceOptions {
    * Without `provideQitsOffline`, or with nobody signed in, `'cache'` acts `'online-only'`.
    */
   readonly offline?: QitsResourceOfflinePolicy;
+  /** The page shows `reloadError()` itself, so `QitsStaleReads` leaves this read out. */
+  readonly showsReloadError?: boolean;
 }
 
 /** A resource over a read operation: Angular's `ResourceRef`, plus what qits knows about it. */
@@ -67,6 +70,8 @@ export interface QitsResourceRef<Value> extends ResourceRef<Value | undefined> {
    * Usually a {@link QitsApiError}; anything else the call threw (a network failure) passes as is.
    */
   readonly reloadError: Signal<unknown>;
+  /** When the answer on show was read; undefined before the first one. */
+  readonly readAt: Signal<Date | undefined>;
 }
 
 /**
@@ -77,6 +82,8 @@ export interface QitsResourceRef<Value> extends ResourceRef<Value | undefined> {
  * why it is not fresh, rather than a transient failure blanking the page. A 404 is the exception,
  * because the thing is gone, and so is a load after a params change, which has no value of its own
  * to keep. Both put the resource in `error`.
+ *
+ * `QitsStaleReads` lists every read in that state, for one note over the whole app.
  *
  * With `offline: 'cache'` and `provideQitsOffline` (ticket qits-2149) the kept value outlives the
  * page: a load answers the stored value at once (`cached`) and then fetches. A network failure keeps
@@ -97,6 +104,33 @@ export function qitsResource<Params, Value, Err>(
   const injector = options.injector ?? inject(Injector);
   const operation = identityOf(op);
   const reloadError = signal<unknown>(undefined);
+  const readAt = signal<Date | undefined>(undefined);
+
+  const staleReads = options.showsReloadError ? null : injector.get(QitsStaleReads);
+  const stale: StaleSource = () => {
+    const error = reloadError();
+    const status = ref.status();
+    return error === undefined || (status !== 'resolved' && status !== 'reloading')
+      ? null
+      : {
+          operation,
+          error,
+          readAt: readAt(),
+          reloading: ref.isLoading(),
+          reload: () => void ref.reload(),
+        };
+  };
+  let destroyed = false;
+  injector.get(DestroyRef).onDestroy(() => {
+    destroyed = true;
+    staleReads?.remove(stale);
+  });
+  /** Sets or clears why the answer on show is not fresh, here and for the app's one note. */
+  const setReloadError = (error: unknown) => {
+    reloadError.set(error);
+    if (error === undefined || destroyed) staleReads?.remove(stale);
+    else staleReads?.add(stale);
+  };
 
   // The params of the latest successful load: a reload loads the very same object again (Angular
   // keeps it), while a params change brings a new one. `previous.status` cannot tell them apart.
@@ -106,7 +140,8 @@ export function qitsResource<Params, Value, Err>(
     try {
       const value = answerValue(await op.fetch(current), operation);
       loaded = { params: current };
-      reloadError.set(undefined);
+      readAt.set(new Date());
+      setReloadError(undefined);
       return value;
     } catch (e) {
       const reloading =
@@ -114,10 +149,10 @@ export function qitsResource<Params, Value, Err>(
         (previous.status === 'resolved' || previous.status === 'local');
       if (!reloading || (e instanceof QitsApiError && e.status === 404)) {
         // `error()` says it now; a kept-value note from before would only contradict it.
-        reloadError.set(undefined);
+        setReloadError(undefined);
         throw e;
       }
-      reloadError.set(e);
+      setReloadError(e);
       return untracked(ref.value);
     }
   };
@@ -135,6 +170,7 @@ export function qitsResource<Params, Value, Err>(
     into.set({ value: view?.value as Value | undefined });
     phase.set('cached');
     cachedAt.set(view?.cachedAt);
+    readAt.set(view?.cachedAt);
   };
 
   // Fetches the fresh answer through the store, and shows it, or keeps what is shown.
@@ -155,7 +191,8 @@ export function qitsResource<Params, Value, Err>(
     try {
       const view = await sync!.refresh(key, op, current);
       if (!active()) return;
-      reloadError.set(undefined);
+      setReloadError(undefined);
+      readAt.set(new Date());
       into.set({ value: view?.value as Value | undefined });
       phase.set(view?.overlaid ? 'cached' : 'resolved');
       cachedAt.set(view?.overlaid ? view.cachedAt : undefined);
@@ -164,7 +201,7 @@ export function qitsResource<Params, Value, Err>(
       if (!(e instanceof QitsApiError)) {
         // The network: the stored value stays, or there is nothing to show.
         if (stored) {
-          reloadError.set(e);
+          setReloadError(e);
         } else {
           phase.set('offline');
           cachedAt.set(undefined);
@@ -174,15 +211,15 @@ export function qitsResource<Params, Value, Err>(
       if (e.status === 404) {
         await sync!.forget(key);
         if (!active()) return;
-        reloadError.set(undefined);
+        setReloadError(undefined);
         into.set({ error: e });
         return;
       }
       if (stored) {
-        reloadError.set(e);
+        setReloadError(e);
         return;
       }
-      reloadError.set(undefined);
+      setReloadError(undefined);
       into.set({ error: e });
     }
   };
@@ -289,5 +326,6 @@ export function qitsResource<Params, Value, Err>(
     }),
     cachedAt: computed(() => (ref.status() === 'resolved' ? cachedAt() : undefined)),
     reloadError: reloadError.asReadonly(),
+    readAt: readAt.asReadonly(),
   });
 }
