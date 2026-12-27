@@ -576,15 +576,17 @@ export function frozenMarks(html) {
  * route ({@link pageRoutes}) that renders it must show it in one of its own screenshots. For each
  * page route, its freezes are those whose `route` is its `fullPath` (`null` as the root `''`). What
  * it offers are the marks in their frozen HTML ({@link frozenMarks}, read from `freezesDir`; a
- * missing or unreadable file offers nothing, a stale one is named elsewhere), kept to the names
+ * missing or unreadable file offers what `unchanged` holds of it (ticket qits-5506), else nothing; a
+ * stale one is named elsewhere), kept to the names
  * of declared `global` entries that are triggered and in scope for the route (a page's own entry is
  * already judged on its route alone). What it shows is the union of their `triggers`. Each name
  * offered and not shown is one gap, routes in `pageRoutes()` order, names sorted. Without
  * `freezesDir` nothing is offered.
  *
- * @param {{ declared: object[], manifest?: object, freezesDir?: string }} input
+ * @param {{ declared: object[], manifest?: object, freezesDir?: string,
+ *   unchanged?: Map<string, { marks: string[] }> }} input
  */
-export function routeTriggerGaps({ declared, manifest, freezesDir }) {
+export function routeTriggerGaps({ declared, manifest, freezesDir, unchanged = new Map() }) {
   if (freezesDir === undefined) return [];
   const freezes = Array.isArray(manifest?.freezes) ? manifest.freezes : [];
   const read = new Map();
@@ -594,7 +596,7 @@ export function routeTriggerGaps({ declared, manifest, freezesDir }) {
       try {
         marks = frozenMarks(readFileSync(join(freezesDir, file), 'utf8'));
       } catch {
-        marks = new Set();
+        marks = new Set(unchanged.get(file)?.marks);
       }
       read.set(file, marks);
     }
@@ -634,9 +636,10 @@ export function routeTriggerGaps({ declared, manifest, freezesDir }) {
  * qits-2049), then the unreadable calls. `manifest` is `manifest.json` as read (or `undefined` when
  * there is none).
  *
- * @param {{ declared: object[], unreadable: object[], manifest?: object, freezesDir?: string }} input
+ * @param {{ declared: object[], unreadable: object[], manifest?: object, freezesDir?: string,
+ *   unchanged?: Map<string, { marks: string[] }> }} input
  */
-export function outcomeGaps({ declared, unreadable, manifest, freezesDir }) {
+export function outcomeGaps({ declared, unreadable, manifest, freezesDir, unchanged }) {
   const fired = Array.isArray(manifest?.outcomes?.fired) ? manifest.outcomes.fired : [];
   const freezes = Array.isArray(manifest?.freezes) ? manifest.freezes : [];
   const gaps = [];
@@ -668,7 +671,7 @@ export function outcomeGaps({ declared, unreadable, manifest, freezesDir }) {
       );
     }
   }
-  gaps.push(...routeTriggerGaps({ declared, manifest, freezesDir }));
+  gaps.push(...routeTriggerGaps({ declared, manifest, freezesDir, unchanged }));
   for (const route of unreachableRoutes({ declared, manifest })) {
     gaps.push(
       `${shownRoute(route.fullPath)}: no outcome leads here, and it is not an entry point. Add ` +

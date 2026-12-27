@@ -140,11 +140,18 @@ function controlOf(tag, attributes) {
 /**
  * One message per control no screenshot shows open: the page controls by route in `pageRoutes()`
  * order, then the layouts'. A shot taken in several colour schemes is read in one of them. A freeze
- * whose file is missing is left out.
+ * whose file is missing is left out, unless `unchanged` (file → `{ controls }`, ticket qits-5506)
+ * holds what the run read in it.
  *
- * @param {{ manifest?: object, freezesDir: string, routes?: string }} input
+ * @param {{ manifest?: object, freezesDir: string, routes?: string,
+ *   unchanged?: Map<string, { controls: object[] }> }} input
  */
-export function stateGaps({ manifest, freezesDir, routes = DEFAULT_ROUTES }) {
+export function stateGaps({
+  manifest,
+  freezesDir,
+  routes = DEFAULT_ROUTES,
+  unchanged = new Map(),
+}) {
   const freezes = Array.isArray(manifest?.freezes) ? manifest.freezes : [];
   const pages = new Map(pageRoutes(manifest).map(({ fullPath }) => [fullPath, new Map()]));
   const layouts = new Map();
@@ -159,14 +166,14 @@ export function stateGaps({ manifest, freezesDir, routes = DEFAULT_ROUTES }) {
     if (typeof freeze?.file !== 'string') continue;
     const shot = JSON.stringify([freeze.spec, freeze.test, freeze.name, freeze.viewport]);
     if (freeze.colorScheme && read.has(shot)) continue;
-    let html;
+    let controls;
     try {
-      html = readFileSync(join(freezesDir, freeze.file), 'utf8');
+      controls = frozenControls(readFileSync(join(freezesDir, freeze.file), 'utf8'));
     } catch {
-      continue;
+      controls = unchanged.get(freeze.file)?.controls;
+      if (!controls) continue;
     }
     read.add(shot);
-    const controls = frozenControls(html);
     // The root route is recorded as null, and so is the route of a component's own spec.
     const route = freeze.route ?? (`${freeze.spec}`.startsWith(`${routes}/`) ? '' : null);
     const page = pages.get(route);

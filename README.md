@@ -1764,6 +1764,11 @@ work from those hashes alone, so CI downloads nothing:
   (`UPDATE_SNAPSHOT=all`), a new or changed picture is written when those two captures, one right
   after the other, are equal, which is Vitest's own rule for a stable page. This needs Vitest 5, which writes a reference as the browser captured it;
   Vitest 4 re-encodes it, so there the fast path never matches and only costs one capture.
+- With `QITS_BASELINES_CHANGED_ONLY=true` in the environment and `refs` set, a run does not write a
+  picture or a frozen page whose bytes the `.ref` names (ticket qits-5506). The manifest is always
+  written and names every page. What `--check` reads in the pages goes to
+  `unchanged-freezes.json` beside the record. The platform's screenshot-baselines job sets the
+  variable; a run without it writes everything.
 - `qits-angular screenshots --check | --prune --refs .baselines`: a `.ref` counts as a reference
   even without its file, by the rules above, and `--prune` deletes an orphan's `.ref` with its file.
 

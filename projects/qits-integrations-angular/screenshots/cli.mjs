@@ -34,7 +34,7 @@
  * is missing or unreadable is none; a freeze naming a list the file does not hold is said on stderr.
  */
 import { resolve } from 'node:path';
-import { DEFAULT_RECORD } from './record.mjs';
+import { DEFAULT_RECORD, readUnchangedFreezes, unchangedFreezesPath } from './record.mjs';
 import { findOrphans, pruneOrphans } from './orphans.mjs';
 import {
   DEFAULT_FREEZE_DIRECTORY,
@@ -169,11 +169,14 @@ export function screenshots(args, io = {}) {
   if (mode === '--prune') return orphanCode;
   const freezesDir = resolve(root, freezes);
   const manifest = readManifest(freezesDir, err);
+  // What the run read in the pages it left out (ticket qits-5506).
+  const unchanged = readUnchangedFreezes(unchangedFreezesPath(resolve(root, record)));
   const outcomeCode = checkOutcomes({
     root,
     freezes,
     manifest,
     routes,
+    unchanged,
     enforceOutcomes,
     env,
     out,
@@ -181,7 +184,16 @@ export function screenshots(args, io = {}) {
   });
   const schemeCode = checkColorSchemes({ manifest, env, out, err });
   const offlineCode = checkOffline({ manifest, env, out, err });
-  const stateCode = checkStates({ manifest, freezesDir, routes, enforceStates, env, out, err });
+  const stateCode = checkStates({
+    manifest,
+    freezesDir,
+    routes,
+    unchanged,
+    enforceStates,
+    env,
+    out,
+    err,
+  });
   return Math.max(orphanCode, outcomeCode, schemeCode, offlineCode, stateCode);
 }
 
@@ -207,9 +219,9 @@ function readManifest(freezesDir, err) {
  * The controls no screenshot shows open or selected (ticket qits-4746), on stderr; nothing at all
  * without a manifest. Exit 1 only with `--enforce-states`, and never in an update run.
  */
-function checkStates({ manifest, freezesDir, routes, enforceStates, env, out, err }) {
+function checkStates({ manifest, freezesDir, routes, unchanged, enforceStates, env, out, err }) {
   if (manifest === undefined) return 0;
-  const gaps = stateGaps({ manifest, freezesDir, routes });
+  const gaps = stateGaps({ manifest, freezesDir, routes, unchanged });
   if (gaps.length === 0) {
     out('qits-angular screenshots: every fold, tab and toggle is shown open or selected.');
     return 0;
@@ -356,14 +368,24 @@ function checkOrphans({ mode, root, record, refs, verbose, env, out, err }) {
  * The outcome gaps (`outcomes.mjs`), on stderr; nothing at all for an app that declares no
  * outcome. Exit 1 only with `--enforce-outcomes`, and never in an update run.
  */
-function checkOutcomes({ root, freezes, manifest, routes, enforceOutcomes, env, out, err }) {
+function checkOutcomes({
+  root,
+  freezes,
+  manifest,
+  routes,
+  unchanged,
+  enforceOutcomes,
+  env,
+  out,
+  err,
+}) {
   let gaps;
   let declared;
   try {
     const read = declaredOutcomes({ root, routes });
     declared = read.declared;
     if (read.declared.length === 0 && read.unreadable.length === 0) return 0;
-    gaps = outcomeGaps({ ...read, manifest, freezesDir: resolve(root, freezes) });
+    gaps = outcomeGaps({ ...read, manifest, freezesDir: resolve(root, freezes), unchanged });
     if (manifest === undefined && read.declared.length > 0) {
       gaps.unshift(
         `no freeze manifest at ${freezes}/${MANIFEST}: run the browser tests with ` +

@@ -131,6 +131,10 @@
  * when the freeze shows at least one mark, right after `triggers`; a freeze without one has no
  * `dataMarks` key at all. An entry kept from a spec a run skipped keeps whatever `dataMarks` (or lack
  * of one) it already had.
+ *
+ * Changed only (ticket qits-5506): a freeze whose bytes its `.ref` names is not written, not even to
+ * the staging directory. The manifest names it like any other, and what `--check` reads in it goes
+ * to one file beside the record (`writeUnchangedFreezes()` in `record.mjs`).
  */
 import {
   copyFileSync,
@@ -146,8 +150,9 @@ import {
 import { writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, extname, join, posix, relative, resolve } from 'node:path';
-import { toPosix } from './record.mjs';
-import { DEFAULT_ROUTES, declaredOutcomes, markForwards } from './outcomes.mjs';
+import { REF_SUFFIX, isRefOf, readRef, toPosix, writeUnchangedFreezes } from './record.mjs';
+import { DEFAULT_ROUTES, declaredOutcomes, frozenMarks, markForwards } from './outcomes.mjs';
+import { frozenControls } from './states.mjs';
 
 export const DEFAULT_FREEZE_DIRECTORY = 'src/testing/browser/freezes';
 
@@ -461,16 +466,23 @@ function dataMarksOf(marks) {
 /**
  * Collects the freezes of one run and writes them at its end.
  *
- * @param {{ root: string, dir?: string, routeSpecs?: RegExp, routes?: string }} options
+ * @param {{ root: string, dir?: string, routeSpecs?: RegExp, routes?: string, refs?: string,
+ *   changedOnly?: boolean, unchanged?: string }} options
  *   `routes`: the routes directory the declarations are scoped by (default `src/app/routes`).
+ *   `changedOnly`: leave out a freeze whose `.ref` under `refs` names its bytes, and write what
+ *   `--check` reads in it to the file `unchanged`.
  */
 export function freezeWriter({
   root,
   dir = DEFAULT_FREEZE_DIRECTORY,
   routeSpecs = DEFAULT_ROUTE_SPECS,
   routes: routesDir = DEFAULT_ROUTES,
+  refs,
+  changedOnly = false,
+  unchanged,
 }) {
   const base = resolve(root, dir);
+  const refsBase = refs ? join(root, refs, relative(root, base)) : undefined;
   /**
    * Where the run's HTML waits until its spec is complete (qits-5204): on disk, not in this process,
    * where the freezes of a large app took several hundred MB. Made with the first freeze, removed at
@@ -492,7 +504,7 @@ export function freezeWriter({
     if (staging !== undefined) rmSync(staging, { recursive: true, force: true });
     staging = undefined;
   }
-  /** spec → Map(file → { entry, html: its staged file, assets: Map(name → source), outcomes, shot }) */
+  /** spec → Map(file → { entry, html: its staged file, facts: of a freeze left out, assets: Map(name → source), outcomes, shot }) */
   let pending = new Map();
   /** spec → Map(test → the test's fired records, in order) */
   let pendingOutcomes = new Map();
@@ -639,16 +651,22 @@ export function freezeWriter({
         dataMarks: dataMarksOf(dataMarks),
       };
       const freezes = pending.get(spec) ?? new Map();
-      const staged = stage(rewritten);
+      const same =
+        changedOnly &&
+        isRefOf(readRef(join(refsBase, `${file}${REF_SUFFIX}`)), Buffer.from(rewritten));
+      const staged = same ? undefined : stage(rewritten);
       freezes.set(file, {
         entry,
-        html: staged.path,
+        html: staged?.path,
+        facts: same
+          ? { marks: [...frozenMarks(rewritten)], controls: frozenControls(rewritten) }
+          : undefined,
         assets,
         outcomes: outcomes ?? 0,
         shot: ++shots,
       });
       pending.set(spec, freezes);
-      return staged.written;
+      return staged?.written ?? Promise.resolve();
     },
 
     /**
@@ -700,15 +718,24 @@ export function freezeWriter({
         pruneEmpty(dirname(join(base, spec)), base);
       }
 
+      const leftOut = new Map();
+      const usedAssets = new Set();
       for (const testModule of testModules) {
         if (!complete(testModule)) continue;
         const spec = toPosix(relative(root, testModule.moduleId));
         drop(spec);
         optOuts.push(...(pendingOptOuts.get(spec) ?? []));
         const freezes = pending.get(spec) ?? new Map();
-        for (const [file, { entry, html, assets }] of freezes) {
-          writeIfChanged(join(base, file), readFileSync(html, 'utf8'));
-          for (const [name, source] of assets) copyIfChanged(source, join(base, ASSETS, name));
+        for (const [file, { entry, html, facts, assets }] of freezes) {
+          if (facts) {
+            leftOut.set(file, facts);
+            // An earlier run's page is not the one the manifest names now.
+            rmSync(join(base, file), { force: true });
+          } else writeIfChanged(join(base, file), readFileSync(html, 'utf8'));
+          for (const [name, source] of assets) {
+            copyIfChanged(source, join(base, ASSETS, name));
+            usedAssets.add(name);
+          }
           entries.set(file, entry);
         }
         const shotsInOrder = [...freezes.values()].sort((a, b) => a.shot - b.shot);
@@ -739,7 +766,8 @@ export function freezeWriter({
         pruneEmpty(directory, base);
       }
 
-      pruneAssets(base, [...entries.keys()]);
+      if (unchanged) writeUnchangedFreezes(unchanged, leftOut);
+      pruneAssets(base, [...entries.keys()], usedAssets);
 
       const freezes = [...entries.values()].sort((a, b) => compare(a.file, b.file));
       const byRoute = {};
@@ -976,9 +1004,9 @@ function directoriesUnder(directory) {
     .sort((a, b) => b.length - a.length);
 }
 
-/** Deletes the copied assets no freeze refers to any more. */
-function pruneAssets(base, files) {
-  const used = new Set();
+/** Deletes the copied assets no freeze refers to any more. `inUse`: those this run copied. */
+function pruneAssets(base, files, inUse) {
+  const used = new Set(inUse);
   for (const file of files) {
     let html;
     try {
