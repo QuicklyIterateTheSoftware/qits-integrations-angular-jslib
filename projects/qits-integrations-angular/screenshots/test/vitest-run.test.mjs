@@ -18,7 +18,7 @@ import { platform } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { strict as assert } from 'node:assert';
 import { startVitest } from 'vitest/node';
-import { findOrphans } from '../index.mjs';
+import { findOrphans, readFreezeManifest } from '../index.mjs';
 import { DEFAULT_RECORD } from '../record.mjs';
 
 const INDEX = join(dirname(fileURLToPath(import.meta.url)), '..', 'index.mjs');
@@ -277,7 +277,7 @@ describe('screenshot freezes in a Vitest browser run', { timeout: 300_000 }, () 
   const FORM = 'src/form/form.browser.spec.ts';
   const FREEZES = join(app, 'src/testing/browser/freezes');
   const freeze = (name) => join(FREEZES, FORM, `${name}.html`);
-  const manifest = () => JSON.parse(readFileSync(join(FREEZES, 'manifest.json'), 'utf8'));
+  const manifest = () => readFreezeManifest(FREEZES);
   /** Every file under the freeze directory, path → content. */
   const tree = () =>
     Object.fromEntries(
@@ -583,7 +583,7 @@ describe('screenshot kinds and preset widths in a Vitest browser run', { timeout
     writeFileSync(join(app, path), content);
   };
   const FREEZES = join(app, 'src/testing/browser/freezes');
-  const manifest = () => JSON.parse(readFileSync(join(FREEZES, 'manifest.json'), 'utf8'));
+  const manifest = () => readFreezeManifest(FREEZES);
   const KINDS = 'src/kinds/kinds.browser.spec.ts';
   const REFUSALS = 'src/refusals/refusals.browser.spec.ts';
   const PAGE = 'src/pages/box.page.browser.spec.ts';
@@ -944,8 +944,7 @@ it('at its own viewport', async () => {
     rmSync(without, { recursive: true, force: true });
   });
   const freezesOf = (app) => join(app, 'src/testing/browser/freezes');
-  const manifestOf = (app) =>
-    JSON.parse(readFileSync(join(freezesOf(app), 'manifest.json'), 'utf8'));
+  const manifestOf = (app) => readFreezeManifest(freezesOf(app));
   const png = (app, spec, name) =>
     join(
       app,
@@ -1151,9 +1150,7 @@ it('back online in the next test', async () => {
     await vitest.close();
     process.exitCode = 0;
     assert.equal(failures, 0);
-    const manifest = JSON.parse(
-      readFileSync(join(app, 'src/testing/browser/freezes/manifest.json'), 'utf8'),
-    );
+    const manifest = readFreezeManifest(join(app, 'src/testing/browser/freezes'));
     assert.equal(manifest.offline, true);
     const empty = { outbox: [], cacheResources: [], cached: [], queueMutations: [] };
     assert.deepEqual(

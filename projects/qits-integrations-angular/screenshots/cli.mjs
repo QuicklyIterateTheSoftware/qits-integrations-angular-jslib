@@ -29,12 +29,20 @@
  *
  * `--check` also names every fold, tab and toggle no screenshot shows open or selected (ticket
  * qits-4746, `states.mjs`): report-only unless `--enforce-states` is given.
+ *
+ * The checks share one reading of the manifest (ticket qits-5383, `readFreezeManifest()`). One that
+ * is missing or unreadable is none; a freeze naming a list the file does not hold is said on stderr.
  */
-import { readFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { resolve } from 'node:path';
 import { DEFAULT_RECORD } from './record.mjs';
 import { findOrphans, pruneOrphans } from './orphans.mjs';
-import { DEFAULT_FREEZE_DIRECTORY, MANIFEST, colorSchemeGaps, offlineGaps } from './freezes.mjs';
+import {
+  DEFAULT_FREEZE_DIRECTORY,
+  MANIFEST,
+  colorSchemeGaps,
+  offlineGaps,
+  readFreezeManifest,
+} from './freezes.mjs';
 import { checkedRoutes, DEFAULT_ROUTES, declaredOutcomes, outcomeGaps } from './outcomes.mjs';
 import { stateGaps } from './states.mjs';
 
@@ -159,25 +167,48 @@ export function screenshots(args, io = {}) {
 
   const orphanCode = checkOrphans({ mode, root, record, refs, verbose, env, out, err });
   if (mode === '--prune') return orphanCode;
-  const outcomeCode = checkOutcomes({ root, freezes, routes, enforceOutcomes, env, out, err });
-  const schemeCode = checkColorSchemes({ root, freezes, env, out, err });
-  const offlineCode = checkOffline({ root, freezes, env, out, err });
-  const stateCode = checkStates({ root, freezes, routes, enforceStates, env, out, err });
+  const freezesDir = resolve(root, freezes);
+  const manifest = readManifest(freezesDir, err);
+  const outcomeCode = checkOutcomes({
+    root,
+    freezes,
+    manifest,
+    routes,
+    enforceOutcomes,
+    env,
+    out,
+    err,
+  });
+  const schemeCode = checkColorSchemes({ manifest, env, out, err });
+  const offlineCode = checkOffline({ manifest, env, out, err });
+  const stateCode = checkStates({ manifest, freezesDir, routes, enforceStates, env, out, err });
   return Math.max(orphanCode, outcomeCode, schemeCode, offlineCode, stateCode);
+}
+
+/**
+ * The freeze manifest every check reads, or `undefined` when it is missing or unreadable. One that
+ * names a list it does not hold (ticket qits-5383) is unreadable too, and is said on stderr.
+ */
+function readManifest(freezesDir, err) {
+  try {
+    return readFreezeManifest(freezesDir);
+  } catch (error) {
+    if (error instanceof RangeError) {
+      err(
+        `qits-angular screenshots: ${error.message} The checks go on as without a manifest: ` +
+          'restore the file, or run every browser test.',
+      );
+    }
+    return undefined;
+  }
 }
 
 /**
  * The controls no screenshot shows open or selected (ticket qits-4746), on stderr; nothing at all
  * without a manifest. Exit 1 only with `--enforce-states`, and never in an update run.
  */
-function checkStates({ root, freezes, routes, enforceStates, env, out, err }) {
-  const freezesDir = resolve(root, freezes);
-  let manifest;
-  try {
-    manifest = JSON.parse(readFileSync(join(freezesDir, MANIFEST), 'utf8'));
-  } catch {
-    return 0;
-  }
+function checkStates({ manifest, freezesDir, routes, enforceStates, env, out, err }) {
+  if (manifest === undefined) return 0;
   const gaps = stateGaps({ manifest, freezesDir, routes });
   if (gaps.length === 0) {
     out('qits-angular screenshots: every fold, tab and toggle is shown open or selected.');
@@ -205,13 +236,7 @@ function checkStates({ root, freezes, routes, enforceStates, env, out, err }) {
  * nothing at all for a manifest without `"offline": true` (or none). An update run only lists them,
  * as it does the colour-scheme gaps.
  */
-function checkOffline({ root, freezes, env, out, err }) {
-  let manifest;
-  try {
-    manifest = JSON.parse(readFileSync(join(resolve(root, freezes), MANIFEST), 'utf8'));
-  } catch {
-    return 0;
-  }
+function checkOffline({ manifest, env, out, err }) {
   if (manifest?.offline !== true) return 0;
   const gaps = offlineGaps(manifest);
   if (gaps.length === 0) {
@@ -247,13 +272,7 @@ function checkOffline({ root, freezes, env, out, err }) {
  * stderr with exit 1; nothing at all for a manifest without `colorSchemes` (or none). An update run
  * only lists them: its job writes the freezes that close them.
  */
-function checkColorSchemes({ root, freezes, env, out, err }) {
-  let manifest;
-  try {
-    manifest = JSON.parse(readFileSync(join(resolve(root, freezes), MANIFEST), 'utf8'));
-  } catch {
-    return 0;
-  }
+function checkColorSchemes({ manifest, env, out, err }) {
   if (!Array.isArray(manifest?.colorSchemes)) return 0;
   const gaps = colorSchemeGaps(manifest);
   if (gaps.length === 0) {
@@ -337,20 +356,13 @@ function checkOrphans({ mode, root, record, refs, verbose, env, out, err }) {
  * The outcome gaps (`outcomes.mjs`), on stderr; nothing at all for an app that declares no
  * outcome. Exit 1 only with `--enforce-outcomes`, and never in an update run.
  */
-function checkOutcomes({ root, freezes, routes, enforceOutcomes, env, out, err }) {
+function checkOutcomes({ root, freezes, manifest, routes, enforceOutcomes, env, out, err }) {
   let gaps;
   let declared;
-  let manifest;
   try {
     const read = declaredOutcomes({ root, routes });
     declared = read.declared;
     if (read.declared.length === 0 && read.unreadable.length === 0) return 0;
-    const manifestPath = join(resolve(root, freezes), MANIFEST);
-    try {
-      manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
-    } catch {
-      manifest = undefined;
-    }
     gaps = outcomeGaps({ ...read, manifest, freezesDir: resolve(root, freezes) });
     if (manifest === undefined && read.declared.length > 0) {
       gaps.unshift(

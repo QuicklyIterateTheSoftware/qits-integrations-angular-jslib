@@ -773,8 +773,8 @@ visibility rule `triggers` start from — `checkVisibility` with CSS, no `hidden
 box meeting the shot's element or the page's scroll area — deduplicated and sorted. (`triggers` also
 ask that the mark be topmost at its centre, ticket qits-2225; data marks do not.) It is written
 only when non-empty; a manifest without it, or an older one written before this ticket, reads as
-`[]`. See [the manifest](#screenshots-frozen-as-html-freezescreenshots-and-the-freezes-option)
-below.
+`[]`. The file holds a repeated list once (ticket qits-5383). See
+[the manifest](#screenshots-frozen-as-html-freezescreenshots-and-the-freezes-option) below.
 
 ### Holding a page to its marks: `qits/data-through-fields`
 
@@ -1829,7 +1829,8 @@ entry?, rendersNothing?, forward?, children?}`; `entry: true` marks a route ente
   `component`, `loadComponent`, `loadChildren` or `redirectTo` (string or function), a `path` other
   than `**`, and children that all render nothing too — a layout's `''` child, a `:tab` child that
   only feeds the layout a parameter — and `forward: true` a forward, ticket qits-2076, see
-  _Forwards and page routes_ under the outcome check; each is omitted when false), `freezes` (`{file, spec, test, name, kind, viewport, route, records, triggers, dataMarks}`,
+  _Forwards and page routes_ under the outcome check; each is omitted when false),
+  `shared` (the lists the freezes repeat, below), `freezes` (`{file, spec, test, name, kind, viewport, route, records, triggers, dataMarks}`,
   sorted by `file`, which is relative to `dir`), `byRoute` (route pattern → files) and `outcomes`
   (below). `name` is the name the spec gave, without a width suffix. `kind` is the state the shot
   says it shows (`'DATA'`, `'NO_DATA'`, `'PENDING'`, `'ERROR'`), `null` when it gave none.
@@ -1853,8 +1854,34 @@ entry?, rendersNothing?, forward?, children?}`; `entry: true` marks a route ente
   viewport, so a mark whose clipped box lies wholly outside it (a page shot's mark below the fold)
   is not hit-tested and keeps the rule before it. `dataMarks` are the visible `data-qits-*` marks (ticket qits-2141),
   under the same visibility rule, written only when non-empty; see
-  [What a page shows: data marks](#what-a-page-shows-data-marks) above. Two-space JSON, stable key
-  order, trailing newline.
+  [What a page shows: data marks](#what-a-page-shows-data-marks) above.
+  No indentation, stable key order, one trailing newline: the same freezes always give the same
+  bytes.
+- `shared` in `manifest.json` (ticket qits-5383): most freezes repeat the lists of another, so
+  `shared: { records, triggers, dataMarks }` holds each different list once, in the order the sorted
+  freezes first use it, and `records`, `triggers` and `dataMarks` in a freeze are the index into the
+  list of that name. Two lists are the same when their JSON is. A freeze without marks still has no
+  `dataMarks`; `shared` always has its three keys.
+
+  ```json
+  {
+    "shared": {
+      "records": [[{ "provider": "p", "state": "s", "operationId": "o" }]],
+      "triggers": [[]],
+      "dataMarks": []
+    },
+    "freezes": [{ "file": "a.html", "records": 0, "triggers": 0 }]
+  }
+  ```
+
+  A reader takes a number as an index and a list as the list itself, so a manifest written before
+  this reads too. In Node, `readFreezeManifest(freezesDir)` from `@qits/angular/screenshots` does
+  that: it gives every freeze its lists, drops `shared`, and is what `offlineGaps()`,
+  `colorSchemeGaps()`, `stateGaps()` and `outcomeGaps()` take; do not give them the parsed file.
+  It throws when the file is missing or no JSON, and when a freeze names a list `shared` does not
+  hold. `--check` and the next run then go on as without a manifest (that run lists only its own
+  freezes), and name a list `shared` does not hold.
+
 - `outcomes.declared`: `{route, interaction, outcome, kind, to, global, triggered, file}` per entry
   of the app's `outcomes()` calls, and of the library's that the app brings in, read from the source
   at the end of the run (scoped by the `freezes` option's `routes`, default `src/app/routes`),
@@ -2062,9 +2089,8 @@ await expect.element(chart).toMatchScreenshot('chart', {
 scheme, it fails the shot (and `qits/screenshot-kind` reports it). In an app without the option it
 is ignored. The freeze records `colorScheme`, and `colorSchemeReason` (the shot's `reason` when it
 gave its own `colorSchemes`, else `null`); the manifest records the option as a top-level
-`colorSchemes`. Without the option none of these keys is written, so the manifest stays byte for
-byte as before; a reader takes a missing one as `null`. A run that froze nothing keeps the previous
-manifest's `colorSchemes`. An outcome links to the first scheme its shot took (LIGHT unless left
+`colorSchemes`. Without the option none of these keys is written; a reader takes a missing one
+as `null`. A run that froze nothing keeps the previous manifest's `colorSchemes`. An outcome links to the first scheme its shot took (LIGHT unless left
 out), at DESKTOP.
 
 **The check.** With `colorSchemes` in the manifest, `qits-angular screenshots --check` groups the
@@ -2084,7 +2110,7 @@ it did in the shot; a `prefers-color-scheme` rule shows only when the reader ope
 
 An app built offline-first (`provideQitsOffline`, above) opts in with
 `freezeScreenshots({ offline: true })` (ticket qits-2151); the landing app does not, and without it
-nothing below happens and the manifest stays byte for byte as it is. With it:
+nothing below happens and the manifest has none of the keys below. With it:
 
 - **Every test starts online with an empty store.** Before each test the real `navigator.onLine`
   is put back and every `qits-offline:*` IndexedDB database is deleted: in a real browser IndexedDB

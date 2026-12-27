@@ -234,7 +234,7 @@ export interface FreezeScreenshotsOptions {
    * every test starts online with every `qits-offline:*` database deleted, so no stored answer or
    * queued write leaks from one test into the next. `qits-angular screenshots --check` then asks
    * each route for its offline, pending and conflict shots. Default `false`: nothing is reset or
-   * recorded, and the manifest stays as it was.
+   * recorded, and the manifest has no key of it.
    */
   readonly offline?: boolean;
 }

@@ -24,8 +24,10 @@ import {
   freezeFile,
   freezeSlug,
   pruneOrphans,
+  readFreezeManifest,
   screenshotReferences,
 } from '../index.mjs';
+import { manifestText } from '../freezes.mjs';
 import { DEFAULT_RECORD, fileHash } from '../record.mjs';
 import { MATCHER_COMMAND, emulateColorScheme, matchByHash, setShotBox } from '../plugin.mjs';
 import {
@@ -924,8 +926,7 @@ describe('screenshot freezes', () => {
     reporter.onTestRunEnd(modules ?? Object.keys(shots).map((spec) => module(root, spec)));
     return project;
   }
-  const manifest = (root, dir = DIR) =>
-    JSON.parse(readFileSync(join(root, dir, 'manifest.json'), 'utf8'));
+  const manifest = (root, dir = DIR) => readFreezeManifest(join(root, dir));
   const read = (root, path) => readFileSync(join(root, DIR, path), 'utf8');
   /** The orphan record the same run wrote. */
   const recorded = (root) => JSON.parse(readFileSync(join(root, DEFAULT_RECORD), 'utf8'));
@@ -994,8 +995,8 @@ describe('screenshot freezes', () => {
     const records = [{ provider: 'qits-projects-service', state: 's', operationId: 'op' }];
     const text = read(root, 'manifest.json');
     assert.ok(text.endsWith('}\n'));
-    assert.equal(text, `${JSON.stringify(JSON.parse(text), null, 2)}\n`);
-    assert.deepEqual(JSON.parse(text), {
+    assert.equal(text, `${JSON.stringify(JSON.parse(text))}\n`);
+    assert.deepEqual(manifest(root), {
       routes,
       freezes: [
         {
@@ -2038,7 +2039,7 @@ describe('outcomes in the freeze manifest', () => {
     }
     reporter.onTestRunEnd(modules ?? Object.keys(steps).map((spec) => module(root, spec)));
   }
-  const manifest = (root) => JSON.parse(readFileSync(join(root, DIR, 'manifest.json'), 'utf8'));
+  const manifest = (root) => readFreezeManifest(join(root, DIR));
 
   it('lists the declared and fired outcomes, links each fire to the first shot after it, and the triggers', async () => {
     const root = app({ [PAGE]: 'spec', [CARD]: 'spec', [WORK_CREATE]: DECLARATIONS[WORK_CREATE] });
@@ -2878,7 +2879,7 @@ export class SettingsLayout {
       { ...layoutOverPage, forward: true },
     ]);
     reporter.onTestRunEnd([]);
-    const manifest = JSON.parse(readFileSync(join(root, DIR, 'manifest.json'), 'utf8'));
+    const manifest = readFreezeManifest(join(root, DIR));
     assert.deepEqual(manifest.routes, [{ ...forwardLayout, forward: true }, layoutOverPage]);
     assert.deepEqual(
       manifest.outcomes.declared.filter((entry) => entry.route === 'go').map((e) => e.triggered),
@@ -3055,8 +3056,7 @@ describe('offline shots in the freeze manifest (qits-2151)', () => {
     const specs = new Set([...Object.keys(shots), ...Object.keys(optOuts)]);
     reporter.onTestRunEnd(modules ?? [...specs].map((spec) => module(root, spec)));
   }
-  const manifestText = (root) => readFileSync(join(root, DIR, 'manifest.json'), 'utf8');
-  const manifest = (root) => JSON.parse(manifestText(root));
+  const manifest = (root) => readFreezeManifest(join(root, DIR));
   const connectivity = (network, extra = {}) => ({
     network,
     outbox: [],
@@ -3066,7 +3066,7 @@ describe('offline shots in the freeze manifest (qits-2151)', () => {
     ...extra,
   });
 
-  it('writes the manifest byte for byte as before without the option', async () => {
+  it('writes no key of the option without it, byte for byte', async () => {
     const root = app({ [PAGE]: 'spec' });
     await run(root, {
       shots: { [PAGE]: [{ name: 'list' }] },
@@ -3083,19 +3083,16 @@ describe('offline shots in the freeze manifest (qits-2151)', () => {
       records: [],
       triggers: [],
     };
-    // The exact bytes the writer gave before qits-2151: no offline, connectivity or opt-outs.
+    // The exact bytes: no offline, connectivity or opt-outs.
     assert.equal(
-      manifestText(root),
-      `${JSON.stringify(
-        {
-          routes: [],
-          freezes: [freeze],
-          byRoute: { notes: [`${PAGE}/list.html`] },
-          outcomes: { declared: [], fired: [] },
-        },
-        null,
-        2,
-      )}\n`,
+      readFileSync(join(root, DIR, 'manifest.json'), 'utf8'),
+      `${JSON.stringify({
+        routes: [],
+        shared: { records: [[]], triggers: [[]], dataMarks: [] },
+        freezes: [{ ...freeze, records: 0, triggers: 0 }],
+        byRoute: { notes: [`${PAGE}/list.html`] },
+        outcomes: { declared: [], fired: [] },
+      })}\n`,
     );
   });
 
@@ -3479,5 +3476,273 @@ describe('offlineGaps and qits-angular screenshots --check (qits-2151)', () => {
     const { code, out, err } = check(root);
     assert.equal(code, 0, err);
     assert.doesNotMatch(`${out}${err}`, /offline/);
+  });
+});
+
+// Ticket qits-5383: manifest.json holds each different records, triggers and dataMarks list once.
+describe('the repeated lists of the freeze manifest (qits-5383)', () => {
+  const PAGE = 'src/app/routes/notes/notes.page.browser.spec.ts';
+  const CARD = 'src/app/ui/card/card.browser.spec.ts';
+  const MENU_FILE = 'src/app/ui/menu/menu.ts';
+  const DIR = 'src/testing/browser/freezes';
+  const FILE = `${DIR}/manifest.json`;
+  const record = (state) => ({ provider: 'p', state, operationId: 'o' });
+  const mark = (item) => ({ source: 'p#o', item, field: null, derived: [] });
+  const text = (root) => readFileSync(join(root, FILE), 'utf8');
+  /** The form the writer gave before: every list in its freeze, two-space JSON. */
+  const oldText = (manifest) => `${JSON.stringify(manifest, null, 2)}\n`;
+  /** A run that sends `payloads` of `spec` and completes it. */
+  async function run(root, spec, payloads) {
+    const vitest = { config: { reporters: [] } };
+    const project = { config: { root, browser: { enabled: true } } };
+    screenshotReferences({ freezes: true }).configureVitest({ vitest, project });
+    const [reporter] = vitest.config.reporters;
+    reporter.onTestRunStart([]);
+    for (const payload of payloads) {
+      await project.config.browser.commands.qitsFreeze(
+        { testPath: join(root, spec) },
+        { test: 't', html: '<p></p>', route: 'notes', kind: 'DATA', ...payload },
+      );
+    }
+    reporter.onTestRunEnd([
+      {
+        moduleId: join(root, spec),
+        state: () => 'passed',
+        errors: () => [],
+        children: { allTests: () => [{ result: () => ({ state: 'passed' }) }] },
+      },
+    ]);
+  }
+  /** `call()`, and what it warned. */
+  async function warned(call) {
+    const { warn } = console;
+    const lines = [];
+    console.warn = (line) => lines.push(line);
+    try {
+      await call();
+    } finally {
+      console.warn = warn;
+    }
+    return lines;
+  }
+  const check = (root, args = []) => {
+    const lines = [];
+    const code = screenshots(['--check', ...args], {
+      cwd: root,
+      env: {},
+      out: (l) => lines.push(`out ${l}`),
+      err: (l) => lines.push(`err ${l}`),
+    });
+    return { code, lines };
+  };
+  // Sent out of order: the sorted freezes are a, b, c, d.
+  const SHOTS = [
+    { name: 'd', records: [record('two')], triggers: ['m:x'], dataMarks: [mark('1')] },
+    { name: 'c', records: [record('one')], triggers: [], dataMarks: [mark('2'), mark('1')] },
+    { name: 'b', records: [record('two')], triggers: ['m:x'] },
+    { name: 'a', records: [record('two')], triggers: [], dataMarks: [mark('1')] },
+  ];
+
+  it('stores each different list once, in the order the sorted freezes first use it', async () => {
+    const root = app({ [PAGE]: 'spec' });
+    await run(root, PAGE, SHOTS);
+    const raw = JSON.parse(text(root));
+    assert.deepEqual(Object.keys(raw), ['routes', 'shared', 'freezes', 'byRoute', 'outcomes']);
+    assert.equal(
+      JSON.stringify(raw.shared),
+      JSON.stringify({
+        records: [[record('two')], [record('one')]],
+        triggers: [[], ['m:x']],
+        dataMarks: [[mark('1')], [mark('1'), mark('2')]],
+      }),
+    );
+    assert.deepEqual(
+      raw.freezes.map((f) => [f.name, f.records, f.triggers, f.dataMarks]),
+      [
+        ['a', 0, 0, 0],
+        ['b', 0, 1, undefined],
+        ['c', 1, 0, 1],
+        ['d', 0, 1, 0],
+      ],
+    );
+    assert.ok(!('dataMarks' in raw.freezes[1]), 'no key without a mark');
+    assert.deepEqual(Object.keys(raw.freezes[0]).slice(-4), [
+      'route',
+      'records',
+      'triggers',
+      'dataMarks',
+    ]);
+  });
+
+  it('gives the same bytes for the same freezes, without indentation, ending in one newline', async () => {
+    const [first, second] = [app({ [PAGE]: 'spec' }), app({ [PAGE]: 'spec' })];
+    await run(first, PAGE, SHOTS);
+    await run(second, PAGE, [...SHOTS].reverse());
+    assert.equal(text(second), text(first));
+    assert.equal(text(first), `${JSON.stringify(JSON.parse(text(first)))}\n`);
+    // A run that keeps every entry writes the same file again.
+    await run(first, CARD, []);
+    assert.equal(text(first), text(second));
+  });
+
+  it('always has the three keys of shared, and tells lists apart by their JSON, key order too', () => {
+    const empty = { routes: [], freezes: [], byRoute: {}, outcomes: {} };
+    assert.equal(
+      manifestText(empty),
+      '{"routes":[],"shared":{"records":[],"triggers":[],"dataMarks":[]},"freezes":[],"byRoute":{},"outcomes":{}}\n',
+    );
+    const { provider, state, operationId } = record('one');
+    const { shared } = JSON.parse(
+      manifestText({
+        freezes: [
+          { file: 'a', records: [{ provider, state, operationId }] },
+          { file: 'b', records: [{ state, provider, operationId }] },
+        ],
+      }),
+    );
+    assert.equal(shared.records.length, 2);
+  });
+
+  it('reads back what the old form held, from either form', async () => {
+    const root = app({ [PAGE]: 'spec' });
+    await run(root, PAGE, SHOTS);
+    const read = readFreezeManifest(join(root, DIR));
+    assert.ok(!('shared' in read));
+    assert.deepEqual(
+      read.freezes.map((f) => [f.name, f.records, f.triggers, f.dataMarks]),
+      [
+        ['a', [record('two')], [], [mark('1')]],
+        ['b', [record('two')], ['m:x'], undefined],
+        ['c', [record('one')], [], [mark('1'), mark('2')]],
+        ['d', [record('two')], ['m:x'], [mark('1')]],
+      ],
+    );
+    const before = app({ [FILE]: oldText(read) });
+    // The same text, so the same keys in the same order.
+    assert.equal(oldText(readFreezeManifest(join(before, DIR))), oldText(read));
+    assert.equal(manifestText(read), text(root));
+  });
+
+  it('keeps the lists of a spec that did not run, from an old and a new file', async () => {
+    const root = app({ [PAGE]: 'spec', [CARD]: 'spec' });
+    await run(root, PAGE, SHOTS);
+    const kept = readFreezeManifest(join(root, DIR));
+    const card = { name: 'card', records: [record('three')], triggers: ['m:x'] };
+    const results = [];
+    for (const content of [oldText(kept), text(root)]) {
+      const after = app({ [PAGE]: 'spec', [CARD]: 'spec', [FILE]: content });
+      await run(after, CARD, [card]);
+      const { freezes } = readFreezeManifest(join(after, DIR));
+      assert.deepEqual(
+        freezes.filter((f) => f.spec === PAGE),
+        kept.freezes,
+      );
+      assert.deepEqual(freezes.find((f) => f.spec === CARD).records, [record('three')]);
+      assert.deepEqual(JSON.parse(text(after)).shared.records, [
+        [record('two')],
+        [record('one')],
+        [record('three')],
+      ]);
+      results.push(text(after));
+    }
+    assert.equal(results[0], results[1]);
+  });
+
+  /** A manifest with a gap for each of the four checks. */
+  const GAPS = {
+    routes: [{ path: 'notes', fullPath: 'notes' }],
+    colorSchemes: ['LIGHT', 'DARK'],
+    offline: true,
+    freezes: ['list', 'other'].map((name) => ({
+      file: `${PAGE}/${name}.html`,
+      spec: PAGE,
+      test: 't',
+      name,
+      kind: 'DATA',
+      viewport: null,
+      colorScheme: 'LIGHT',
+      colorSchemeReason: null,
+      connectivity: {
+        network: 'ONLINE',
+        outbox: [],
+        cacheResources: ['p#o'],
+        cached: [],
+        queueMutations: [],
+      },
+      route: 'notes',
+      records: [record('one')],
+      triggers: ['menu:open'],
+    })),
+    byRoute: { notes: [`${PAGE}/list.html`, `${PAGE}/other.html`] },
+    offlineOptOuts: [],
+    outcomes: { declared: [], fired: [] },
+  };
+  const CLOSED =
+    '<html><body><router-outlet></router-outlet><a-page><button aria-expanded="false">More</button></a-page></body></html>';
+  const appWith = (content) =>
+    app({
+      'tsconfig.json': '{}',
+      [PAGE]: 'spec',
+      [`${DIR}/${PAGE}/list.html`]: CLOSED,
+      [MENU_FILE]:
+        "import { outcomes, stay } from '@qits/angular';\n" +
+        "export class Menu { readonly o = outcomes('menu', { open: stay(), shut: stay() }); }\n",
+      [FILE]: content,
+    });
+
+  it('--check finds the same gaps in an old and a new form of the same content', () => {
+    const args = ['--enforce-outcomes', '--enforce-states'];
+    const old = check(appWith(oldText(GAPS)), args);
+    assert.deepEqual(check(appWith(manifestText(GAPS)), args), old);
+    assert.equal(old.code, 1);
+    const report = old.lines.join('\n');
+    assert.match(report, /missing DARK/);
+    assert.match(report, /notes: no offline shot/);
+    assert.match(report, /state\(s\) no screenshot shows/);
+    // The trigger comes from a shared list: menu:open is shown, menu:shut is not.
+    assert.match(report, /menu:shut: no screenshot shows its trigger/);
+    assert.doesNotMatch(report, /menu:open: no screenshot/);
+  });
+
+  /** `GAPS` in the new form with the first freeze's `key` set to `index`. */
+  const bad = (key, index, change = (manifest) => manifest) => {
+    const manifest = JSON.parse(manifestText(GAPS));
+    manifest.freezes[0][key] = index;
+    return JSON.stringify(change(manifest));
+  };
+
+  it('refuses an index shared does not hold', () => {
+    const read = (content) => () => readFreezeManifest(join(app({ [FILE]: content }), DIR));
+    assert.throws(read(bad('records', 7)), {
+      name: 'RangeError',
+      message: `manifest.json: ${PAGE}/list.html names records 7, which shared.records does not hold.`,
+    });
+    for (const index of [1, -1, 0.5]) assert.throws(read(bad('triggers', index)), RangeError);
+    assert.throws(read(bad('dataMarks', 0)), RangeError);
+    assert.throws(read(bad('records', 0, ({ shared, ...rest }) => rest)), RangeError);
+  });
+
+  it('--check takes a bad index as no manifest, and says so once', () => {
+    const { code, lines } = check(appWith(bad('records', 7)), ['--enforce-states']);
+    assert.equal(code, 0);
+    const report = lines.join('\n');
+    assert.equal(report.match(/names records 7, which shared\.records does not hold/g).length, 1);
+    assert.match(report, /no freeze manifest at/);
+    assert.doesNotMatch(report, /colour scheme|offline|every fold/);
+    // A file that is no JSON stays as quiet as before.
+    const broken = check(appWith('{'));
+    assert.equal(broken.code, 0);
+    assert.doesNotMatch(broken.lines.join('\n'), /does not hold/);
+  });
+
+  it('a run takes a bad index as an unreadable manifest, with a warning', async () => {
+    const root = app({ [PAGE]: 'spec', [CARD]: 'spec', [FILE]: bad('records', 7) });
+    const lines = await warned(() => run(root, CARD, [{ name: 'card' }]));
+    assert.equal(lines.length, 1);
+    assert.match(lines[0], /names records 7, .* The old manifest is not read/);
+    assert.deepEqual(
+      readFreezeManifest(join(root, DIR)).freezes.map((f) => f.name),
+      ['card'],
+    );
   });
 });

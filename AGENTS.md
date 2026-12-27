@@ -476,6 +476,13 @@ viewportSpecs, colorSchemes })`, all off by default so a bump changes nothing un
   `qitsFreezeRoutes` (`browser.commands`, in the same hook) and writes the screenshot freezes
   (`freezes.mjs`, ticket qits-1947) from the same reporter: `<dir>/<spec>/<name>.html`, `assets/`,
   `manifest.json`, replacing only specs that ran completely (`complete()`, shared with the record).
+  The manifest holds each different `records`, `triggers` and `dataMarks` list once (ticket
+  qits-5383): `manifestText()` puts them under `shared`, right before `freezes`, in the order of
+  first use, and an index in each freeze; no indentation. The landing app and the `qits` CLI read this
+  format, so do not vary it. **Read the file only through `readFreezeManifest()`** (exported for
+  apps): it puts the lists back, reads the old form too, and every function that takes a `manifest`
+  takes that form. An index `shared` does not hold is a `RangeError`: `end()` and `--check` then go on
+  as with an unreadable file, and say so.
   The browser half is `freezeScreenshots()` in `@qits/angular/testing/browser`: it overwrites
   `toMatchScreenshot` on `chai.Assertion.prototype` (chai's `overwriteMethod`; Vitest's
   `expect.extend` put it there) and freezes the `object` flag after the matcher passed;
@@ -546,7 +553,7 @@ viewportSpecs, colorSchemes })`, all off by default so a bump changes nothing un
   when absent) and the emulation reset. A shot opts out with `colorSchemes` and the `reason`
   `viewports` uses (an `OWN_KEYS` entry, stripped for Vitest); without the app option it is ignored.
   The payload carries `colorScheme`, `colorSchemes` (the option) and `colorSchemeReason`. **Without
-  the option the manifest is byte-identical to before**: the top-level `colorSchemes` and each
+  the option the manifest has none of its keys**: the top-level `colorSchemes` and each
   freeze's `colorScheme` / `colorSchemeReason` are written only when the run's payloads carried the
   option (a run that froze nothing keeps the old manifest's value; a run that carried `null` drops
   it). With it, `--check` fails (exit 1, not behind `--enforce-outcomes`, listed only in an update

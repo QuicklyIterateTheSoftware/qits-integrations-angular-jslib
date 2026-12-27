@@ -16,6 +16,12 @@
  *       { "path": "go", "fullPath": "go", "forward": true,
  *         "children": [{ "path": "", "fullPath": "go", "rendersNothing": true }] }
  *     ],
+ *     "shared": {                         // each different list once (below)
+ *       "records": [[{ "provider": "qits-projects-service", "state": "…", "operationId": "…" }]],
+ *       "triggers": [["projects:open"]],
+ *       "dataMarks": [[{ "source": "qits-projects-service#listProjects", "item": "id=1",
+ *                        "field": "name", "derived": [] }]]
+ *     },
  *     "freezes": [{
  *       "file": "src/app/routes/projects/projects.page.browser.spec.ts/list.html",
  *       "spec": "src/app/routes/projects/projects.page.browser.spec.ts",
@@ -24,10 +30,9 @@
  *       "kind": "DATA",                   // DATA | NO_DATA | PENDING | ERROR, null when the shot gave none
  *       "viewport": null,                 // PHONE | TABLET | DESKTOP for a shot at a preset width
  *       "route": "projects",              // null unless a page or layout spec under routes/ (routeSpecs)
- *       "records": [{ "provider": "qits-projects-service", "state": "…", "operationId": "…" }],
- *       "triggers": ["projects:open"],    // the visible outcome marks, `<interaction>:<outcome>`
- *       "dataMarks": [{ "source": "qits-projects-service#listProjects", "item": "id=1",
- *                       "field": "name", "derived": [] }]
+ *       "records": 0,                     // the recorded answers: shared.records[0]
+ *       "triggers": 0,                    // the visible outcome marks, `<interaction>:<outcome>`
+ *       "dataMarks": 0                    // the visible data marks; no key without one
  *     }],
  *     "byRoute": { "projects": ["src/app/routes/projects/projects.page.browser.spec.ts/list.html"] },
  *     "outcomes": {
@@ -38,6 +43,14 @@
  *                   "outcome": "open", "kind": "exit", "freeze": "…/list.html" }]
  *     }
  *   }
+ *
+ * Shared lists (ticket qits-5383): most freezes repeat the `records`, `triggers` and `dataMarks` of
+ * another, so `shared` holds each different list once, in the order the sorted freezes first use it,
+ * and a freeze holds the index. Two lists are the same when their JSON is. `shared` always has its
+ * three keys. The file has no indentation and one newline at the end. A reader takes a number as an
+ * index and a list as the list itself, so a manifest written before this reads too.
+ * `readFreezeManifest()` gives every freeze its lists back and drops `shared`; everything else here
+ * works on that form. An index `shared` does not hold makes the whole file unreadable.
  *
  * `file` is relative to the freeze directory. A run replaces only what it saw completely: a spec
  * whose tests all ran and passed gets exactly the freezes it sent (its other files are deleted), a
@@ -65,9 +78,9 @@
  * and `-dark` (the scheme is the last suffix, as on the PNG). The manifest then carries the option
  * as a top-level `"colorSchemes": ["LIGHT", "DARK"]`, and each freeze `"colorScheme"` (the scheme,
  * `null` for one taken without it) and `"colorSchemeReason"` (the shot's `reason` when it named its
- * own `colorSchemes`, else `null`). Without the option none of the three keys is written, so the
- * manifest stays as it was; a reader takes a missing key as `null`. The top-level value is the one
- * the run's payloads carried; a run that froze nothing keeps the previous manifest's. An outcome
+ * own `colorSchemes`, else `null`). Without the option none of the three keys is written; a reader
+ * takes a missing key as `null`. The top-level value is the one the run's payloads carried; a run
+ * that froze nothing keeps the previous manifest's. An outcome
  * links to the first scheme its shot took (LIGHT unless it opted out of it), at DESKTOP as above.
  * `colorSchemeGaps()` is what `qits-angular screenshots --check` holds the manifest to.
  *
@@ -89,10 +102,9 @@
  *   "offlineOptOuts": [{ "spec": "…", "reason": "…", "network": true, "operations": ["…"] }]
  *
  * An opt-out is what a spec's `offlineShotsNotTaken()` sent through `qitsOfflineOptOut`, kept per
- * spec by the freezes' rules. Without the option none of the three keys is written, so the manifest
- * stays byte for byte as it was. The top-level value is the one the run's payloads carried (a
- * payload with `connectivity` is a run with the option); a run that froze nothing keeps the previous
- * manifest's. A fired outcome links to a freeze, so it shows that freeze's connectivity.
+ * spec by the freezes' rules. Without the option none of the three keys is written. The top-level
+ * value is the one the run's payloads carried (a payload with `connectivity` is a run with the
+ * option); a run that froze nothing keeps the previous manifest's. A fired outcome links to a freeze, so it shows that freeze's connectivity.
  * `offlineGaps()` is what `qits-angular screenshots --check` holds the manifest to.
  *
  * Entry points (ticket qits-2049): a route's `entry` is `true` when `describeRoutes()` sees
@@ -117,8 +129,7 @@
  * `dataMarks` is the browser side's `visibleDataMarks()`, normalised to its four fields (`derived`
  * coerced to a string array), deduplicated and sorted the same way as there. It is written only
  * when the freeze shows at least one mark, right after `triggers`; a freeze without one has no
- * `dataMarks` key at all, so a manifest from an app that carries no marks yet stays byte-for-byte
- * identical to before. An entry kept from a spec a run skipped keeps whatever `dataMarks` (or lack
+ * `dataMarks` key at all. An entry kept from a spec a run skipped keeps whatever `dataMarks` (or lack
  * of one) it already had.
  */
 import {
@@ -166,6 +177,9 @@ export const RESET_COLOR_SCHEME = 'reset';
 const ASSET = /qits-freeze-asset:(\/[^"'\s),?#]*)/g;
 
 export const MANIFEST = 'manifest.json';
+
+/** The lists of a freeze that `shared` holds once each (ticket qits-5383), in the file's order. */
+const SHARED_LISTS = Object.freeze(['records', 'triggers', 'dataMarks']);
 
 /** The kinds a shot may say it shows (`ScreenshotKind` in `@qits/angular/testing/browser`). */
 export const SCREENSHOT_KINDS = Object.freeze(['DATA', 'NO_DATA', 'PENDING', 'ERROR']);
@@ -667,7 +681,7 @@ export function freezeWriter({
      */
     end(testModules, complete) {
       const manifestPath = join(base, MANIFEST);
-      const old = readManifest(manifestPath);
+      const old = readManifest(base);
       const entries = new Map(old.freezes.map((entry) => [entry.file, entry]));
       let fired = old.fired;
       let optOuts = old.optOuts;
@@ -749,7 +763,7 @@ export function freezeWriter({
       optOuts.sort((a, b) => compare(a.spec, b.spec));
       const manifest = {
         routes: markForwards(routes ?? old.routes, declared),
-        // Written only with the option, so a manifest without it stays byte for byte as before.
+        // Written only with the option.
         ...(colorSchemes ? { colorSchemes } : {}),
         // The same for the offline shots (ticket qits-2151).
         ...(offline ? { offline: true } : {}),
@@ -785,8 +799,7 @@ export function freezeWriter({
             route,
             records,
             triggers: triggers ?? [],
-            // Written only when the freeze shows a mark, so a manifest without any stays
-            // byte-for-byte as before (ticket qits-2141).
+            // Written only when the freeze shows a mark (ticket qits-2141).
             ...(dataMarks && dataMarks.length > 0 ? { dataMarks } : {}),
           }),
         ),
@@ -814,15 +827,81 @@ export function freezeWriter({
           })),
         },
       };
-      writeIfChanged(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+      writeIfChanged(manifestPath, manifestText(manifest));
       unstage();
     },
   };
 }
 
-function readManifest(path) {
+/**
+ * `manifest` (every freeze with its lists) as `manifest.json` holds it (ticket qits-5383): each
+ * different list once under `shared`, no indentation, one newline at the end.
+ */
+export function manifestText(manifest) {
+  const shared = Object.fromEntries(SHARED_LISTS.map((key) => [key, []]));
+  const indexes = new Map(SHARED_LISTS.map((key) => [key, new Map()]));
+  const freezes = manifest.freezes.map((freeze) => {
+    const entry = { ...freeze };
+    for (const key of SHARED_LISTS) {
+      if (!Array.isArray(entry[key])) continue;
+      const json = JSON.stringify(entry[key]);
+      const known = indexes.get(key);
+      if (!known.has(json)) known.set(json, shared[key].push(entry[key]) - 1);
+      entry[key] = known.get(json);
+    }
+    return entry;
+  });
+  // `shared` goes right before `freezes`; every other key keeps its place.
+  const entries = Object.entries(manifest).flatMap(([key, value]) =>
+    key === 'freezes'
+      ? [
+          ['shared', shared],
+          ['freezes', freezes],
+        ]
+      : [[key, value]],
+  );
+  return `${JSON.stringify(Object.fromEntries(entries))}\n`;
+}
+
+/** A parsed `manifest.json` with every freeze's lists in place and without `shared`. */
+function expandManifest(manifest) {
+  if (!Array.isArray(manifest?.freezes)) return manifest;
+  const { shared, ...expanded } = manifest;
+  expanded.freezes = manifest.freezes.map((freeze) => {
+    const indexed = SHARED_LISTS.filter((key) => typeof freeze?.[key] === 'number');
+    if (indexed.length === 0) return freeze;
+    const entry = { ...freeze };
+    for (const key of indexed) {
+      const list = shared?.[key]?.[freeze[key]];
+      if (!Array.isArray(list)) {
+        throw new RangeError(
+          `${MANIFEST}: ${freeze.file} names ${key} ${freeze[key]}, which shared.${key} does not hold.`,
+        );
+      }
+      entry[key] = list;
+    }
+    return entry;
+  });
+  return expanded;
+}
+
+/**
+ * The manifest in the freeze directory `freezesDir`, every freeze with its `records`, `triggers` and
+ * `dataMarks` in place (ticket qits-5383), whether the file holds them once under `shared` or in each
+ * freeze. Freezes with the same list get the same array. Throws when the file is missing or no JSON,
+ * and a `RangeError` when a freeze names a list `shared` does not hold.
+ */
+export function readFreezeManifest(freezesDir) {
+  return expandManifest(JSON.parse(readFileSync(join(freezesDir, MANIFEST), 'utf8')));
+}
+
+/**
+ * What the writer keeps of the manifest in `base`; nothing when it is missing or unreadable. An
+ * index `shared` does not hold is unreadable too, with a warning: the run then writes only its own.
+ */
+function readManifest(base) {
   try {
-    const manifest = JSON.parse(readFileSync(path, 'utf8'));
+    const manifest = readFreezeManifest(base);
     return {
       routes: Array.isArray(manifest.routes) ? manifest.routes : [],
       colorSchemes: schemesOf(manifest.colorSchemes),
@@ -833,7 +912,13 @@ function readManifest(path) {
         .map((optOut) => optOutOf(optOut?.spec, optOut))
         .filter((optOut) => optOut !== null && typeof optOut.spec === 'string'),
     };
-  } catch {
+  } catch (error) {
+    if (error instanceof RangeError) {
+      console.warn(
+        `screenshot freezes: ${error.message} The old manifest is not read: only what this run ` +
+          'froze is listed. Restore the file, or run every browser test.',
+      );
+    }
     return { routes: [], colorSchemes: null, offline: false, freezes: [], fired: [], optOuts: [] };
   }
 }

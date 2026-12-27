@@ -186,7 +186,19 @@ export declare function freezeFile(
   colorScheme?: FreezeColorScheme | null,
 ): string;
 
-/** `<dir>/manifest.json`. */
+/**
+ * The manifest in the freeze directory `freezesDir`, as the functions here take it. The file holds each different `records`,
+ * `triggers` and `dataMarks` list once, under `shared`, and an index in each freeze (ticket
+ * qits-5383); this puts the lists back, and reads a file written before that too. Freezes with the
+ * same list get the same array. Throws when the file is missing or no JSON, and a `RangeError` when
+ * a freeze names a list the file does not hold.
+ */
+export declare function readFreezeManifest(freezesDir: string): FreezeManifest;
+
+/**
+ * `<dir>/manifest.json` as {@link readFreezeManifest} gives it: every freeze with its own lists. Do
+ * not cast the parsed file to this: its lists are indexes into `shared` (ticket qits-5383).
+ */
 export interface FreezeManifest {
   /** The app's route tree, as `describeRoutes()` gives it. */
   routes: FreezeRoute[];

@@ -17,7 +17,8 @@
  * qits-2046), and, with `freezeScreenshots({ colorSchemes })`, the colour scheme it was taken in
  * (ticket qits-2083), which `--check` holds every page and layout shot to; with
  * `freezeScreenshots({ offline: true })`, the page's connectivity (ticket qits-2151), which `--check`
- * holds every route with offline resources to (`offlineGaps()`).
+ * holds every route with offline resources to (`offlineGaps()`). `readFreezeManifest()` reads the
+ * manifest for these functions: the file itself holds repeated lists once (ticket qits-5383).
  */
 export { completeForFreezes, screenshotReferences } from './plugin.mjs';
 export {
@@ -35,6 +36,7 @@ export {
   freezeFile,
   freezeSlug,
   offlineGaps,
+  readFreezeManifest,
 } from './freezes.mjs';
 export { findOrphans, pruneOrphans } from './orphans.mjs';
 export {
