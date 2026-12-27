@@ -28,7 +28,7 @@
  */
 import { existsSync, readdirSync, rmdirSync, rmSync } from 'node:fs';
 import { basename, isAbsolute, join } from 'node:path';
-import { DEFAULT_SCREENSHOT_DIRECTORY, fileHash, readRecord } from './record.mjs';
+import { DEFAULT_SCREENSHOT_DIRECTORY, REF_SUFFIX, fileHash, readRecord } from './record.mjs';
 
 /** Directories never searched: dependencies, build output, and dot-directories (`.git`, …). */
 const SKIP = new Set(['node_modules', 'dist', 'tmp', 'out-tsc', 'coverage']);
@@ -68,9 +68,6 @@ function screenshotDirectories(root, name, prefix = '') {
   }
   return found;
 }
-
-/** The suffix of a reference's hash file under the `refs` directory (ticket qits-3418). */
-export const REF_SUFFIX = '.ref';
 
 /**
  * The screenshot files and their hash files, per screenshot directory (relative to `root`): the

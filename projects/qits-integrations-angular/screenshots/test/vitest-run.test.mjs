@@ -20,6 +20,7 @@ import { strict as assert } from 'node:assert';
 import { startVitest } from 'vitest/node';
 import { findOrphans } from '../index.mjs';
 import { DEFAULT_RECORD } from '../record.mjs';
+import { screenshots } from '../cli.mjs';
 
 const INDEX = join(dirname(fileURLToPath(import.meta.url)), '..', 'index.mjs');
 
@@ -31,6 +32,16 @@ const write = (path, content) => {
   mkdirSync(dirname(join(root, path)), { recursive: true });
   writeFileSync(join(root, path), content);
 };
+
+// Vitest 5 writes a new reference as the browser captured it, so a later capture of the same page has
+// the bytes its `.ref` names and the hash fast path passes it. Vitest 4 writes it re-encoded (decoded,
+// then encoded again by its PNG codec), so a capture never has those bytes: there the fast path always
+// misses, and the shot goes to Vitest's own matcher, which writes it again.
+const vitestMajor = Number(
+  JSON.parse(readFileSync(join('node_modules', 'vitest/package.json'), 'utf8')).version.split(
+    '.',
+  )[0],
+);
 
 const SPEC = 'src/box/box.browser.spec.ts';
 const shot = (name) =>
@@ -184,16 +195,6 @@ describe(
       );
     });
 
-    // Vitest 5 writes a new reference as the browser captured it, so a later capture of the same page
-    // has the bytes its `.ref` names and the hash fast path passes it. Vitest 4 writes it re-encoded
-    // (decoded, then encoded again by its PNG codec), so a capture never has those bytes: there the
-    // fast path always misses, and the shot goes to Vitest's own matcher, which writes it again.
-    const vitestMajor = Number(
-      JSON.parse(
-        readFileSync(join(hashed, '..', '..', 'node_modules/vitest/package.json'), 'utf8'),
-      ).version.split('.')[0],
-    );
-
     it('passes a run with only the .ref files, and writes the referenced bytes', async () => {
       toRefs();
       if (vitestMajor >= 5) {
@@ -230,7 +231,7 @@ import { defineConfig } from 'vitest/config';
 import { screenshotReferences } from ${JSON.stringify(INDEX)};
 
 export default defineConfig({
-  plugins: [screenshotReferences({ freezes: true })],
+  plugins: [screenshotReferences({ freezes: true, refs: '.baselines' })],
   resolve: {
     alias: [
       { find: /^@qits\\/angular$/, replacement: ${JSON.stringify(join(app, 'src/qits-angular.ts'))} },
@@ -507,6 +508,74 @@ it('a shown box', async () => {
     put(FORM, spec(true));
     assert.ok(await runFreezes({ update: true }));
     assert.deepEqual(tree(), first);
+  });
+
+  // Ticket qits-5506: the platform's job stores what a run writes and needs no unchanged file again.
+  it('with QITS_BASELINES_CHANGED_ONLY writes only what changed', async () => {
+    const files = () =>
+      readdirSync(app, { recursive: true, withFileTypes: true })
+        .filter((entry) => entry.isFile())
+        .map((entry) => join(entry.parentPath, entry.name).slice(app.length + 1))
+        .filter((path) => /^src\/.*(__screenshots__|freezes)\//.test(path))
+        .sort();
+    const wipe = () => {
+      rmSync(FREEZES, { recursive: true, force: true });
+      for (const dir of ['src/form', 'src/held']) {
+        rmSync(join(app, dir, '__screenshots__'), { recursive: true, force: true });
+      }
+    };
+    const checked = () => {
+      const lines = [];
+      const write = (line) => lines.push(line);
+      screenshots(['--check', '--refs', '.baselines'], {
+        cwd: app,
+        env: {},
+        out: write,
+        err: write,
+      });
+      return lines;
+    };
+    const everything = files();
+    const before = readFileSync(join(FREEZES, 'manifest.json'), 'utf8');
+    for (const path of everything) {
+      const bytes = readFileSync(join(app, path));
+      const hash = createHash('sha256').update(bytes).digest('hex');
+      put(`.baselines/${path}.ref`, `sha256:${hash} ${bytes.length}\n`);
+    }
+    const said = checked();
+    assert.ok(said.length > 0);
+    wipe();
+    process.env.QITS_BASELINES_CHANGED_ONLY = 'true';
+    try {
+      assert.ok(await runFreezes({ update: true }));
+      const kept = files().filter((path) => vitestMajor >= 5 || !path.includes('__screenshots__'));
+      // The manifest and the font are always there.
+      assert.deepEqual(kept, [
+        'src/testing/browser/freezes/assets/test-font.woff2',
+        'src/testing/browser/freezes/manifest.json',
+      ]);
+      assert.equal(readFileSync(join(FREEZES, 'manifest.json'), 'utf8'), before);
+      assert.deepEqual(checked(), said);
+
+      // One page and picture change: those two alone are written.
+      put(FORM, spec(true, 'Bob'));
+      wipe();
+      assert.ok(await runFreezes({ update: true }));
+      const pages = files().filter((path) => path.endsWith('.html'));
+      assert.deepEqual(pages, [`src/testing/browser/freezes/${FORM}/filled.html`]);
+      const pictures = files().filter((path) => path.endsWith('.png'));
+      assert.ok(pictures.some((path) => path.includes('/filled-')));
+      if (vitestMajor >= 5) assert.equal(pictures.length, 1, pictures.join(' '));
+      assert.match(readFileSync(freeze('filled'), 'utf8'), /value="Bob"/);
+    } finally {
+      delete process.env.QITS_BASELINES_CHANGED_ONLY;
+      rmSync(join(app, '.baselines'), { recursive: true, force: true });
+      put(FORM, spec(true));
+      wipe();
+      assert.ok(await runFreezes({ update: true }));
+    }
+    assert.ok(!existsSync(join(app, 'node_modules/.cache/@qits/angular/unchanged-freezes.json')));
+    assert.deepEqual(files(), everything);
   });
 
   it('deletes the freeze of a shot no test takes any more, and the freezes of a deleted spec', async () => {

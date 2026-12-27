@@ -429,6 +429,18 @@ describe('the hash fast path of toMatchScreenshot (qits-3418)', () => {
     });
   });
 
+  it('with changedOnly passes a picture the .ref names without writing it (qits-5506)', async () => {
+    const root = tree({ [`.baselines/${reference}.ref`]: refOf(png) });
+    const run = (captured) =>
+      matchByHash(context(root, captured), 'card-light', 'card', {}, '.baselines', {
+        changedOnly: true,
+      });
+    assert.deepEqual(await run(png), { pass: true, outcome: 'matched-immediately' });
+    assert.ok(!existsSync(join(root, reference)));
+    // Another picture is Vitest's to compare or write, as without the option.
+    assert.equal(await run(Buffer.from('another png')), null);
+  });
+
   it("captures with the app's and the shot's screenshot options merged over Vitest's", async () => {
     const root = tree({ [`.baselines/${reference}.ref`]: refOf(png) });
     const ctx = context(root);

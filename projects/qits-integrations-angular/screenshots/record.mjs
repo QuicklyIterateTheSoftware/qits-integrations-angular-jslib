@@ -34,8 +34,8 @@
  *   `-<scheme>-<browser>-<platform>.png`.
  */
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
-import { sep } from 'node:path';
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, join, sep } from 'node:path';
 
 export const RECORD_VERSION = 1;
 
@@ -75,4 +75,69 @@ export function readRecord(path) {
   } catch {
     return { problem: `the record ${path} is not JSON; run the browser tests again` };
   }
+}
+
+/**
+ * Set to `true` by the platform's screenshot-baselines job (ticket qits-5506): a run then leaves out
+ * every file whose bytes the repository's `.ref` already names, because the store holds them.
+ */
+export const CHANGED_ONLY_ENV = 'QITS_BASELINES_CHANGED_ONLY';
+
+/** The suffix of a reference's hash file under the `refs` directory (ticket qits-3418). */
+export const REF_SUFFIX = '.ref';
+
+/** A `.ref` file's content, `sha256:<hex> <bytes>`, or `null` when it is not one. */
+export function readRef(path) {
+  let text;
+  try {
+    text = readFileSync(path, 'utf8');
+  } catch {
+    return null;
+  }
+  const match = /^sha256:([0-9a-f]{64}) (\d+)\s*$/.exec(text);
+  return match ? { sha256: match[1], size: Number(match[2]) } : null;
+}
+
+/** Whether `bytes` are the ones `ref` names. */
+export function isRefOf(ref, bytes) {
+  return (
+    ref !== null &&
+    bytes?.length === ref.size &&
+    createHash('sha256').update(bytes).digest('hex') === ref.sha256
+  );
+}
+
+/**
+ * What `--check` reads in the frozen pages a run left out ({@link CHANGED_ONLY_ENV}), beside the
+ * record: `{ "version": 1, "freezes": { "<file>": { "marks": [...], "controls": [...] } } }`.
+ */
+const UNCHANGED_FILE = 'unchanged-freezes.json';
+const UNCHANGED_VERSION = 1;
+
+/** The path of that file, beside the record at `record`. */
+export function unchangedFreezesPath(record) {
+  return join(dirname(record), UNCHANGED_FILE);
+}
+
+/** file → `{ marks, controls }`; empty when there is no readable file of this version. */
+export function readUnchangedFreezes(path) {
+  try {
+    const { version, freezes } = JSON.parse(readFileSync(path, 'utf8'));
+    return version === UNCHANGED_VERSION ? new Map(Object.entries(freezes)) : new Map();
+  } catch {
+    return new Map();
+  }
+}
+
+/** Writes that file, or removes an earlier run's when this one left no page out. */
+export function writeUnchangedFreezes(path, freezes) {
+  if (freezes.size === 0) {
+    rmSync(path, { force: true });
+    return;
+  }
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(
+    path,
+    JSON.stringify({ version: UNCHANGED_VERSION, freezes: Object.fromEntries(freezes) }),
+  );
 }

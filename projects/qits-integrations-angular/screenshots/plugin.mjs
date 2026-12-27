@@ -18,18 +18,25 @@
  * With the `refs` option (ticket qits-3418) a reference may be in the working tree only as its hash,
  * `<refs>/<path of the reference>.ref` (`sha256:<hex> <bytes>`, written by `qits artifacts baselines
  * push`), so a run needs no download of the baselines first. See {@link matchByHash}.
+ *
+ * With `refs` and `QITS_BASELINES_CHANGED_ONLY=true` (ticket qits-5506) a run writes no picture and no
+ * freeze whose bytes their `.ref` names already.
  */
-import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { platform } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
 import {
+  CHANGED_ONLY_ENV,
   DEFAULT_RECORD,
   DEFAULT_SCREENSHOT_DIRECTORY,
   RECORD_VERSION,
+  REF_SUFFIX,
   fileHash,
+  isRefOf,
+  readRef,
   toPosix,
+  unchangedFreezesPath,
 } from './record.mjs';
 import {
   FREEZE_COLOR_SCHEME_COMMAND,
@@ -144,18 +151,6 @@ function sanitize(input, keepPaths) {
     .join('/');
 }
 
-/** A `.ref` file's content, `sha256:<hex> <bytes>`, or `null` when it is not one. */
-function readRef(path) {
-  let text;
-  try {
-    text = readFileSync(path, 'utf8');
-  } catch {
-    return null;
-  }
-  const match = /^sha256:([0-9a-f]{64}) (\d+)\s*$/.exec(text);
-  return match ? { sha256: match[1], size: Number(match[2]) } : null;
-}
-
 /** Playwright's `enclosingIntRect`: the whole pixels an element's box covers. */
 function wholePixels({ x, y, width, height }) {
   const left = Math.floor(x + 1e-3);
@@ -247,8 +242,18 @@ async function captureInView(context, name, element, screenshotOptions) {
  * `.ref`, another comparator, or a capture with other bytes (a changed page, which Vitest then
  * captures and compares or writes as always). So the fast path never passes a shot Vitest would not
  * pass, and a missed fast path costs one capture.
+ *
+ * With `changedOnly` (ticket qits-5506) a capture with the reference's bytes passes without being
+ * written: the store holds them.
  */
-export async function matchByHash(context, name, testName, options, refs) {
+export async function matchByHash(
+  context,
+  name,
+  testName,
+  options,
+  refs,
+  { changedOnly = false } = {},
+) {
   const project = context?.project;
   const testPath = context?.testPath;
   if (!project || !testPath || typeof context.triggerCommand !== 'function') return null;
@@ -284,14 +289,11 @@ export async function matchByHash(context, name, testName, options, refs) {
     project,
   });
   if (existsSync(path)) return null;
-  const ref = readRef(join(root, refs, `${toPosix(relative(root, path))}.ref`));
+  const ref = readRef(join(root, refs, `${toPosix(relative(root, path))}${REF_SUFFIX}`));
   // `UPDATE_SNAPSHOT=all`: a new or changed picture is written (see below).
   const updating = project.serializedConfig?.snapshotOptions?.updateSnapshot === 'all';
   if (ref === null && !updating) return null;
-  const same = (bytes) =>
-    ref !== null &&
-    bytes?.length === ref.size &&
-    createHash('sha256').update(bytes).digest('hex') === ref.sha256;
+  const same = (bytes) => isRefOf(ref, bytes);
   const quick = await captureInView(context, name, options?.element, resolved.screenshotOptions);
   if (ref === null && quick === null) return null;
   let bytes = quick;
@@ -317,6 +319,7 @@ export async function matchByHash(context, name, testName, options, refs) {
       outcome = 'update-reference';
     }
   }
+  if (changedOnly && outcome === 'matched-immediately') return { pass: true, outcome };
   // Not synchronously (qits-5204): this process answers every browser page of the run, and all of them
   // stood still while a slow disk took one picture. Only the shot itself waits for its file.
   await mkdir(dirname(path), { recursive: true });
@@ -328,7 +331,7 @@ export async function matchByHash(context, name, testName, options, refs) {
  * Puts {@link matchByHash} in front of Vitest's matcher on one project's browser server, once. The
  * project's own commands come before the ones every project shares, where Vitest keeps its matcher.
  */
-function hashMatcherOn(project, refs) {
+function hashMatcherOn(project, refs, changedOnly) {
   const server = project?.browser;
   if (!server || typeof server.registerCommand !== 'function' || server[HASHED]) return;
   const vitestMatcher =
@@ -336,7 +339,9 @@ function hashMatcherOn(project, refs) {
   if (typeof vitestMatcher !== 'function') return;
   server[HASHED] = true;
   server.registerCommand(MATCHER_COMMAND, async (context, name, testName, options) => {
-    const matched = await matchByHash(context, name, testName, options, refs);
+    const matched = await matchByHash(context, name, testName, options, refs, {
+      changedOnly,
+    });
     return matched ?? vitestMatcher(context, name, testName, options);
   });
 }
@@ -420,6 +425,7 @@ export function completeForFreezes(testModule, { filtered = false } = {}) {
 export function screenshotReferences(options = {}) {
   const recordOption = options.record ?? DEFAULT_RECORD;
   const refs = options.refs;
+  const changedOnly = !!refs && process.env[CHANGED_ONLY_ENV] === 'true';
   const freezeOptions =
     options.freezes === true ? {} : options.freezes ? options.freezes : undefined;
   let freezes;
@@ -432,9 +438,16 @@ export function screenshotReferences(options = {}) {
   /** Module ids the run narrowed itself (a spec with lines, ids, a name pattern or tags). */
   let narrowed = new Set();
 
+  const makeWriter = (at) =>
+    freezeWriter({
+      root: at,
+      ...freezeOptions,
+      refs,
+      changedOnly,
+      unchanged: unchangedFreezesPath(resolve(at, recordOption)),
+    });
   /** The writer, made with the root configureVitest saw (or, failing that, the command's project's). */
-  const writerFor = (context) =>
-    (freezes ??= freezeWriter({ root: root ?? context.project.config.root, ...freezeOptions }));
+  const writerFor = (context) => (freezes ??= makeWriter(root ?? context.project.config.root));
   const freezeCommands = freezeOptions && {
     [FREEZE_COMMAND]: async (context, payload) => {
       await writerFor(context).add(context.testPath, payload);
@@ -458,7 +471,9 @@ export function screenshotReferences(options = {}) {
 
   const reporter = {
     onTestRunStart(specifications = []) {
-      if (refs) for (const project of vitestInstance?.projects ?? []) hashMatcherOn(project, refs);
+      if (refs)
+        for (const project of vitestInstance?.projects ?? [])
+          hashMatcherOn(project, refs, changedOnly);
       seen.clear();
       freezes?.start();
       narrowed = new Set();
@@ -527,7 +542,7 @@ export function screenshotReferences(options = {}) {
       if (!browser?.enabled) return;
       root ??= project.config.root;
       vitestInstance ??= vitest;
-      if (refs) hashMatcherOn(project, refs);
+      if (refs) hashMatcherOn(project, refs, changedOnly);
       screenshotDirectory = browser.screenshotDirectory ?? DEFAULT_SCREENSHOT_DIRECTORY;
 
       browser.expect ??= {};
@@ -547,7 +562,7 @@ export function screenshotReferences(options = {}) {
       }
 
       if (freezeCommands) {
-        freezes ??= freezeWriter({ root, ...freezeOptions });
+        freezes ??= makeWriter(root);
         // Already there from config(), unless the plugin was added past the config hooks.
         browser.commands ??= {};
         for (const [name, command] of Object.entries(freezeCommands)) {
