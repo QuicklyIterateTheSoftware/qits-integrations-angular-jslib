@@ -4,7 +4,12 @@ import { Subject } from 'rxjs';
 import { collectCaptureState, resetCaptureStateForTesting } from '../capture-state';
 import type { Consumed } from '../consume';
 import { QitsApiError } from './api-error';
-import { QITS_DOMAIN_EVENTS, REFRESH_DEBOUNCE_MS, type QitsDomainEvent } from './domain-events';
+import {
+  QITS_DOMAIN_EVENTS,
+  REFRESH_DEBOUNCE_MS,
+  REFRESH_LONGEST_WAIT_MS,
+  type QitsDomainEvent,
+} from './domain-events';
 import { qitsOperation } from './operation';
 import { qitsResource } from './qits-resource';
 
@@ -187,14 +192,14 @@ describe('qitsResource', () => {
       });
     });
 
-    function refreshing(when?: (event: QitsDomainEvent) => boolean) {
+    function refreshing(when?: (event: QitsDomainEvent) => boolean, debounceMs?: number) {
       // rxjs schedules on setInterval and measures the quiet period with Date.now().
       vi.useFakeTimers({
         toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'],
       });
       const ref = create(() =>
         qitsResource(read, () => undefined, {
-          refreshOn: { names: ['AgentChanged', 'AgentDeleted'], when },
+          refreshOn: { names: ['AgentChanged', 'AgentDeleted'], when, debounceMs },
         }),
       );
       // The subscription calls reload() by name, so a spy sees every call.
@@ -223,6 +228,37 @@ describe('qitsResource', () => {
       events.next({ name: 'AgentChanged' });
       vi.advanceTimersByTime(REFRESH_DEBOUNCE_MS);
       expect(reload).toHaveBeenCalledTimes(2);
+    });
+
+    it('reloads every longest wait while events keep coming, and once after the last', () => {
+      const { reload } = refreshing();
+      const step = REFRESH_DEBOUNCE_MS / 2;
+      const at: number[] = [];
+      const start = Date.now();
+      reload.mockImplementation(() => {
+        at.push(Date.now() - start);
+        return true;
+      });
+      // An event each 500 ms, from 0 to 8000 ms: they never pause for the quiet period.
+      for (let ms = 0; ms <= 8_000; ms += step) {
+        events.next({ name: 'AgentChanged' });
+        vi.advanceTimersByTime(step);
+      }
+      vi.advanceTimersByTime(REFRESH_LONGEST_WAIT_MS * 2);
+      // The next burst starts with the first event after a reload; the last event is followed too.
+      expect(at).toHaveLength(3);
+      expect(at[0]).toBe(REFRESH_LONGEST_WAIT_MS);
+      expect(at[1]).toBeLessThanOrEqual(at[0] + step + REFRESH_LONGEST_WAIT_MS);
+      expect(at[2]).toBe(8_000 + REFRESH_DEBOUNCE_MS);
+    });
+
+    it('keeps a quiet period longer than the longest wait', () => {
+      const { reload } = refreshing(undefined, REFRESH_LONGEST_WAIT_MS * 5);
+      events.next({ name: 'AgentChanged' });
+      vi.advanceTimersByTime(REFRESH_LONGEST_WAIT_MS * 5 - 1);
+      expect(reload).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(1);
+      expect(reload).toHaveBeenCalledTimes(1);
     });
 
     it('ignores the events `when` refuses', () => {

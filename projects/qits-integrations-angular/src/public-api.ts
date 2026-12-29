@@ -30,7 +30,11 @@ export type {
   QitsOperationValue,
 } from './lib/resources/operation';
 export { QitsApiError } from './lib/resources/api-error';
-export { QITS_DOMAIN_EVENTS, REFRESH_DEBOUNCE_MS } from './lib/resources/domain-events';
+export {
+  QITS_DOMAIN_EVENTS,
+  REFRESH_DEBOUNCE_MS,
+  REFRESH_LONGEST_WAIT_MS,
+} from './lib/resources/domain-events';
 export type {
   QitsDomainEvent,
   QitsDomainEvents,

@@ -406,7 +406,9 @@ readonly stopAgent = qitsMutation(STOP_PROJECT_AGENT, { affects: [this.agents] }
 `{ provide: QITS_DOMAIN_EVENTS, useExisting: DomainEvents }` (or any class implementing
 `on(names)`). The library never opens a stream itself. `names` is an OR of event names; `when`
 narrows further. Matching events are debounced (`REFRESH_DEBOUNCE_MS`, 1 s) so a burst that
-touches ten rows costs one reload, not ten; an event that arrives during the resource's first
+touches ten rows costs one reload, not ten; while events keep coming the resource reloads every 3 s
+(`REFRESH_LONGEST_WAIT_MS`, from the first event of the burst; a longer `debounceMs` is its own
+limit). An event that arrives during the resource's first
 load cannot reload it yet (Angular's `resource()` refuses a reload while loading), so it is
 remembered and fired once that load settles, rather than dropped. `refreshOn` throws at creation
 when the app provides no `QITS_DOMAIN_EVENTS` — a resource told to refresh that never would is a

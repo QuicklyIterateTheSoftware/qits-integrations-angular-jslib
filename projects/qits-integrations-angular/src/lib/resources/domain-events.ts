@@ -1,5 +1,16 @@
 import { DestroyRef, InjectionToken, Injector } from '@angular/core';
-import { buffer, connect, debounceTime, filter, type Observable } from 'rxjs';
+import {
+  buffer,
+  connect,
+  debounceTime,
+  exhaustMap,
+  filter,
+  race,
+  startWith,
+  take,
+  timer,
+  type Observable,
+} from 'rxjs';
 
 /**
  * A domain event as a resource sees it: a name and, perhaps, a payload. Kept loose on purpose, so
@@ -28,18 +39,29 @@ export const QITS_DOMAIN_EVENTS = new InjectionToken<QitsDomainEvents>('QITS_DOM
  */
 export const REFRESH_DEBOUNCE_MS = 1_000;
 
+/**
+ * The longest a resource waits for that quiet period, from the first event of the burst: while
+ * events keep coming it reloads every 3 s, instead of only once they stop. A longer `debounceMs`
+ * is its own limit.
+ */
+export const REFRESH_LONGEST_WAIT_MS = 3_000;
+
 /** When a resource reloads on its own. */
 export interface QitsRefreshOn {
   /** The event names to listen to. */
   readonly names: readonly string[];
   /** Which of those events concern this resource; all of them by default. */
   readonly when?: (event: QitsDomainEvent) => boolean;
-  /** The quiet period; {@link REFRESH_DEBOUNCE_MS} by default. */
+  /**
+   * The quiet period; {@link REFRESH_DEBOUNCE_MS} by default. A resource waits for it at most
+   * {@link REFRESH_LONGEST_WAIT_MS} from the first event, or `debounceMs` when that is longer.
+   */
   readonly debounceMs?: number;
 }
 
 /**
- * Calls `reload` once per burst of matching events, until `injector` is destroyed. One `on()` per
+ * Calls `reload` once per burst of matching events, and at least every
+ * {@link REFRESH_LONGEST_WAIT_MS} while a burst goes on, until `injector` is destroyed. One `on()` per
  * call. Throws when the app provides no {@link QITS_DOMAIN_EVENTS}: a resource told to refresh
  * that never would is a wiring mistake, better found at creation than in production.
  */
@@ -60,7 +82,21 @@ export function refreshOnEvents(
     .on(refreshOn.names)
     .pipe(
       filter(when),
-      connect((burst) => burst.pipe(buffer(burst.pipe(debounceTime(ms))))),
+      connect((burst) =>
+        burst.pipe(
+          buffer(
+            // One wait per burst: it starts with the first event and ends by a pause or the limit.
+            burst.pipe(
+              exhaustMap(() =>
+                race(
+                  burst.pipe(startWith(undefined), debounceTime(ms)),
+                  timer(Math.max(REFRESH_LONGEST_WAIT_MS, ms)),
+                ).pipe(take(1)),
+              ),
+            ),
+          ),
+        ),
+      ),
     )
     .subscribe(() => reload());
   injector.get(DestroyRef).onDestroy(() => subscription.unsubscribe());
