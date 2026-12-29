@@ -232,6 +232,68 @@ function project(): string {
           },
         ],
       },
+      {
+        name: 'two projects exist',
+        params: { projectSlug: 'alpha', secondProjectSlug: 'beta.two' },
+        operations: [
+          {
+            operationId: 'listByLiteralTags',
+            method: 'GET',
+            path: '/things',
+            query: { tag: ['one', 'two'], active: 'true' },
+            status: 200,
+            file: 'list-things.json',
+            frozen: { ids: ['$.entries[*].id'], listFilteredTo: '$.entries' },
+          },
+          {
+            operationId: 'listSingleProjectList',
+            method: 'GET',
+            path: '/things',
+            query: {
+              order: 'tree',
+              project: ['{secondProjectSlug}'],
+            },
+            status: 200,
+            file: 'list-things.json',
+            frozen: { ids: ['$.entries[*].id'], listFilteredTo: '$.entries' },
+          },
+          {
+            operationId: 'listTwoProjects',
+            method: 'GET',
+            path: '/things',
+            query: {
+              order: 'tree',
+              active: 'true',
+              project: ['{projectSlug}', '{secondProjectSlug}'],
+            },
+            status: 200,
+            file: 'list-things.json',
+            frozen: { ids: ['$.entries[*].id'], listFilteredTo: '$.entries' },
+          },
+          {
+            operationId: 'listMixedProjects',
+            method: 'GET',
+            path: '/things',
+            query: {
+              project: ['pinned', '{projectSlug}', 'extra-{secondProjectSlug}'],
+            },
+            status: 200,
+            file: 'list-things.json',
+            frozen: { ids: ['$.entries[*].id'], listFilteredTo: '$.entries' },
+          },
+          {
+            operationId: 'listMissingInList',
+            method: 'GET',
+            path: '/things',
+            query: {
+              project: ['{projectSlug}', '{missingSlug}'],
+            },
+            status: 200,
+            file: 'list-things.json',
+            frozen: { ids: ['$.entries[*].id'], listFilteredTo: '$.entries' },
+          },
+        ],
+      },
     ],
   };
   writeFileSync(join(tree, 'index.json'), JSON.stringify(index));
@@ -1034,6 +1096,177 @@ describe('golden-master-pact', () => {
       expect(() =>
         exampleQuery(masters.operation('a project exists', 'listUnknownProjectThings')),
       ).toThrow("state 'a project exists' has no param 'missingId'");
+    });
+
+    describe('list query values (ticket qits-5896)', () => {
+      const trigger = { kind: 'ui', app: 'qits-demo-app', interaction: 'open-things' } as const;
+
+      async function writtenList(operationId: string, queryString: string, dirName: string) {
+        const masters = goldenMasters(PACKAGE, 'qits-demo', root);
+        const dir = join(root, dirName);
+        const pact = new PactV4({
+          consumer: 'qits-demo-app',
+          provider: 'qits-demo-service',
+          dir,
+          logLevel: 'warn',
+        });
+        await addGoldenInteraction(pact, masters, {
+          provider: 'qits-demo-service',
+          state: 'two projects exist',
+          operationId,
+          trigger,
+          consumes: ['entries[].id'],
+        }).executeTest(async (server) => {
+          await fetch(`${server.url}/things?${queryString}`);
+        });
+        const file = join(dir, 'qits-demo-app-qits-demo-service.json');
+        return JSON.parse(readFileSync(file, 'utf8')).interactions[0];
+      }
+
+      it('shallow-clones list query values from the cached index', () => {
+        const masters = goldenMasters(PACKAGE, 'qits-demo', root);
+        const first = masters.operation('two projects exist', 'listByLiteralTags');
+        expect(first.query).toEqual({ tag: ['one', 'two'], active: 'true' });
+        (first.query['tag'] as string[]).push('mutated');
+        expect(masters.operation('two projects exist', 'listByLiteralTags').query).toEqual({
+          tag: ['one', 'two'],
+          active: 'true',
+        });
+      });
+
+      it('exampleQuery substitutes placeholders in list values, preserves order, and throws on missing params', () => {
+        const masters = goldenMasters(PACKAGE, 'qits-demo', root);
+        expect(exampleQuery(masters.operation('two projects exist', 'listByLiteralTags'))).toEqual({
+          tag: ['one', 'two'],
+          active: 'true',
+        });
+        expect(
+          exampleQuery(masters.operation('two projects exist', 'listSingleProjectList')),
+        ).toEqual({
+          order: 'tree',
+          project: ['beta.two'],
+        });
+        expect(exampleQuery(masters.operation('two projects exist', 'listTwoProjects'))).toEqual({
+          order: 'tree',
+          active: 'true',
+          project: ['alpha', 'beta.two'],
+        });
+        expect(exampleQuery(masters.operation('two projects exist', 'listMixedProjects'))).toEqual({
+          project: ['pinned', 'alpha', 'extra-beta.two'],
+        });
+        expect(() =>
+          exampleQuery(masters.operation('two projects exist', 'listMissingInList')),
+        ).toThrow("state 'two projects exist' has no param 'missingSlug'");
+      });
+
+      it('binds an all-literal list query and rejects wrong values or wrong count', async () => {
+        const interaction = await writtenList(
+          'listByLiteralTags',
+          'tag=one&tag=two&active=true',
+          'pacts-list-literal',
+        );
+        expect(interaction.request.query).toEqual({ tag: ['one', 'two'], active: ['true'] });
+        expect(interaction.request.generators).toBeUndefined();
+        expect(interaction.request.matchingRules).toBeUndefined();
+
+        await expect(
+          writtenList('listByLiteralTags', 'tag=one&tag=three&active=true', 'pacts-list-lit-bad'),
+        ).rejects.toThrow();
+        await expect(
+          writtenList('listByLiteralTags', 'tag=one&active=true', 'pacts-list-lit-short'),
+        ).rejects.toThrow();
+        await expect(
+          writtenList(
+            'listByLiteralTags',
+            'tag=one&tag=two&tag=three&active=true',
+            'pacts-list-lit-long',
+          ),
+        ).rejects.toThrow();
+      });
+
+      it('binds a 1-element templated list query with a generator and regex pin, and rejects wrong value or count', async () => {
+        const interaction = await writtenList(
+          'listSingleProjectList',
+          'order=tree&project=beta.two',
+          'pacts-list-single-param',
+        );
+        expect(interaction.request.query).toEqual({
+          order: ['tree'],
+          project: ['beta.two'],
+        });
+        expect(interaction.request.generators).toEqual({
+          query: {
+            project: { type: 'ProviderState', expression: '${secondProjectSlug}' },
+          },
+        });
+        expect(interaction.request.matchingRules).toEqual({
+          query: {
+            project: {
+              combine: 'AND',
+              matchers: [{ match: 'regex', regex: '^beta\\.two$' }],
+            },
+          },
+        });
+
+        await expect(
+          writtenList('listSingleProjectList', 'order=tree&project=other', 'pacts-list-single-bad'),
+        ).rejects.toThrow();
+        await expect(
+          writtenList(
+            'listSingleProjectList',
+            'order=tree&project=betaXtwo',
+            'pacts-list-single-dot',
+          ),
+        ).rejects.toThrow();
+        await expect(
+          writtenList(
+            'listSingleProjectList',
+            'order=tree&project=beta.two&project=beta.two',
+            'pacts-list-single-long',
+          ),
+        ).rejects.toThrow();
+      });
+
+      it('fails fast on a multi-element list query containing placeholders', () => {
+        const masters = goldenMasters(PACKAGE, 'qits-demo', root);
+        const pact = new PactV4({ consumer: 'c-app', provider: 'p-service', dir: root });
+        expect(() =>
+          addGoldenInteraction(pact, masters, {
+            provider: 'p-service',
+            state: 'two projects exist',
+            operationId: 'listTwoProjects',
+            trigger,
+            consumes: ['entries[].id'],
+          }),
+        ).toThrow(
+          "golden master two projects exist/listTwoProjects: query parameter 'project' is a multi-element list containing a {param} placeholder, which Pact V4 / pact_ffi cannot bind because query generators and matching rules are keyed once per parameter name",
+        );
+        expect(() =>
+          addGoldenInteraction(pact, masters, {
+            provider: 'p-service',
+            state: 'two projects exist',
+            operationId: 'listMixedProjects',
+            trigger,
+            consumes: ['entries[].id'],
+          }),
+        ).toThrow(
+          "golden master two projects exist/listMixedProjects: query parameter 'project' is a multi-element list containing a {param} placeholder, which Pact V4 / pact_ffi cannot bind because query generators and matching rules are keyed once per parameter name",
+        );
+      });
+
+      it('refuses a list query placeholder naming a param the state lacks', () => {
+        const masters = goldenMasters(PACKAGE, 'qits-demo', root);
+        const pact = new PactV4({ consumer: 'c-app', provider: 'p-service', dir: root });
+        expect(() =>
+          addGoldenInteraction(pact, masters, {
+            provider: 'p-service',
+            state: 'two projects exist',
+            operationId: 'listMissingInList',
+            trigger,
+            consumes: ['entries[].id'],
+          }),
+        ).toThrow("state 'two projects exist' has no param 'missingSlug'");
+      });
     });
 
     it('sends a write’s recorded JSON body', async () => {

@@ -84,6 +84,9 @@ type V4InteractionWithResponse = ReturnType<
 
 type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 
+/** One recorded query parameter value: a single string, or a list for a repeated parameter. */
+export type GoldenQueryValue = string | readonly string[];
+
 /** One recorded (state, operation), as the index describes it. */
 export interface GoldenOperation {
   readonly state: string;
@@ -92,8 +95,8 @@ export interface GoldenOperation {
   readonly method: string;
   /** The path template, with `{param}` keys of `params`. */
   readonly path: string;
-  /** The query the recording was made with (`?limit=20`); empty when it had none. */
-  readonly query: Readonly<Record<string, string>>;
+  /** The query the recording was made with (`?limit=20`, or repeated values as a list); empty when it had none. */
+  readonly query: Readonly<Record<string, GoldenQueryValue>>;
   /** The JSON body the recording sent (a write's request); undefined when it sent none. */
   readonly body: Json | undefined;
   /**
@@ -125,7 +128,7 @@ interface Index {
       operationId: string;
       method: string;
       path: string;
-      query?: Record<string, string>;
+      query?: Record<string, GoldenQueryValue>;
       body?: Json;
       headers?: Record<string, string>;
       status: number;
@@ -210,7 +213,12 @@ export function goldenMasters(
       operationId,
       method: op.method,
       path: op.path,
-      query: { ...(op.query ?? {}) },
+      query: Object.fromEntries(
+        Object.entries(op.query ?? {}).map(([key, value]) => [
+          key,
+          typeof value === 'string' ? value : [...value],
+        ]),
+      ),
       body: op.body,
       headers: { ...(op.headers ?? {}) },
       status: op.status,
@@ -274,12 +282,18 @@ export function examplePath(op: GoldenOperation): string {
 }
 
 /**
- * The query with every `{param}` in each value replaced by the state's example value, verbatim: a
- * query value is not a path param, and the client's query serialiser spells it on its own terms.
+ * The query with every `{param}` in each value (or each element of a list value) replaced by the
+ * state's example value, verbatim: a query value is not a path param, and the client's query
+ * serialiser spells it on its own terms.
  */
-export function exampleQuery(op: GoldenOperation): Record<string, string> {
+export function exampleQuery(op: GoldenOperation): Record<string, string | string[]> {
   return Object.fromEntries(
-    Object.entries(op.query).map(([key, value]) => [key, withExampleParams(value, op)]),
+    Object.entries(op.query).map(([key, value]) => [
+      key,
+      typeof value === 'string'
+        ? withExampleParams(value, op)
+        : value.map((item) => withExampleParams(item, op)),
+    ]),
   );
 }
 
@@ -543,10 +557,25 @@ function providerStatePath(op: GoldenOperation): string | ProviderStateInjectedV
   return pinnedToExample(op.path.replace(/\{(\w+)}/g, '$${$1}'), examplePath(op));
 }
 
+function providerStateQueryValue(
+  value: string,
+  example: string,
+): string | ProviderStateInjectedValue<string> {
+  return /\{\w+}/.test(value)
+    ? pinnedToExample(value.replace(/\{(\w+)}/g, '$${$1}'), example)
+    : value;
+}
+
 /**
  * `op.query`, with each value that holds a `{param}` turned into a provider-state expression, its
  * example from {@link exampleQuery} pinned by {@link pinnedToExample}; a value without one is sent
- * as the plain string recorded.
+ * as the plain string (or plain string list) recorded.
+ *
+ * A recorded list value is bound directly when all of its elements are literals (e.g.
+ * `tag: ['one', 'two']`) or when it has a single templated element (`project: ['{projectSlug}']`).
+ * A multi-element list containing any `{param}` placeholder throws: Pact V4 / `pact_ffi` keys
+ * query generators and matching rules once per parameter name rather than per element, so binding
+ * it would silently collapse per-element generators.
  *
  * The pin is on the decoded value (ticket qits-2511): the mock server decodes a query value before
  * it matches, so `?q=a%20b%3Ac%2Fd` and `?q=a+b:c/d` both match `^a b:c/d$`, and a regex on the
@@ -556,12 +585,23 @@ function providerStatePath(op: GoldenOperation): string | ProviderStateInjectedV
 function providerStateQuery(op: GoldenOperation): TemplateQuery {
   const example = exampleQuery(op);
   return Object.fromEntries(
-    Object.entries(op.query).map(([key, value]) => [
-      key,
-      /\{\w+}/.test(value)
-        ? pinnedToExample(value.replace(/\{(\w+)}/g, '$${$1}'), example[key])
-        : value,
-    ]),
+    Object.entries(op.query).map(([key, value]) => {
+      const exampleValue = example[key];
+      if (typeof value === 'string') {
+        return [key, providerStateQueryValue(value, exampleValue as string)];
+      }
+      const hasPlaceholder = value.some((item) => /\{\w+}/.test(item));
+      if (!hasPlaceholder) {
+        return [key, [...value]];
+      }
+      if (value.length === 1) {
+        const exampleList = exampleValue as string[];
+        return [key, [providerStateQueryValue(value[0], exampleList[0])]];
+      }
+      throw new Error(
+        `golden master ${op.state}/${op.operationId}: query parameter '${key}' is a multi-element list containing a {param} placeholder, which Pact V4 / pact_ffi cannot bind because query generators and matching rules are keyed once per parameter name`,
+      );
+    }),
   );
 }
 
