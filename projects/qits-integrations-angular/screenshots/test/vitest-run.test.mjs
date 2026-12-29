@@ -17,6 +17,7 @@ import { createHash } from 'node:crypto';
 import { platform } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { strict as assert } from 'node:assert';
+import { inflateSync } from 'node:zlib';
 import { startVitest } from 'vitest/node';
 import { findOrphans, readFreezeManifest } from '../index.mjs';
 import { DEFAULT_RECORD } from '../record.mjs';
@@ -1243,3 +1244,266 @@ it('back online in the next test', async () => {
     );
   });
 });
+
+/** Reads a non-interlaced 8-bit RGB/RGBA PNG's dimensions and the `[r, g, b]` pixel at `(x, y)`. */
+function pngPixel(bytes, x, y) {
+  let width = 0;
+  let height = 0;
+  let colorType = 0;
+  const idats = [];
+  for (let offset = 8; offset < bytes.length;) {
+    const length = bytes.readUInt32BE(offset);
+    const type = bytes.toString('ascii', offset + 4, offset + 8);
+    const data = bytes.subarray(offset + 8, offset + 8 + length);
+    if (type === 'IHDR') {
+      width = data.readUInt32BE(0);
+      height = data.readUInt32BE(4);
+      colorType = data[9];
+    } else if (type === 'IDAT') {
+      idats.push(data);
+    }
+    offset += 12 + length;
+  }
+  const bpp = colorType === 6 ? 4 : 3;
+  const raw = inflateSync(Buffer.concat(idats));
+  const rowBytes = width * bpp;
+  let prev = Buffer.alloc(rowBytes);
+  let curr = Buffer.alloc(rowBytes);
+  for (let row = 0; row <= y; row++) {
+    const base = row * (rowBytes + 1);
+    const filter = raw[base];
+    for (let i = 0; i < rowBytes; i++) {
+      const value = raw[base + 1 + i];
+      const a = i >= bpp ? curr[i - bpp] : 0;
+      const b = prev[i];
+      const c = i >= bpp ? prev[i - bpp] : 0;
+      let recon = value;
+      if (filter === 1) recon = (value + a) & 0xff;
+      else if (filter === 2) recon = (value + b) & 0xff;
+      else if (filter === 3) recon = (value + ((a + b) >> 1)) & 0xff;
+      else if (filter === 4) {
+        const p = a + b - c;
+        const pa = Math.abs(p - a);
+        const pb = Math.abs(p - b);
+        const pc = Math.abs(p - c);
+        const pr = pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+        recon = (value + pr) & 0xff;
+      }
+      curr[i] = recon;
+    }
+    if (row < y) [prev, curr] = [curr, prev];
+  }
+  return { width, height, rgb: [curr[x * bpp], curr[x * bpp + 1], curr[x * bpp + 2]] };
+}
+
+// Ticket qits-5824: preset viewports grow height to fit tall pages (so long phone pages render
+// completely without white bottom cuts and use the fast path), while any element screenshot that
+// still extends outside the viewport fails loudly and freezes nothing.
+describe(
+  'preset viewport height fitting and cut-shot guard in a Vitest browser run (qits-5824)',
+  { timeout: 300_000 },
+  () => {
+    const LIBRARY = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
+    const app = mkdtempSync(join(process.cwd(), 'tmp', 'viewport-fit-run-'));
+    after(() => rmSync(app, { recursive: true, force: true }));
+    const put = (path, content) => {
+      mkdirSync(dirname(join(app, path)), { recursive: true });
+      writeFileSync(join(app, path), content);
+    };
+    const FREEZES = join(app, 'src/testing/browser/freezes');
+    const manifest = () => readFreezeManifest(FREEZES);
+    const TALL_PAGE = 'src/pages/tall.page.browser.spec.ts';
+    const WIDE_PAGE = 'src/pages/wide.page.browser.spec.ts';
+    const CUT_OWN = 'src/cut/cut.browser.spec.ts';
+    const png = (spec, name) =>
+      join(
+        app,
+        dirname(spec),
+        '__screenshots__',
+        spec.slice(spec.lastIndexOf('/') + 1),
+        `${name}-chromium-${platform()}.png`,
+      );
+    const freezeHtml = (spec, name) => readFileSync(join(FREEZES, spec, `${name}.html`), 'utf8');
+
+    put('vitest.config.mjs', freezesConfig(app));
+    put(
+      'src/qits-angular.ts',
+      `export * from ${JSON.stringify(join(LIBRARY, 'src/lib/route-telemetry.ts'))};
+export * from ${JSON.stringify(join(LIBRARY, 'src/lib/outcomes/outcome-recorder.ts'))};
+export * from ${JSON.stringify(join(LIBRARY, 'src/lib/offline/offline-testing.ts'))};
+`,
+    );
+    put(
+      'src/setup.ts',
+      `import '@angular/compiler';
+import { freezeScreenshots } from ${JSON.stringify(join(LIBRARY, 'testing/browser/src/freeze-screenshots.ts'))};
+
+freezeScreenshots({
+  colorSchemes: ['LIGHT', 'DARK'],
+  viewportSpecs: /\\/src\\/pages\\/.*\\.page\\.browser\\.spec\\.ts$/,
+});
+`,
+    );
+    // Mimics ShellLayout: below 768px (PHONE) grows to full 2600px stacked height; from 768px up
+    // (TABLET/DESKTOP) locks to 100dvh with internal scroll so height never exceeds the preset.
+    put(
+      TALL_PAGE,
+      `import { expect, it } from 'vitest';
+import { page } from 'vitest/browser';
+
+const mountShell = () => {
+  document.head.querySelector('style[data-tall-test]')?.remove();
+  const style = document.createElement('style');
+  style.dataset.tallTest = '';
+  style.textContent = \`
+    html, body { margin: 0; padding: 0; }
+    .shell { min-height: 100vh; width: 100%; background: rgb(240, 240, 240); }
+    [data-theme="dark"] .shell { background: rgb(20, 20, 40); color: rgb(240, 240, 240); }
+    .top { height: 2400px; }
+    .bottom { height: 200px; background: rgb(180, 30, 50); }
+    @media (min-width: 768px) {
+      .shell { height: 100dvh; overflow: auto; }
+    }
+  \`;
+  document.head.append(style);
+  document.body.innerHTML =
+    '<div data-testid="shell" class="shell">' +
+    '<div class="top"><span data-testid="vp"></span></div>' +
+    '<div class="bottom"><button data-qits-outcome="node:remove">Remove</button></div>' +
+    '</div>';
+  const vp = document.querySelector('[data-testid="vp"]')!;
+  const show = () => (vp.textContent = innerWidth + 'x' + innerHeight);
+  show();
+  addEventListener('resize', show);
+  return page.getByTestId('shell');
+};
+
+it('grows PHONE viewport to fit tall content and keeps TABLET/DESKTOP untouched', async () => {
+  await page.viewport(800, 600);
+  const before = [innerWidth, innerHeight];
+  await expect.element(mountShell()).toMatchScreenshot('tall', { kind: 'DATA' });
+  expect([innerWidth, innerHeight]).toEqual(before);
+});
+`,
+    );
+    // A preset-viewport page whose element overflows width: width is never auto-grown, so it fails.
+    put(
+      WIDE_PAGE,
+      `import { expect, it } from 'vitest';
+import { page } from 'vitest/browser';
+
+it('fails when overflowing preset viewport width', async () => {
+  await page.viewport(800, 600);
+  document.body.style.margin = '0';
+  document.body.innerHTML = '<div data-testid="wide" style="width:500px;height:40px;background:navy"></div>';
+  await expect.element(page.getByTestId('wide')).toMatchScreenshot('wide', { kind: 'DATA' });
+});
+`,
+    );
+    // Non-viewport spec: both a tall child element and a tall document.body fail the cut guard.
+    put(
+      CUT_OWN,
+      `import { afterEach, expect, it } from 'vitest';
+import { page } from 'vitest/browser';
+
+afterEach(async () => {
+  await page.viewport(800, 600);
+});
+
+it('fails a tall element outside the viewport', async () => {
+  await page.viewport(800, 600);
+  document.body.style.margin = '0';
+  document.body.innerHTML = '<div data-testid="tall-box" style="width:400px;height:750px;background:teal"></div>';
+  await expect.element(page.getByTestId('tall-box')).toMatchScreenshot('tall-box', { kind: 'DATA' });
+});
+
+it('fails document.body when taller than the viewport', async () => {
+  await page.viewport(800, 600);
+  document.body.style.margin = '0';
+  document.body.innerHTML = '<div style="width:800px;height:1200px;background:purple"></div>';
+  await expect.element(document.body).toMatchScreenshot('tall-body', { kind: 'DATA' });
+});
+`,
+    );
+
+    async function failuresOf({ update = true } = {}) {
+      const vitest = await startVitest('test', [], {
+        root: app,
+        watch: false,
+        update,
+        reporters: ['dot'],
+      });
+      const failures = {};
+      const collect = (task, spec) => {
+        for (const error of task.result?.errors ?? []) {
+          (failures[spec] ??= []).push(`${task.name}: ${error.message}`);
+        }
+        for (const child of task.tasks ?? []) collect(child, spec);
+      };
+      for (const file of vitest.state.getFiles())
+        collect(file, file.filepath.slice(app.length + 1));
+      await vitest.close();
+      process.exitCode = 0;
+      return failures;
+    }
+
+    let failures;
+    before(async () => {
+      failures = await failuresOf({ update: true });
+    });
+
+    it('renders the full tall PHONE page without white cuts and leaves TABLET/DESKTOP untouched', () => {
+      assert.equal(failures[TALL_PAGE], undefined, JSON.stringify(failures[TALL_PAGE]));
+      // PHONE grew to 390x2600; TABLET stayed 1024x768 and DESKTOP stayed 1440x900.
+      assert.match(freezeHtml(TALL_PAGE, 'tall-phone-dark'), />390x2600</);
+      assert.match(freezeHtml(TALL_PAGE, 'tall-tablet-dark'), />1024x768</);
+      assert.match(freezeHtml(TALL_PAGE, 'tall-desktop-dark'), />1440x900</);
+      // Bottom trigger at y=2400..2600 is visible to elementFromPoint in the grown PHONE viewport.
+      const phoneFreeze = manifest().freezes.find(
+        (f) => f.spec === TALL_PAGE && f.viewport === 'PHONE' && f.colorScheme === 'DARK',
+      );
+      assert.deepEqual(phoneFreeze?.triggers, ['node:remove']);
+      // The rendered PHONE dark PNG has full 2600px height and non-white red pixels at the bottom.
+      const bottom = pngPixel(readFileSync(png(TALL_PAGE, 'tall-phone-dark')), 195, 2550);
+      assert.equal(bottom.width, 390);
+      assert.equal(bottom.height, 2600);
+      assert.deepEqual(bottom.rgb, [180, 30, 50]);
+    });
+
+    it('passes the tall PHONE page against its own .ref via the fast path on a subsequent run', async () => {
+      const refFile = (name) => {
+        const file = png(TALL_PAGE, name);
+        const bytes = readFileSync(file);
+        const hash = createHash('sha256').update(bytes).digest('hex');
+        const rel = file.slice(app.length + 1);
+        put(`.baselines/${rel}.ref`, `sha256:${hash} ${bytes.length}\n`);
+        rmSync(file);
+      };
+      for (const vp of ['phone', 'tablet', 'desktop']) {
+        for (const scheme of ['light', 'dark']) refFile(`tall-${vp}-${scheme}`);
+      }
+      const again = await failuresOf({ update: false });
+      assert.equal(again[TALL_PAGE], undefined, JSON.stringify(again[TALL_PAGE]));
+    });
+
+    it('fails width-overflowing preset shots and non-viewport cut shots, freezing nothing', () => {
+      assert.equal(failures[WIDE_PAGE]?.length, 1);
+      assert.match(
+        failures[WIDE_PAGE][0],
+        /at PHONE \(390x844\), LIGHT: freezeScreenshots:.*'wide'.*cut on the right \(500 > 390\).*Nothing was frozen for it\.$/,
+      );
+      assert.ok(!existsSync(join(FREEZES, WIDE_PAGE)));
+
+      assert.equal(failures[CUT_OWN]?.length, 2);
+      assert.match(
+        failures[CUT_OWN][0],
+        /at LIGHT: freezeScreenshots:.*'tall-box'.*cut on the bottom \(750 > 600\).*400x750.*800x600 viewport.*Nothing was frozen for it\.$/,
+      );
+      assert.match(
+        failures[CUT_OWN][1],
+        /at LIGHT: freezeScreenshots:.*'tall-body'.*cut on the bottom \(1200 > 600\).*800x1200.*800x600 viewport.*Nothing was frozen for it\.$/,
+      );
+      assert.ok(!existsSync(join(FREEZES, CUT_OWN)));
+    });
+  },
+);

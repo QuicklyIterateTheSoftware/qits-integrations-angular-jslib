@@ -18,7 +18,11 @@
  * recorded as the freeze's `kind` (`null` without one; {@link FreezeScreenshotsOptions.requireKind}
  * refuses that). A shot in a spec {@link FreezeScreenshotsOptions.viewportSpecs} matches is taken at
  * each preset width ({@link SCREENSHOT_VIEWPORTS}): one PNG and one freeze per width, named
- * `<name>-phone`, `-tablet`, `-desktop`, after which the test's own viewport is restored.
+ * `<name>-phone`, `-tablet`, `-desktop`, after which the test's own viewport is restored. When the
+ * target element extends past a preset viewport's height (such as a tall phone page), the viewport
+ * height grows to fit it before shooting so Vitest's iframe does not clip the bottom to white; any
+ * element shot that still extends outside the viewport fails its test and freezes nothing
+ * (ticket qits-5824).
  *
  * An app that gives {@link FreezeScreenshotsOptions.colorSchemes} (ticket qits-2083) takes every
  * shot, at each width, once per scheme: `prefers-color-scheme` emulated through the
@@ -474,6 +478,22 @@ export function freezeScreenshots(options: FreezeScreenshotsOptions = {}): void 
                 'before the shot.',
             );
           }
+          const measured = shotTarget(chai.util.flag(this, 'object')) ?? target;
+          const cut = measured
+            ? viewportCut(measured.getBoundingClientRect(), {
+                width: window.innerWidth,
+                height: window.innerHeight,
+              })
+            : null;
+          if (cut) {
+            throw await refuse(
+              `while ${cut}`,
+              'In Vitest browser mode the test iframe stops at the viewport, so anything outside ' +
+                'it captures as blank white. Grow the test viewport (page.viewport(w, h) and ' +
+                'restore it in afterEach), scroll the target fully into view, or shoot a ' +
+                'viewport-sized container instead.',
+            );
+          }
           const { triggers, dataMarks, freeze } = shot ?? frozen();
           const payload: ScreenshotFreezePayload = {
             name,
@@ -511,7 +531,6 @@ export function freezeScreenshots(options: FreezeScreenshotsOptions = {}): void 
           size: { width: number; height: number } | null,
         ) => {
           if (!schemes || !emulate) {
-            if (viewport) await settle();
             try {
               await shoot(viewport ? viewportName(name, viewport) : request.name, viewport, null);
             } catch (error) {
@@ -540,11 +559,22 @@ export function freezeScreenshots(options: FreezeScreenshotsOptions = {}): void 
         try {
           if (!viewports) await shootSchemes(null, null);
           for (const viewport of viewports ?? []) {
-            const size = viewportSize(viewport, own);
+            let size = viewportSize(viewport, own);
             await page.viewport(size.width, size.height);
-            // Before the scheme changes, always: a widget that measures itself when its theme changes
-            // (xterm.js) must find its new size, not race with it.
-            if (schemes) await settle();
+            // Settle at the preset width before measuring height (ticket qits-5824) and before any
+            // scheme change (a widget like xterm.js that measures itself when its theme changes
+            // must find its new size, not race with it).
+            await settle();
+            for (let attempt = 0; attempt < MAX_FIT_RESIZES; attempt++) {
+              const target = shotTarget(chai.util.flag(this, 'object'));
+              const height = target
+                ? fitViewportHeight(target.getBoundingClientRect(), size.height)
+                : null;
+              if (height === null) break;
+              size = { width: size.width, height };
+              await page.viewport(size.width, size.height);
+              await settle();
+            }
             await shootSchemes(viewport, size);
           }
         } finally {
@@ -634,6 +664,57 @@ function documentChanges(): { any(): boolean; stop(): void } {
     },
     stop: () => observer.disconnect(),
   };
+}
+
+/** Subpixel tolerance matching Playwright's `enclosingIntRect` and `wholePixels()` in `plugin.mjs`. */
+const PIXEL_EPSILON = 1e-3;
+
+/**
+ * Most height-growth resizes per preset viewport (ticket qits-5824): one fits a tall page, a second
+ * catches a layout that settles once more after a scrollbar disappears or a resize observer runs,
+ * and the cap prevents an infinite loop on an element sized by `100vh`.
+ */
+const MAX_FIT_RESIZES = 2;
+
+/**
+ * The viewport height needed for an element to fit without being cut at the bottom, or `null` when
+ * it already fits within `currentHeight` (ticket qits-5824). Used in the preset-viewport loop so
+ * tall pages (such as a `min-h-screen` shell on PHONE) grow the viewport height instead of clipping
+ * below Vitest's iframe edge.
+ */
+export function fitViewportHeight(
+  rect: Pick<DOMRectReadOnly, 'bottom'>,
+  currentHeight: number,
+): number | null {
+  const bottom = Math.ceil(rect.bottom - PIXEL_EPSILON);
+  return bottom > currentHeight ? bottom : null;
+}
+
+/**
+ * Describes how an element's pixel box extends outside the viewport `[0..width] × [0..height]`
+ * (with the same `1e-3` subpixel tolerance as Playwright's `enclosingIntRect`), or `null` when it
+ * lies completely inside (ticket qits-5824).
+ */
+export function viewportCut(
+  rect: Pick<DOMRectReadOnly, 'left' | 'top' | 'right' | 'bottom'>,
+  viewport: { readonly width: number; readonly height: number },
+): string | null {
+  const left = Math.floor(rect.left + PIXEL_EPSILON);
+  const top = Math.floor(rect.top + PIXEL_EPSILON);
+  const right = Math.ceil(rect.right - PIXEL_EPSILON);
+  const bottom = Math.ceil(rect.bottom - PIXEL_EPSILON);
+  const sides: string[] = [];
+  if (left < 0) sides.push(`left (${left} < 0)`);
+  if (top < 0) sides.push(`top (${top} < 0)`);
+  if (right > viewport.width) sides.push(`right (${right} > ${viewport.width})`);
+  if (bottom > viewport.height) sides.push(`bottom (${bottom} > ${viewport.height})`);
+  if (sides.length === 0) return null;
+  const width = Math.max(0, right - left);
+  const height = Math.max(0, bottom - top);
+  return (
+    `cut on the ${sides.join(', ')}: element box [${left}..${right}]x[${top}..${bottom}] ` +
+    `(${width}x${height}) extends outside the ${viewport.width}x${viewport.height} viewport`
+  );
 }
 
 /**
