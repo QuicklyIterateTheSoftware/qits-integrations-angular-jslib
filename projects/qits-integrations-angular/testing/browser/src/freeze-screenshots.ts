@@ -556,15 +556,19 @@ export function freezeScreenshots(options: FreezeScreenshotsOptions = {}): void 
         }
         const { page } = await import('vitest/browser');
         const own = { width: window.innerWidth, height: window.innerHeight };
+        let current = own;
         try {
           if (!viewports) await shootSchemes(null, null);
           for (const viewport of viewports ?? []) {
             let size = viewportSize(viewport, own);
-            await page.viewport(size.width, size.height);
-            // Settle at the preset width before measuring height (ticket qits-5824) and before any
-            // scheme change (a widget like xterm.js that measures itself when its theme changes
-            // must find its new size, not race with it).
-            await settle();
+            if (size.width !== current.width || size.height !== current.height) {
+              await page.viewport(size.width, size.height);
+              current = size;
+              // Settle at the preset width before measuring height (ticket qits-5824) and before any
+              // scheme change (a widget like xterm.js that measures itself when its theme changes
+              // must find its new size, not race with it).
+              await settle();
+            }
             for (let attempt = 0; attempt < MAX_FIT_RESIZES; attempt++) {
               const target = shotTarget(chai.util.flag(this, 'object'));
               const height = target
@@ -573,18 +577,20 @@ export function freezeScreenshots(options: FreezeScreenshotsOptions = {}): void 
               if (height === null) break;
               size = { width: size.width, height };
               await page.viewport(size.width, size.height);
+              current = size;
               await settle();
             }
             await shootSchemes(viewport, size);
           }
         } finally {
+          const viewportChanged = current.width !== own.width || current.height !== own.height;
           if (emulate) {
             if (before === null) html.removeAttribute(themeAttribute);
             else html.setAttribute(themeAttribute, before);
             await emulate(RESET_COLOR_SCHEME);
           }
-          if (viewports) await page.viewport(own.width, own.height);
-          await settle();
+          if (viewportChanged) await page.viewport(own.width, own.height);
+          if (emulate || viewportChanged) await settle();
         }
       },
   );

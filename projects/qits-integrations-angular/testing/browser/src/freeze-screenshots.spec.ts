@@ -2,15 +2,37 @@ import { Component } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { provideRouter, Router, RouterOutlet, type Routes } from '@angular/router';
 import { RouterTestingHarness } from '@angular/router/testing';
+import { chai } from 'vitest';
 import {
   DEFAULT_ROUTE_SPECS,
   FREEZE_COLOR_SCHEME_COMMAND,
+  FREEZE_COMMAND,
   RESET_COLOR_SCHEME,
   fitViewportHeight,
   freezeScreenshots,
   renderedThroughRoutes,
   viewportCut,
 } from './freeze-screenshots';
+
+const mockViewport = vi.fn(async (width: number, height: number) => {
+  setWindowSize(width, height);
+});
+const mockFreeze = vi.fn(async () => undefined);
+const mockColorScheme = vi.fn(async () => undefined);
+
+vi.mock('vitest/browser', () => ({
+  page: { viewport: mockViewport },
+  commands: {
+    [FREEZE_COMMAND]: mockFreeze,
+    [FREEZE_COLOR_SCHEME_COMMAND]: mockColorScheme,
+  },
+  server: { config: { root: '' } },
+}));
+
+function setWindowSize(width: number, height: number): void {
+  Object.defineProperty(window, 'innerWidth', { configurable: true, value: width });
+  Object.defineProperty(window, 'innerHeight', { configurable: true, value: height });
+}
 import {
   atShot,
   COLOR_SCHEMES,
@@ -347,5 +369,115 @@ describe('viewport height fitting and cut detection (qits-5824)', () => {
       'cut on the left (-10 < 0), top (-5 < 0), right (900 > 800), bottom (700 > 600): ' +
         'element box [-10..900]x[-5..700] (910x705) extends outside the 800x600 viewport',
     );
+  });
+});
+
+// Ticket qits-5855: skip redundant page.viewport() and settle() calls when the viewport already
+// matches the target preset size, while still resizing and restoring when it differs.
+describe('viewport resize skipping (qits-5855)', () => {
+  const INSTALLED = Symbol.for('qits.freezeScreenshots');
+  const proto = chai.Assertion.prototype as unknown as Record<PropertyKey, unknown>;
+  const originalMatcher = proto['toMatchScreenshot'];
+  const originalInstalled = proto[INSTALLED];
+  const initialWidth = window.innerWidth;
+  const initialHeight = window.innerHeight;
+  const matcher = vi.fn(async () => undefined);
+
+  proto['toMatchScreenshot'] = matcher;
+  delete proto[INSTALLED];
+  freezeScreenshots({ viewportSpecs: /.*/, colorSchemes: ['LIGHT', 'DARK'] });
+
+  beforeEach(() => {
+    mockViewport.mockClear();
+    mockFreeze.mockClear();
+    mockColorScheme.mockClear();
+    matcher.mockClear();
+  });
+
+  afterEach(() => {
+    setWindowSize(initialWidth, initialHeight);
+  });
+
+  afterAll(() => {
+    if (originalMatcher === undefined) delete proto['toMatchScreenshot'];
+    else proto['toMatchScreenshot'] = originalMatcher;
+    if (originalInstalled === undefined) delete proto[INSTALLED];
+    else proto[INSTALLED] = originalInstalled;
+  });
+
+  function mountBox(rect: { left: number; top: number; right: number; bottom: number }): Element {
+    const el = document.createElement('div');
+    el.getBoundingClientRect = () =>
+      ({
+        ...rect,
+        x: rect.left,
+        y: rect.top,
+        width: rect.right - rect.left,
+        height: rect.bottom - rect.top,
+        toJSON: () => rect,
+      }) as DOMRect;
+    document.body.replaceChildren(el);
+    return el;
+  }
+
+  it('makes zero page.viewport calls for a single-viewport DESKTOP shot already at DESKTOP', async () => {
+    setWindowSize(1440, 900);
+    const el = mountBox({ left: 0, top: 0, right: 1440, bottom: 900 });
+
+    await (
+      expect(el) as unknown as {
+        toMatchScreenshot(name: string, options: object): Promise<void>;
+      }
+    ).toMatchScreenshot('desktop-only', {
+      kind: 'DATA',
+      viewports: ['DESKTOP'],
+      reason: 'single-width shot',
+    });
+
+    expect(mockViewport).not.toHaveBeenCalled();
+    expect(mockColorScheme.mock.calls).toEqual([['light'], ['dark'], [RESET_COLOR_SCHEME]]);
+    expect(mockFreeze).toHaveBeenCalledTimes(2);
+    expect([window.innerWidth, window.innerHeight]).toEqual([1440, 900]);
+  });
+
+  it('resizes cleanly across multi-viewport shots and restores own viewport in finally', async () => {
+    setWindowSize(800, 600);
+    const el = mountBox({ left: 0, top: 0, right: 390, bottom: 500 });
+
+    await (
+      expect(el) as unknown as {
+        toMatchScreenshot(name: string, options: object): Promise<void>;
+      }
+    ).toMatchScreenshot('all-widths', { kind: 'DATA' });
+
+    expect(mockViewport.mock.calls).toEqual([
+      [390, 844],
+      [1024, 768],
+      [1440, 900],
+      [800, 600],
+    ]);
+    expect(mockFreeze).toHaveBeenCalledTimes(6);
+    expect([window.innerWidth, window.innerHeight]).toEqual([800, 600]);
+  });
+
+  it('grows height when a DESKTOP shot overflows and restores own viewport in finally', async () => {
+    setWindowSize(1440, 900);
+    const el = mountBox({ left: 0, top: 0, right: 1440, bottom: 1600 });
+
+    await (
+      expect(el) as unknown as {
+        toMatchScreenshot(name: string, options: object): Promise<void>;
+      }
+    ).toMatchScreenshot('tall-desktop', {
+      kind: 'DATA',
+      viewports: ['DESKTOP'],
+      reason: 'single-width tall shot',
+    });
+
+    expect(mockViewport.mock.calls).toEqual([
+      [1440, 1600],
+      [1440, 900],
+    ]);
+    expect([window.innerWidth, window.innerHeight]).toEqual([1440, 900]);
   });
 });
