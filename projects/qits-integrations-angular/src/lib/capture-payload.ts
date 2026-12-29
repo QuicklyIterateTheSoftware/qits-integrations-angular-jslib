@@ -38,6 +38,18 @@ export interface CapturePayload {
   selection?: CaptureSelection;
   /** Registered app state ({name: snapshot}); absent when nothing is registered. */
   state?: Record<string, unknown>;
+  /** Optional user note describing what looks wrong or should change. */
+  note?: string;
+  /** Optional PNG screenshot of the visible viewport at capture time. */
+  screenshot?: CaptureScreenshot;
+}
+
+/** A PNG screenshot of the visible viewport captured alongside the DOM snapshot. */
+export interface CaptureScreenshot {
+  mimeType: string;
+  dataBase64: string;
+  width: number;
+  height: number;
 }
 
 /** The picked component's frozen subtree plus the provenance of the pick that produced it. */
@@ -53,12 +65,19 @@ export interface CaptureSelection {
   component: string | null;
 }
 
+export interface CapturePayloadExtras {
+  note?: string;
+  screenshot?: CaptureScreenshot;
+}
+
 export function buildCapturePayload(
   dom: FrozenDocument,
   relay: CaptureRelay,
   selection?: CaptureSelection,
+  extras?: CapturePayloadExtras,
 ): CapturePayload {
   const state = collectCaptureState();
+  const note = extras?.note?.trim();
   return {
     capturedAt: new Date().toISOString(),
     identity: {
@@ -83,6 +102,8 @@ export function buildCapturePayload(
     dom,
     ...(selection !== undefined && { selection }),
     ...(state !== undefined && { state }),
+    ...(note ? { note } : {}),
+    ...(extras?.screenshot !== undefined && { screenshot: extras.screenshot }),
   };
 }
 

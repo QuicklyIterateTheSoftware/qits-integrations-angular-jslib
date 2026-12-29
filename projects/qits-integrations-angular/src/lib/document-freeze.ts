@@ -1,3 +1,4 @@
+import { nearestAppComponent } from './app-component';
 import { DEFAULT_MAX_DOM_BYTES } from './capture-config';
 
 /**
@@ -24,17 +25,33 @@ export interface FrozenDocument {
   bytes: number;
 }
 
+export interface FreezeOptions {
+  maxBytes?: number;
+  /**
+   * When set, marks this element with `data-qits-picked="true"` and freezes its owning `app-*`
+   * component (or the element itself) first under the byte budget so it is never cut off by
+   * earlier page content, followed by the surrounding page context.
+   */
+  picked?: Element;
+}
+
 /**
  * Freezes the whole page — but only its `<body>`. The `<head>` (stylesheets, scripts, meta) is
  * dropped: styles are already inlined onto every node, and scripts are inert dead weight in a
  * snapshot. The output is a renderable minimal document (`<!doctype html>` + the frozen body).
+ *
+ * When `options.picked` is supplied, the picked element is marked `data-qits-picked="true"` and
+ * its nearest `app-*` component (or the element itself) is frozen and emitted first so it is never
+ * truncated, followed by the surrounding page context within the remaining byte budget.
  */
-export function freezeDocument(
-  doc: Document,
-  options?: { maxBytes?: number },
-): FrozenDocument | undefined {
+export function freezeDocument(doc: Document, options?: FreezeOptions): FrozenDocument | undefined {
   if (!doc.body) {
     return undefined;
+  }
+  const picked = options?.picked;
+  if (picked && picked !== doc.body && doc.body.contains(picked)) {
+    const frozen = freezePickedFirst(doc, picked, options);
+    return frozen && finalize(frozen.html, frozen.truncated);
   }
   const frozen = freezeSubtree(doc, doc.body, options);
   return frozen && finalize('<!doctype html>' + frozen.outerHTML, frozen.truncated);
@@ -46,7 +63,7 @@ export function freezeDocument(
  */
 export function freezeElement(
   element: Element,
-  options?: { maxBytes?: number },
+  options?: FreezeOptions,
 ): FrozenDocument | undefined {
   const frozen = freezeSubtree(element.ownerDocument, element, options);
   return frozen && finalize(frozen.outerHTML, frozen.truncated);
@@ -56,12 +73,86 @@ function finalize(html: string, truncated: boolean): FrozenDocument {
   return { html, truncated, bytes: new TextEncoder().encode(html).length };
 }
 
+/**
+ * Freezes the picked element's nearest `app-*` component (or the element itself) first under the
+ * byte budget, then freezes the surrounding `<body>` within the remaining budget (eliding the
+ * already-frozen subtree so its bytes are not duplicated).
+ */
+function freezePickedFirst(
+  doc: Document,
+  picked: Element,
+  options?: FreezeOptions,
+): { html: string; truncated: boolean } | undefined {
+  return withBaseline(doc, (view, baselineDoc) => {
+    const candidate = nearestAppComponent(picked);
+    const priorityRoot =
+      candidate !== doc.body && doc.body.contains(candidate) ? candidate : picked;
+
+    const ctx: FreezeContext = {
+      view,
+      baselineDoc,
+      defaults: new Map(),
+      budget: options?.maxBytes ?? DEFAULT_MAX_DOM_BYTES,
+      spent: 0,
+      truncated: false,
+      picked,
+      pickedAncestors: ancestorSet(priorityRoot, picked),
+    };
+
+    const priorityClone = priorityRoot.cloneNode(true) as Element;
+    freezeInto(priorityRoot, priorityClone, ctx);
+
+    const pickedHtml = priorityClone.outerHTML;
+    if (ctx.spent >= ctx.budget) {
+      ctx.truncated = true;
+      return { html: '<!doctype html><!-- qits-picked -->' + pickedHtml, truncated: true };
+    }
+
+    ctx.skip = priorityRoot;
+    ctx.picked = undefined;
+    ctx.pickedAncestors = undefined;
+    const bodyClone = doc.body.cloneNode(true) as Element;
+    freezeInto(doc.body, bodyClone, ctx);
+
+    return {
+      html:
+        '<!doctype html><!-- qits-picked -->' +
+        pickedHtml +
+        '<!-- qits-page-context -->' +
+        bodyClone.outerHTML,
+      truncated: ctx.truncated,
+    };
+  });
+}
+
 /** Clones and style-freezes `root` (within `doc`), returning the frozen clone + truncation flag. */
 function freezeSubtree(
   doc: Document,
   root: Element,
-  options?: { maxBytes?: number },
+  options?: FreezeOptions,
 ): { outerHTML: string; truncated: boolean } | undefined {
+  return withBaseline(doc, (view, baselineDoc) => {
+    const picked = options?.picked && root.contains(options.picked) ? options.picked : undefined;
+    const clone = root.cloneNode(true) as Element;
+    const ctx: FreezeContext = {
+      view,
+      baselineDoc,
+      defaults: new Map(),
+      budget: options?.maxBytes ?? DEFAULT_MAX_DOM_BYTES,
+      spent: 0,
+      truncated: false,
+      picked,
+      pickedAncestors: picked ? ancestorSet(root, picked) : undefined,
+    };
+    freezeInto(root, clone, ctx);
+    return { outerHTML: clone.outerHTML, truncated: ctx.truncated };
+  });
+}
+
+function withBaseline<T>(
+  doc: Document,
+  run: (view: Window, baselineDoc: Document) => T | undefined,
+): T | undefined {
   const view = doc.defaultView;
   if (!view || !doc.body) {
     return undefined;
@@ -81,22 +172,25 @@ function freezeSubtree(
     if (!baselineDoc?.body) {
       return undefined;
     }
-    const clone = root.cloneNode(true) as Element;
-    const ctx: FreezeContext = {
-      view,
-      baselineDoc,
-      defaults: new Map(),
-      budget: options?.maxBytes ?? DEFAULT_MAX_DOM_BYTES,
-      spent: 0,
-      truncated: false,
-    };
-    freezeInto(root, clone, ctx);
-    return { outerHTML: clone.outerHTML, truncated: ctx.truncated };
+    return run(view, baselineDoc);
   } catch {
     return undefined; // best-effort: a failed freeze must never break the app
   } finally {
     baseline.remove();
   }
+}
+
+function ancestorSet(root: Element, target: Element): Set<Element> {
+  const set = new Set<Element>();
+  let cur: Element | null = target;
+  while (cur) {
+    set.add(cur);
+    if (cur === root) {
+      break;
+    }
+    cur = cur.parentElement;
+  }
+  return set;
 }
 
 interface FreezeContext {
@@ -108,6 +202,12 @@ interface FreezeContext {
   /** Approximate serialized size accumulated so far (attributes + text as the walk visits them). */
   spent: number;
   truncated: boolean;
+  /** Picked element to mark with `data-qits-picked="true"`. */
+  picked?: Element;
+  /** Ancestors of `picked` (inclusive) so its branch is frozen before siblings. */
+  pickedAncestors?: Set<Element>;
+  /** Already-frozen priority subtree to elide when freezing the surrounding page. */
+  skip?: Element;
 }
 
 function freezeInto(orig: Element, clone: Element, ctx: FreezeContext): void {
@@ -116,10 +216,17 @@ function freezeInto(orig: Element, clone: Element, ctx: FreezeContext): void {
     clone.remove();
     return;
   }
+  if (ctx.skip && orig === ctx.skip) {
+    clone.replaceWith(clone.ownerDocument.createComment('qits-picked-subtree'));
+    return;
+  }
   if (ctx.spent >= ctx.budget) {
     ctx.truncated = true;
     clone.remove();
     return;
+  }
+  if (ctx.picked && orig === ctx.picked) {
+    clone.setAttribute('data-qits-picked', 'true');
   }
   const computed = ctx.view.getComputedStyle(orig);
   const defaults = defaultsFor(orig.tagName, ctx);
@@ -143,6 +250,25 @@ function freezeInto(orig: Element, clone: Element, ctx: FreezeContext): void {
   ctx.spent += approximateCost(clone);
   const origChildren = Array.from(orig.children);
   const cloneChildren = Array.from(clone.children);
+  if (ctx.pickedAncestors) {
+    // Visit the branch containing the picked element first so it claims budget before siblings.
+    let pickedIndex = -1;
+    for (let i = 0; i < origChildren.length; i++) {
+      if (ctx.pickedAncestors.has(origChildren[i])) {
+        pickedIndex = i;
+        break;
+      }
+    }
+    if (pickedIndex >= 0) {
+      freezeInto(origChildren[pickedIndex], cloneChildren[pickedIndex], ctx);
+      for (let i = 0; i < origChildren.length; i++) {
+        if (i !== pickedIndex) {
+          freezeInto(origChildren[i], cloneChildren[i], ctx);
+        }
+      }
+      return;
+    }
+  }
   for (let i = 0; i < origChildren.length; i++) {
     freezeInto(origChildren[i], cloneChildren[i], ctx);
   }

@@ -108,4 +108,23 @@ describe('buildCapturePayload', () => {
       greetingHistory: { greetings: ['anna'], when: {} },
     });
   });
+
+  it('includes trimmed note and screenshot when provided, and omits blank note or absent screenshot', () => {
+    expect('note' in buildCapturePayload(DOM, RELAY)).toBe(false);
+    expect('screenshot' in buildCapturePayload(DOM, RELAY)).toBe(false);
+    expect('note' in buildCapturePayload(DOM, RELAY, undefined, { note: '   \n\t  ' })).toBe(false);
+
+    const screenshot = {
+      mimeType: 'image/png',
+      dataBase64: 'iVBORw0KGgo=',
+      width: 1280,
+      height: 720,
+    };
+    const payload = buildCapturePayload(DOM, RELAY, undefined, {
+      note: '  Save button is clipped  ',
+      screenshot,
+    });
+    expect(payload.note).toBe('Save button is clipped');
+    expect(payload.screenshot).toEqual(screenshot);
+  });
 });

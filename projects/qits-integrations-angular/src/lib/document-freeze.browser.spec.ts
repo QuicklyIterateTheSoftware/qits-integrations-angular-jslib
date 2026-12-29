@@ -134,6 +134,45 @@ describe('freezeDocument', () => {
     expect(frozen.html).not.toContain('<style');
     expect(frozen.html).toContain('<p');
   });
+
+  it('freezes the picked element and its app-* component first with data-qits-picked="true" even under a tight budget', async () => {
+    const filler = Array.from({ length: 60 }, (_, i) => `<li>before item number ${i}</li>`).join(
+      '',
+    );
+    const iframe = await frameWith(
+      `<ul>${filler}</ul><app-card><button id="target">Pick me</button></app-card>`,
+    );
+    const doc = iframe.contentDocument!;
+    const button = doc.getElementById('target')!;
+
+    const frozen = freezeDocument(doc, { maxBytes: 500, picked: button })!;
+    expect(frozen.html.startsWith('<!doctype html><!-- qits-picked --><app-card')).toBe(true);
+    expect(frozen.html).toContain('data-qits-picked="true"');
+    expect(frozen.html).toContain('Pick me');
+    // The picked element is preserved even though earlier page content exceeded the budget.
+    expect(frozen.truncated).toBe(true);
+  });
+
+  it('includes surrounding page context after the picked subtree without duplicating it', async () => {
+    const iframe = await frameWith(
+      '<header>Top nav</header><app-card><button id="target">Go</button></app-card><footer>End</footer>',
+    );
+    const doc = iframe.contentDocument!;
+    const button = doc.getElementById('target')!;
+
+    const frozen = freezeDocument(doc, { picked: button })!;
+    const pickedMarker = frozen.html.indexOf('<!-- qits-picked -->');
+    const contextMarker = frozen.html.indexOf('<!-- qits-page-context -->');
+    expect(pickedMarker).toBeGreaterThan(-1);
+    expect(contextMarker).toBeGreaterThan(pickedMarker);
+    const pickedSection = frozen.html.slice(pickedMarker, contextMarker);
+    const contextSection = frozen.html.slice(contextMarker);
+    expect(pickedSection).toContain('<app-card');
+    expect(pickedSection).toContain('data-qits-picked="true"');
+    expect(contextSection).toContain('Top nav');
+    expect(contextSection).toContain('End');
+    expect(contextSection).not.toContain('data-qits-picked="true"');
+  });
 });
 
 describe('freezeElement', () => {
@@ -155,5 +194,15 @@ describe('freezeElement', () => {
     expect(frozen.html).toContain('color: rgb(0, 128, 0)');
     expect(frozen.html).toContain('font-weight: 700');
     expect(frozen.bytes).toBe(new TextEncoder().encode(frozen.html).length);
+  });
+
+  it('marks the picked element with data-qits-picked="true" when supplied', async () => {
+    const iframe = await frameWith('<app-widget><button id="go">Go</button></app-widget>');
+    const doc = iframe.contentDocument!;
+    const widget = doc.querySelector('app-widget')!;
+    const button = doc.getElementById('go')!;
+
+    const frozen = freezeElement(widget, { picked: button })!;
+    expect(frozen.html).toContain('data-qits-picked="true"');
   });
 });
