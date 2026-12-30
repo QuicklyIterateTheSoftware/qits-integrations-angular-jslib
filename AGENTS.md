@@ -330,7 +330,9 @@ the `pnpm.onlyBuiltDependencies` allowlist it needed have nothing left to do.
   builder's globs are relative to `src/`) and starts a real pact-js mock server. A pact binds only
   the body paths an interaction lists in `consumes` (required); the golden master keeps the whole
   answer. The recorded request `headers` are sent (qits-2805; a `{param}` value via
-  `fromProviderState`), so a spec must send them too (`exampleHeaders`). `via` adds `qits-via` (a library's call, ticket qits-1284), `response` pacts an answer
+  `fromProviderState`), so a spec must send them too (`exampleHeaders`). A `{param}` in a JSON request `body` is
+  a generator pinned to its example (qits-5952, `pinnedToExample`, never `fromProviderState`, whose
+  `type` match lets the mock server take any string); the spec sends `exampleBody`. `via` adds `qits-via` (a library's call, ticket qits-1284), `response` pacts an answer
   that is not JSON, and `assertPactPart` (`pact-part.ts`, promoted from qits-landing-app) checks one
   spec's part of a shared pact file. `pact-compare.ts` is internal: both comparisons mask
   `qits-via.version` and rewrite the file on a version-only difference instead of failing.

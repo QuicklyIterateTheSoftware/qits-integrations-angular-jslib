@@ -97,7 +97,10 @@ export interface GoldenOperation {
   readonly path: string;
   /** The query the recording was made with (`?limit=20`, or repeated values as a list); empty when it had none. */
   readonly query: Readonly<Record<string, GoldenQueryValue>>;
-  /** The JSON body the recording sent (a write's request); undefined when it sent none. */
+  /**
+   * The JSON body the recording sent (a write's request), its strings and member names with
+   * `{param}` placeholders of `params`; undefined when it sent none.
+   */
   readonly body: Json | undefined;
   /**
    * The request headers the recording sent, by name, values with `{param}` placeholders of
@@ -309,6 +312,34 @@ export function exampleHeaders(op: GoldenOperation): Record<string, string> {
   );
 }
 
+/**
+ * The recorded JSON request body with every `{param}` replaced by the state's example value,
+ * verbatim, in strings at any depth and in member names (ticket qits-5952): what the consumer's call
+ * sends in the pact spec. The mock server refuses any other body. A fresh copy; `undefined` when the
+ * recording sent no body.
+ */
+export function exampleBody(op: GoldenOperation): GoldenOperation['body'] {
+  if (op.body === undefined) return undefined;
+  return mapBody(op.body, op, (value) => withExampleParams(value, op)) as Json;
+}
+
+/**
+ * `value`, part of a recorded request body, with each string that holds a `{param}` through
+ * `templated`, and each member name with its example. Anything else stays as recorded, and so does
+ * an object that already is a Pact matcher: its `expression` holds `${param}`, no placeholder.
+ */
+function mapBody(value: Json, op: GoldenOperation, templated: (value: string) => unknown): unknown {
+  if (typeof value === 'string') return /\{\w+}/.test(value) ? templated(value) : value;
+  if (Array.isArray(value)) return value.map((item) => mapBody(item, op, templated));
+  if (value === null || typeof value !== 'object' || 'pact:matcher:type' in value) return value;
+  return Object.fromEntries(
+    Object.entries(value).map(([name, child]) => [
+      withExampleParams(name, op),
+      mapBody(child, op, templated),
+    ]),
+  );
+}
+
 /** What caused a call, as `comments.references.qits-trigger` names it. */
 export type Trigger =
   | { readonly kind: 'ui'; readonly app: string; readonly interaction: string }
@@ -448,6 +479,9 @@ export function useRouteLookup(lookup: RouteLookup | undefined): () => void {
  *   {@link examplePath}, each param encoded as the client sends it, and each templated path and
  *   query value is pinned to its example (see {@link providerStatePath} and
  *   {@link providerStateQuery});
+ * - a write's recorded JSON body, matched exactly: a string with a `{param}`, at any depth, as a
+ *   provider-state expression pinned to its example too (ticket qits-5952,
+ *   {@link providerStateBody}); the consumer's call must send it ({@link exampleBody});
  * - the recorded status, and the parts of the recorded body named in `consumes`, under matchers
  *   (see the file comment);
  * - `comments.references`: `qits-call` (provider and operation) and `qits-trigger`, which the
@@ -508,14 +542,14 @@ export function addGoldenInteraction(
   const query = op.query;
   const headers = op.headers;
   const sent = op.body;
-  // The request as recorded: its headers and query (a provider-state expression for any value
-  // with a `{param}`), and a write's JSON body, matched exactly.
+  // The request as recorded: its headers, its query and a write's JSON body, each value with a
+  // `{param}` as a provider-state expression, and every other one matched exactly.
   const request =
     Object.keys(query).length || Object.keys(headers).length || sent !== undefined
       ? interaction.withRequest(op.method, path, (builder) => {
           if (Object.keys(headers).length) builder.headers(providerStateHeaders(op));
           if (Object.keys(query).length) builder.query(providerStateQuery(op));
-          if (sent !== undefined) builder.jsonBody(sent);
+          if (sent !== undefined) builder.jsonBody(providerStateBody(op));
         })
       : interaction.withRequest(op.method, path);
   return request.willRespondWith(op.status, (response) => {
@@ -624,6 +658,28 @@ function providerStateHeaders(op: GoldenOperation): TemplateHeaders {
         ? MatchersV3.fromProviderState(value.replace(/\{(\w+)}/g, '$${$1}'), example[name])
         : value,
     ]),
+  );
+}
+
+/**
+ * `op.body`, each string that holds a `{param}`, at any depth, as a provider-state expression pinned
+ * to its example by {@link pinnedToExample} (ticket qits-5952), so the provider's verifier sends the
+ * ids its own state returns; everything else is matched exactly, as recorded. Sent as it is, the
+ * pact held the placeholder itself, or an id that only the recording knew.
+ *
+ * Not `fromProviderState`: its `type` match lets the mock server take any string. A member name
+ * takes its example, because Pact has no generator for a name. A body that is one string is a
+ * recorded form, which a JSON body cannot send, so one with a `{param}` throws.
+ */
+function providerStateBody(op: GoldenOperation): unknown {
+  const { body } = op;
+  if (typeof body === 'string' && /\{\w+}/.test(body)) {
+    throw new Error(
+      `golden master ${op.state}/${op.operationId}: the request body is one string with a {param} placeholder, which a JSON body cannot send`,
+    );
+  }
+  return mapBody(body as Json, op, (value) =>
+    pinnedToExample(value.replace(/\{(\w+)}/g, '$${$1}'), withExampleParams(value, op)),
   );
 }
 

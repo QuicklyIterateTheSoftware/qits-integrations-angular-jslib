@@ -1379,6 +1379,14 @@ assertPactFile(
   state's own caller, the one the golden master was recorded with. The mock server requires each
   header (any value), so **the spec's call must send them**: `exampleHeaders(op)` gives the
   state's values, ready for an interceptor or the generated client's `headers`.
+- **The recorded JSON request body is sent** (ticket qits-5952), matched exactly. A string holding a
+  `{param}`, whole or in part and at any depth (`"container": "{container}"`), is a provider-state
+  expression pinned to its example, as in a path: the provider's verifier sends the ids its own
+  state returns, and the mock server refuses every value but the example, the literal placeholder
+  included. **The spec's call must send `exampleBody(op)`**, the body with the state's values
+  (`undefined` without a body); never fill the params in by hand. A member name holding a `{param}`
+  gets the example without a generator, because Pact has none for a name. A param the state lacks
+  throws, and so does a recorded form (a body that is one string) with a `{param}`.
 - **The library's version is no contract.** `assertPactFile` and `assertPactPart` mask
   `qits-via.version` on both sides: a difference in it alone rewrites the committed file and logs
   `qits-via version refreshed <old> → <new> (<file>)`, without `QITS_GOLDEN_UPDATE`. Any other

@@ -2,14 +2,17 @@
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { PactV4 } from '@pact-foundation/pact';
+import { MatchersV3, PactV4 } from '@pact-foundation/pact';
 import {
   addGoldenInteraction,
   assertPactFile,
+  exampleBody,
   exampleHeaders,
   examplePath,
   exampleQuery,
+  type GoldenMasters,
   goldenMasters,
+  type GoldenOperation,
   type ListLength,
   useRouteLookup,
 } from './golden-master-pact';
@@ -854,6 +857,146 @@ describe('golden-master-pact', () => {
           consumes: [],
         }),
       ).toThrow("state 'a caller signed in' has no param 'missing'");
+    });
+  });
+
+  describe('params in a request body (ticket qits-5952)', () => {
+    const params = { container: 'c.1', node: 'node-7' };
+    /** A param as a whole value, in part of a string, nested, in a member name, and literals. */
+    const RECORDED = {
+      container: '{container}',
+      label: 'on {node}: {container}',
+      nested: { list: ['plain', { 'at.node': '{node}' }], count: 2, none: null },
+      ['env-{node}']: 'yes',
+      shell: 'bash',
+    };
+    const SENT = {
+      container: 'c.1',
+      label: 'on node-7: c.1',
+      nested: { list: ['plain', { 'at.node': 'node-7' }], count: 2, none: null },
+      'env-node-7': 'yes',
+      shell: 'bash',
+    };
+
+    /** Masters whose one write sends `body`. */
+    function sending(body: unknown): GoldenMasters {
+      const masters = goldenMasters(PACKAGE, 'qits-demo', root);
+      return {
+        ...masters,
+        operation: (state, operationId) => ({
+          ...masters.operation(state, operationId),
+          params,
+          path: '/terminals',
+          body: body as GoldenOperation['body'],
+        }),
+      };
+    }
+
+    const add = (masters: GoldenMasters, dir: string) =>
+      addGoldenInteraction(
+        new PactV4({ consumer: 'qits-demo-app', provider: 'qits-demo-service', dir }),
+        masters,
+        {
+          provider: 'qits-demo-service',
+          state: 'a thing exists',
+          operationId: 'finishThing',
+          trigger: { kind: 'ui', app: 'qits-demo-app', interaction: 'open-terminal' },
+          consumes: [],
+        },
+      );
+
+    /** Calls the write recorded with `body` as `sent`, and returns the request as written. */
+    async function written(body: unknown, sent: unknown) {
+      const dir = mkdtempSync(join(root, 'pacts-body-'));
+      await add(sending(body), dir).executeTest(async (server) => {
+        await fetch(`${server.url}/terminals`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(sent),
+        });
+      });
+      const file = join(dir, 'qits-demo-app-qits-demo-service.json');
+      return JSON.parse(readFileSync(file, 'utf8')).interactions[0].request;
+    }
+
+    const op = (body: unknown) => sending(body).operation('a thing exists', 'finishThing');
+
+    it('exampleBody fills in the state’s values at any depth, and leaves the recording alone', () => {
+      const recorded = op(RECORDED);
+      expect(exampleBody(recorded)).toEqual(SENT);
+      expect(recorded.body).toEqual(RECORDED);
+      expect(exampleBody(op(undefined))).toBeUndefined();
+    });
+
+    it('writes a generator for each value with a param, pinned to its example', async () => {
+      const request = await written(RECORDED, exampleBody(op(RECORDED)));
+      expect(request.body.content).toEqual(SENT);
+      const at = "$.nested.list[1]['at.node']";
+      expect(request.generators).toEqual({
+        body: {
+          '$.container': { type: 'ProviderState', expression: '${container}' },
+          '$.label': { type: 'ProviderState', expression: 'on ${node}: ${container}' },
+          [at]: { type: 'ProviderState', expression: '${node}' },
+        },
+      });
+      const pinned = (regex: string) => ({
+        combine: 'AND',
+        matchers: [{ match: 'regex', regex }],
+      });
+      expect(request.matchingRules.body).toEqual({
+        '$.container': pinned('^c\\.1$'),
+        '$.label': pinned('^on node-7: c\\.1$'),
+        [at]: pinned('^node-7$'),
+      });
+    });
+
+    it.each<[string, unknown]>([
+      ['another id', { ...SENT, container: 'c.2' }],
+      ['an id the unescaped example would match', { ...SENT, container: 'cx1' }],
+      ['the literal placeholder', { ...SENT, container: '{container}' }],
+      ['another id in part of a string', { ...SENT, label: 'on node-8: c.1' }],
+      [
+        'another nested id',
+        { ...SENT, nested: { ...SENT.nested, list: ['plain', { 'at.node': 'node-8' }] } },
+      ],
+      ['another literal', { ...SENT, shell: 'sh' }],
+      ['a missing field', { ...SENT, shell: undefined }],
+      ['an additional field', { ...SENT, extra: true }],
+    ])('refuses %s', async (_, sent) => {
+      await expect(written(RECORDED, sent)).rejects.toThrow();
+    });
+
+    it('writes a body without a param as before: exact, without rules or generators', async () => {
+      const literal = { target: 'DONE', gates: ['a', { n: 1, x: null }], text: 'not {a param}' };
+      const request = await written(literal, literal);
+      expect(request.body.content).toEqual(literal);
+      expect(request.generators).toBeUndefined();
+      expect(request.matchingRules?.body).toBeUndefined();
+    });
+
+    it('passes a value that already is a matcher unchanged', async () => {
+      const matcher = MatchersV3.fromProviderState('${container}', 'c.1');
+      expect(exampleBody(op({ container: matcher }))).toEqual({ container: matcher });
+      const request = await written({ container: matcher }, { container: 'anything' });
+      expect(request.body.content).toEqual({ container: 'c.1' });
+      expect(request.generators.body).toEqual({
+        '$.container': { type: 'ProviderState', expression: '${container}' },
+      });
+      expect(request.matchingRules.body['$.container'].matchers).toEqual([{ match: 'type' }]);
+    });
+
+    it('refuses a param the state lacks, in a value and in a member name', () => {
+      const lacks = "state 'a thing exists' has no param 'missing'";
+      for (const body of [{ a: [{ b: 'x {missing}' }] }, { '{missing}': 1 }]) {
+        expect(() => exampleBody(op(body))).toThrow(lacks);
+        expect(() => add(sending(body), root)).toThrow(lacks);
+      }
+    });
+
+    it('refuses a recorded form with a param', () => {
+      expect(() => add(sending('container={container}'), root)).toThrow(
+        'golden master a thing exists/finishThing: the request body is one string with a {param} placeholder, which a JSON body cannot send',
+      );
     });
   });
 
