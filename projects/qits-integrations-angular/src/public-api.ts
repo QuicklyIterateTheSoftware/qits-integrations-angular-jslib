@@ -8,7 +8,7 @@ export type { CaptureFeatureOptions } from './lib/capture-config';
 export { captureNow } from './lib/capture-now';
 export type { CaptureNowOptions, CaptureResult } from './lib/capture-now';
 export type { CaptureFetch } from './lib/capture-transport';
-export { freezeDocument, freezeElement } from './lib/document-freeze';
+export { DATA_QITS_CAPTURE_REDACT, freezeDocument, freezeElement } from './lib/document-freeze';
 export type { FreezeOptions, FrozenDocument } from './lib/document-freeze';
 export { pickElement } from './lib/element-picker';
 export { nearestAppComponent } from './lib/app-component';

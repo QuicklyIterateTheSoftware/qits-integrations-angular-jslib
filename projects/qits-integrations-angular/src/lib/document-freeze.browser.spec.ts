@@ -1,4 +1,4 @@
-import { freezeDocument, freezeElement } from './document-freeze';
+import { DATA_QITS_CAPTURE_REDACT, freezeDocument, freezeElement } from './document-freeze';
 
 /**
  * Style freezing needs a real layout engine (jsdom computes no styles), so this runs in Vitest
@@ -173,6 +173,104 @@ describe('freezeDocument', () => {
     expect(contextSection).toContain('End');
     expect(contextSection).not.toContain('data-qits-picked="true"');
   });
+
+  it('redacts elements marked with data-qits-capture-redact while preserving layout styles', async () => {
+    const secret = ['join', 'cmd', 'alpha', '999'].join('-');
+    const secretAttr = ['attr', 'secret', 'val'].join('-');
+    const iframe = await frameWith(
+      '<style>.box { color: rgb(255, 0, 0); }</style>' +
+        `<div id="secret-box" class="box" title="${secretAttr}" data-join-line="${secretAttr}" ${DATA_QITS_CAPTURE_REDACT}>` +
+        `<code>${secret}</code><button>Copy</button></div>` +
+        '<p>public text</p>',
+    );
+
+    const frozen = freezeDocument(iframe.contentDocument!)!;
+    expect(frozen.html).not.toContain(secret);
+    expect(frozen.html).not.toContain(secretAttr);
+    expect(frozen.html).not.toContain('<code');
+    expect(frozen.html).not.toContain('<button');
+    expect(frozen.html).not.toContain('id="secret-box"');
+    expect(frozen.html).not.toContain('class="box"');
+    expect(frozen.html).not.toContain('data-join-line');
+    expect(frozen.html).toContain(`${DATA_QITS_CAPTURE_REDACT}=""`);
+    expect(frozen.html).toContain('color: rgb(255, 0, 0)');
+    expect(frozen.html).toContain('[redacted]');
+    expect(frozen.html).toContain('public text');
+  });
+
+  it('redacts form inputs, textareas, checkboxes, and canvases marked with data-qits-capture-redact', async () => {
+    const secretInput = ['input', 'secret', '111'].join('-');
+    const secretNotes = ['notes', 'secret', '222'].join('-');
+    const secretNested = ['nested', 'secret', '333'].join('-');
+    const iframe = await frameWith(
+      `<input id="sec-in" ${DATA_QITS_CAPTURE_REDACT}>` +
+        `<input id="sec-chk" type="checkbox" ${DATA_QITS_CAPTURE_REDACT}>` +
+        `<textarea id="sec-ta" ${DATA_QITS_CAPTURE_REDACT}></textarea>` +
+        `<div ${DATA_QITS_CAPTURE_REDACT}><input id="sec-nested"></div>` +
+        `<canvas id="sec-cv" width="10" height="10" ${DATA_QITS_CAPTURE_REDACT}></canvas>`,
+    );
+    const doc = iframe.contentDocument!;
+    (doc.getElementById('sec-in') as HTMLInputElement).value = secretInput;
+    (doc.getElementById('sec-chk') as HTMLInputElement).checked = true;
+    (doc.getElementById('sec-ta') as HTMLTextAreaElement).value = secretNotes;
+    (doc.getElementById('sec-nested') as HTMLInputElement).value = secretNested;
+    (doc.getElementById('sec-cv') as HTMLCanvasElement).getContext('2d')!.fillRect(0, 0, 10, 10);
+
+    const frozen = freezeDocument(doc)!;
+    expect(frozen.html).not.toContain(secretInput);
+    expect(frozen.html).not.toContain(secretNotes);
+    expect(frozen.html).not.toContain(secretNested);
+    expect(frozen.html).not.toContain('checked');
+    expect(frozen.html).not.toContain('data:image/png');
+    expect(frozen.html).toContain('value="[redacted]"');
+    expect(frozen.html).toMatch(/<textarea[^>]*>\[redacted\]<\/textarea>/);
+  });
+
+  it('redacts when picking a descendant inside a redacted app-* component', async () => {
+    const secret = ['picked', 'comp', 'secret'].join('-');
+    const iframe = await frameWith(
+      `<app-copy-text data-join-line="${secret}" ${DATA_QITS_CAPTURE_REDACT}>` +
+        `<code id="target">${secret}</code></app-copy-text><p>visible</p>`,
+    );
+    const doc = iframe.contentDocument!;
+    const target = doc.getElementById('target')!;
+
+    const frozen = freezeDocument(doc, { picked: target })!;
+    expect(frozen.html).not.toContain(secret);
+    expect(frozen.html).not.toContain('<code');
+    expect(frozen.html).toContain('[redacted]');
+    expect(frozen.html).toContain('visible');
+  });
+
+  it('redacts when picking a descendant whose app-* component is inside a redacted ancestor', async () => {
+    const secret = ['picked', 'ancestor', 'secret'].join('-');
+    const iframe = await frameWith(
+      `<div ${DATA_QITS_CAPTURE_REDACT}><app-copy-text>` +
+        `<code id="target">${secret}</code></app-copy-text></div><p>visible</p>`,
+    );
+    const doc = iframe.contentDocument!;
+    const target = doc.getElementById('target')!;
+
+    const frozen = freezeDocument(doc, { picked: target })!;
+    expect(frozen.html).not.toContain(secret);
+    expect(frozen.html).not.toContain('<code');
+    expect(frozen.html).toContain('[redacted]');
+    expect(frozen.html).toContain('visible');
+  });
+
+  it('redacts when picking a plain descendant inside a redacted ancestor with no app-* wrapper', async () => {
+    const secret = ['picked', 'plain', 'secret'].join('-');
+    const iframe = await frameWith(
+      `<div ${DATA_QITS_CAPTURE_REDACT}><span id="target">${secret}</span></div><p>visible</p>`,
+    );
+    const doc = iframe.contentDocument!;
+    const target = doc.getElementById('target')!;
+
+    const frozen = freezeDocument(doc, { picked: target })!;
+    expect(frozen.html).not.toContain(secret);
+    expect(frozen.html).toContain('[redacted]');
+    expect(frozen.html).toContain('visible');
+  });
 });
 
 describe('freezeElement', () => {
@@ -204,5 +302,38 @@ describe('freezeElement', () => {
 
     const frozen = freezeElement(widget, { picked: button })!;
     expect(frozen.html).toContain('data-qits-picked="true"');
+  });
+
+  it('redacts the element itself when marked with data-qits-capture-redact', async () => {
+    const secret = ['el', 'direct', 'secret'].join('-');
+    const iframe = await frameWith(
+      `<app-copy-text title="${secret}" ${DATA_QITS_CAPTURE_REDACT}>` +
+        `<code>${secret}</code></app-copy-text>`,
+    );
+    const el = iframe.contentDocument!.querySelector('app-copy-text')!;
+
+    const frozen = freezeElement(el)!;
+    expect(frozen.html).not.toContain(secret);
+    expect(frozen.html).not.toContain('<code');
+    expect(frozen.html).not.toContain('title=');
+    expect(frozen.html).toContain(`${DATA_QITS_CAPTURE_REDACT}=""`);
+    expect(frozen.html).toContain('[redacted]');
+  });
+
+  it('redacts a child element when an ancestor carries data-qits-capture-redact', async () => {
+    const secret = ['el', 'child', 'secret'].join('-');
+    const iframe = await frameWith(
+      '<style>code { color: rgb(0, 0, 255); }</style>' +
+        `<div ${DATA_QITS_CAPTURE_REDACT}><code id="target" title="${secret}">${secret}</code></div>`,
+    );
+    const target = iframe.contentDocument!.getElementById('target')!;
+
+    const frozen = freezeElement(target)!;
+    expect(frozen.html).not.toContain(secret);
+    expect(frozen.html).not.toContain('id="target"');
+    expect(frozen.html).not.toContain('title=');
+    expect(frozen.html).toContain(`${DATA_QITS_CAPTURE_REDACT}=""`);
+    expect(frozen.html).toContain('color: rgb(0, 0, 255)');
+    expect(frozen.html).toContain('[redacted]');
   });
 });

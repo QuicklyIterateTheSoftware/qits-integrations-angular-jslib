@@ -2,6 +2,15 @@ import { nearestAppComponent } from './app-component';
 import { DEFAULT_MAX_DOM_BYTES } from './capture-config';
 
 /**
+ * Attribute marking an element whose content, descendants, attributes, and form values must be
+ * masked out of frozen DOM snapshots and screenshots.
+ */
+export const DATA_QITS_CAPTURE_REDACT = 'data-qits-capture-redact';
+
+const REDACT_SELECTOR = `[${DATA_QITS_CAPTURE_REDACT}]`;
+const REDACTED_PLACEHOLDER = '[redacted]';
+
+/**
  * Freezes a DOM subtree into a self-contained HTML string: a deep clone where every element
  * carries the styles it effectively had (author rules, inheritance, inline styles) as inline
  * `style` attributes — so the snapshot renders alike without the page's stylesheets. To keep the
@@ -99,8 +108,13 @@ function freezePickedFirst(
       pickedAncestors: ancestorSet(priorityRoot, picked),
     };
 
-    const priorityClone = priorityRoot.cloneNode(true) as Element;
-    freezeInto(priorityRoot, priorityClone, ctx);
+    const redacted = isInsideRedacted(priorityRoot);
+    const priorityClone = priorityRoot.cloneNode(!redacted) as Element;
+    if (redacted) {
+      redactElement(priorityRoot, priorityClone, ctx);
+    } else {
+      freezeInto(priorityRoot, priorityClone, ctx);
+    }
 
     const pickedHtml = priorityClone.outerHTML;
     if (ctx.spent >= ctx.budget) {
@@ -133,7 +147,8 @@ function freezeSubtree(
 ): { outerHTML: string; truncated: boolean } | undefined {
   return withBaseline(doc, (view, baselineDoc) => {
     const picked = options?.picked && root.contains(options.picked) ? options.picked : undefined;
-    const clone = root.cloneNode(true) as Element;
+    const redacted = isInsideRedacted(root);
+    const clone = root.cloneNode(!redacted) as Element;
     const ctx: FreezeContext = {
       view,
       baselineDoc,
@@ -144,7 +159,11 @@ function freezeSubtree(
       picked,
       pickedAncestors: picked ? ancestorSet(root, picked) : undefined,
     };
-    freezeInto(root, clone, ctx);
+    if (redacted) {
+      redactElement(root, clone, ctx);
+    } else {
+      freezeInto(root, clone, ctx);
+    }
     return { outerHTML: clone.outerHTML, truncated: ctx.truncated };
   });
 }
@@ -225,22 +244,14 @@ function freezeInto(orig: Element, clone: Element, ctx: FreezeContext): void {
     clone.remove();
     return;
   }
+  if (orig.hasAttribute(DATA_QITS_CAPTURE_REDACT)) {
+    redactElement(orig, clone, ctx);
+    return;
+  }
   if (ctx.picked && orig === ctx.picked) {
     clone.setAttribute('data-qits-picked', 'true');
   }
-  const computed = ctx.view.getComputedStyle(orig);
-  const defaults = defaultsFor(orig.tagName, ctx);
-  const decls: string[] = [];
-  for (let i = 0; i < computed.length; i++) {
-    const prop = computed.item(i);
-    const value = computed.getPropertyValue(prop);
-    if (defaults.get(prop) !== value) {
-      decls.push(prop + ': ' + value);
-    }
-  }
-  if (decls.length > 0) {
-    clone.setAttribute('style', decls.join('; '));
-  }
+  applyComputedStyles(orig, clone, ctx);
   reflectScroll(orig, clone);
   reflectFormState(orig, clone);
   if (orig.tagName === 'CANVAS') {
@@ -272,6 +283,40 @@ function freezeInto(orig: Element, clone: Element, ctx: FreezeContext): void {
   for (let i = 0; i < origChildren.length; i++) {
     freezeInto(origChildren[i], cloneChildren[i], ctx);
   }
+}
+
+function isInsideRedacted(element: Element): boolean {
+  return element.closest(REDACT_SELECTOR) !== null;
+}
+
+function applyComputedStyles(orig: Element, clone: Element, ctx: FreezeContext): void {
+  const computed = ctx.view.getComputedStyle(orig);
+  const defaults = defaultsFor(orig.tagName, ctx);
+  const decls: string[] = [];
+  for (let i = 0; i < computed.length; i++) {
+    const prop = computed.item(i);
+    const value = computed.getPropertyValue(prop);
+    if (defaults.get(prop) !== value) {
+      decls.push(prop + ': ' + value);
+    }
+  }
+  if (decls.length > 0) {
+    clone.setAttribute('style', decls.join('; '));
+  }
+}
+
+function redactElement(orig: Element, clone: Element, ctx: FreezeContext): void {
+  for (const attr of Array.from(clone.attributes)) {
+    clone.removeAttribute(attr.name);
+  }
+  clone.setAttribute(DATA_QITS_CAPTURE_REDACT, '');
+  applyComputedStyles(orig, clone, ctx);
+  if (orig.tagName === 'INPUT') {
+    clone.setAttribute('value', REDACTED_PLACEHOLDER);
+  } else {
+    clone.textContent = REDACTED_PLACEHOLDER;
+  }
+  ctx.spent += approximateCost(clone);
 }
 
 /** A frozen DOM renders at scroll zero — record where the user actually was. */
