@@ -39,7 +39,20 @@ export interface QitsElementShareResult {
  */
 export interface QitsElementShareHandler {
   listTargets(): Promise<readonly QitsElementShareTarget[]> | readonly QitsElementShareTarget[];
-  preferredTargetId?(): string | null | undefined;
+  /**
+   * Optional preferred target agent ID for the preview dialog's initial selection. Receives the
+   * freshly fetched active `targets` array so handlers can evaluate priority against currently
+   * running agents and drop stale persisted IDs before falling back.
+   */
+  preferredTargetId?(targets?: readonly QitsElementShareTarget[]): string | null | undefined;
+  /**
+   * Optional currently saved/pinned target agent ID, or `null`/`undefined` if none is persisted.
+   */
+  persistedTargetId?(): string | null | undefined;
+  /**
+   * Optional callback to persist a chosen target agent ID, or clear persistence when passed `null`.
+   */
+  setPersistedTargetId?(targetId: string | null): void;
   send(request: QitsElementShareRequest): Promise<QitsElementShareResult | void>;
 }
 

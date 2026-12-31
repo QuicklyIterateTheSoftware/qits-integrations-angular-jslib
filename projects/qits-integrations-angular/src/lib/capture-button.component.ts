@@ -122,9 +122,24 @@ type CaptureButtonState =
               </span>
             </div>
           }
-          <label for="qits-element-share-target" class="qits-capture-dialog-label">
-            Target agent
-          </label>
+          <div class="qits-element-share-target-header">
+            <label for="qits-element-share-target" class="qits-capture-dialog-label">
+              Target agent
+            </label>
+            @if (canPersistTarget && persistedTargetId()) {
+              <div class="qits-element-share-saved-controls">
+                <span class="qits-element-share-saved">{{ savedTargetLabel() }}</span>
+                <button
+                  type="button"
+                  class="qits-element-share-clear"
+                  [disabled]="state() === 'share-sending'"
+                  (click)="clearPersistedTarget()"
+                >
+                  Clear saved
+                </button>
+              </div>
+            }
+          </div>
           @if (shareTargets().length > 0) {
             <select
               id="qits-element-share-target"
@@ -141,6 +156,9 @@ type CaptureButtonState =
             </select>
           } @else {
             <p class="qits-element-share-empty" role="status">No active running agents available</p>
+          }
+          @if (staleTargetNotice()) {
+            <p class="qits-element-share-notice" role="status">{{ staleTargetNotice() }}</p>
           }
           <label for="qits-element-share-note" class="qits-capture-dialog-label">
             Note (optional)
@@ -383,6 +401,55 @@ type CaptureButtonState =
     .qits-element-share-dims {
       flex-shrink: 0;
     }
+    .qits-element-share-target-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    .qits-element-share-saved-controls {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+    }
+    .qits-element-share-saved {
+      font-size: 12px;
+      color: #bfdbfe;
+      background: rgba(37, 99, 235, 0.22);
+      border: 1px solid rgba(59, 130, 246, 0.45);
+      border-radius: 999px;
+      padding: 1px 8px;
+      max-width: 220px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .qits-element-share-clear {
+      border: 1px solid #4b5563;
+      border-radius: 5px;
+      background: transparent;
+      color: #d1d5db;
+      padding: 2px 8px;
+      font:
+        12px/1.3 system-ui,
+        sans-serif;
+      cursor: pointer;
+    }
+    .qits-element-share-clear:hover:not(:disabled) {
+      background: #374151;
+      color: #f9fafb;
+    }
+    .qits-element-share-clear:disabled {
+      opacity: 0.55;
+      cursor: not-allowed;
+    }
+    .qits-element-share-notice {
+      margin: 0;
+      font-size: 12px;
+      color: #fde68a;
+    }
     .qits-element-share-select {
       width: 100%;
       box-sizing: border-box;
@@ -480,9 +547,12 @@ export class QitsCaptureButton {
   private readonly destroyRef = inject(DestroyRef);
   private readonly noteInput = viewChild<ElementRef<HTMLTextAreaElement>>('noteInput');
   private pendingSnapshot: CaptureSnapshot | undefined;
+  private clearedInDialog = false;
   private destroyed = false;
 
   protected readonly hasElementShare = this.elementShare !== null;
+  protected readonly canPersistTarget =
+    typeof this.elementShare?.setPersistedTargetId === 'function';
 
   protected readonly state = signal<CaptureButtonState>('idle');
   protected readonly filed = signal('');
@@ -492,10 +562,24 @@ export class QitsCaptureButton {
   protected readonly previewUrl = signal<string | null>(null);
   protected readonly shareTargets = signal<readonly QitsElementShareTarget[]>([]);
   protected readonly selectedTargetId = signal('');
+  protected readonly persistedTargetId = signal<string | null>(null);
+  protected readonly staleTargetNotice = signal('');
   protected readonly shareNote = signal('');
   protected readonly shareDialogError = signal('');
   protected readonly shareSummary = signal('');
   protected readonly shareError = signal('');
+
+  protected readonly savedTargetLabel = computed(() => {
+    const savedId = this.persistedTargetId();
+    if (!savedId) {
+      return '';
+    }
+    if (savedId === this.selectedTargetId()) {
+      return 'Saved';
+    }
+    const target = this.shareTargets().find((t) => t.id === savedId);
+    return `Saved: ${target?.label ?? savedId}`;
+  });
 
   protected readonly isFlowActive = computed(() => {
     const s = this.state();
@@ -593,14 +677,26 @@ export class QitsCaptureButton {
       if (this.destroyed) {
         return;
       }
-      const preferred = this.elementShare.preferredTargetId?.();
+      const savedBefore = this.readPersistedTargetId();
+      let staleNotice = '';
+      if (savedBefore && !targets.some((t) => t.id === savedBefore)) {
+        this.elementShare.setPersistedTargetId?.(null);
+        staleNotice = 'Previous saved target is no longer active.';
+      }
+      const preferred = this.elementShare.preferredTargetId?.(targets);
       const initialTarget =
         preferred && targets.some((t) => t.id === preferred) ? preferred : (targets[0]?.id ?? '');
+      const savedAfter = this.readPersistedTargetId();
+      const activePersisted =
+        savedAfter && targets.some((t) => t.id === savedAfter) ? savedAfter : null;
 
       this.pendingShareScreenshot.set(screenshot);
       this.setPreviewUrl(URL.createObjectURL(screenshot.blob));
       this.shareTargets.set(targets);
       this.selectedTargetId.set(initialTarget);
+      this.persistedTargetId.set(activePersisted);
+      this.staleTargetNotice.set(staleNotice);
+      this.clearedInDialog = false;
       this.shareNote.set('');
       this.shareDialogError.set('');
       this.state.set('share-preview');
@@ -625,7 +721,33 @@ export class QitsCaptureButton {
   }
 
   protected onShareTargetChange(event: Event): void {
-    this.selectedTargetId.set((event.target as HTMLSelectElement).value);
+    if (this.state() === 'share-sending') {
+      return;
+    }
+    const nextId = (event.target as HTMLSelectElement).value;
+    this.selectedTargetId.set(nextId);
+    this.clearedInDialog = false;
+    this.staleTargetNotice.set('');
+    if (this.elementShare?.setPersistedTargetId) {
+      const normalized = nextId.trim() || null;
+      this.elementShare.setPersistedTargetId(normalized);
+      this.persistedTargetId.set(normalized);
+    }
+  }
+
+  protected clearPersistedTarget(): void {
+    if (!this.elementShare || this.state() === 'share-sending') {
+      return;
+    }
+    this.elementShare.setPersistedTargetId?.(null);
+    this.persistedTargetId.set(null);
+    this.clearedInDialog = true;
+    this.staleTargetNotice.set('');
+    const targets = this.shareTargets();
+    const preferred = this.elementShare.preferredTargetId?.(targets);
+    const nextTarget =
+      preferred && targets.some((t) => t.id === preferred) ? preferred : (targets[0]?.id ?? '');
+    this.selectedTargetId.set(nextTarget);
   }
 
   protected onShareNoteInput(event: Event): void {
@@ -714,6 +836,9 @@ export class QitsCaptureButton {
       if (this.destroyed) {
         return;
       }
+      if (!this.clearedInDialog && !this.persistedTargetId()) {
+        this.elementShare.setPersistedTargetId?.(targetId);
+      }
       const summary = result?.summary?.trim() || 'Sent element screenshot';
       this.clearSharePreviewState();
       this.shareSummary.set(summary);
@@ -740,11 +865,23 @@ export class QitsCaptureButton {
     }
   }
 
+  private readPersistedTargetId(): string | null {
+    const id = this.elementShare?.persistedTargetId?.();
+    if (typeof id !== 'string') {
+      return null;
+    }
+    const trimmed = id.trim();
+    return trimmed.length > 0 ? trimmed : null;
+  }
+
   private clearSharePreviewState(): void {
     this.revokePreviewUrl();
     this.pendingShareScreenshot.set(null);
     this.shareTargets.set([]);
     this.selectedTargetId.set('');
+    this.persistedTargetId.set(null);
+    this.staleTargetNotice.set('');
+    this.clearedInDialog = false;
     this.shareNote.set('');
     this.shareDialogError.set('');
   }

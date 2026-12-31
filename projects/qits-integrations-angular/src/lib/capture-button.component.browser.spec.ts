@@ -646,4 +646,376 @@ describe('QitsCaptureButton with QITS_ELEMENT_SHARE', () => {
     expect(sendMock).toHaveBeenCalledTimes(1);
     expect(location.href).toBe(hrefBefore);
   });
+
+  it('remains backwards-compatible without optional persistence hooks (no Saved badge or Clear button)', async () => {
+    const preferredSpy = vi.fn((active?: readonly QitsElementShareTarget[]) => {
+      expect(active).toEqual(targets);
+      return preferredId;
+    });
+    fixture.destroy();
+    TestBed.resetTestingModule();
+    TestBed.configureTestingModule({
+      providers: [
+        {
+          provide: QITS_ELEMENT_SHARE,
+          useValue: {
+            listTargets: () => listTargetsMock(),
+            preferredTargetId: preferredSpy,
+            send: (req) => sendMock(req),
+          } satisfies QitsElementShareHandler,
+        },
+      ],
+    });
+    fixture = TestBed.createComponent(QitsCaptureButton);
+    fixture.detectChanges();
+
+    pressShareButton();
+    buttonTarget.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+    const dialog = await waitForPreviewDialog();
+
+    expect(preferredSpy).toHaveBeenCalledTimes(1);
+    expect(dialog.querySelector('.qits-element-share-saved')).toBeNull();
+    expect(dialog.querySelector('button.qits-element-share-clear')).toBeNull();
+    expect(dialog.querySelector('.qits-element-share-notice')).toBeNull();
+    const select = dialog.querySelector<HTMLSelectElement>('select.qits-element-share-select')!;
+    expect(select.value).toBe('agent-2');
+    select.value = 'agent-1';
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+    fixture.detectChanges();
+    expect(dialog.querySelector('.qits-element-share-saved')).toBeNull();
+    expect(dialog.querySelector('button.qits-element-share-clear')).toBeNull();
+  });
+});
+
+describe('QitsCaptureButton semi-persistent target routing', () => {
+  let fixture: ComponentFixture<QitsCaptureButton>;
+  let hostArea: HTMLElement;
+  let targetEl: HTMLButtonElement;
+  let secondEl: HTMLButtonElement;
+  let targets: QitsElementShareTarget[];
+  let voiceLiveId: string | null;
+  let routeAgentId: string | null;
+  let persistedId: string | null;
+  let listTargetsMock: ReturnType<typeof vi.fn<() => Promise<readonly QitsElementShareTarget[]>>>;
+  let setPersistedMock: ReturnType<typeof vi.fn<(id: string | null) => void>>;
+  let sendMock: ReturnType<
+    typeof vi.fn<(req: QitsElementShareRequest) => Promise<QitsElementShareResult | void>>
+  >;
+
+  beforeEach(() => {
+    targets = [
+      { id: 'agent-1', label: 'Alpha Agent', detail: 'AGY · qits' },
+      { id: 'agent-2', label: 'Beta Agent', detail: 'CLAUDE · qits' },
+      { id: 'agent-3', label: 'Gamma Agent', detail: 'CODEX · qits' },
+    ];
+    voiceLiveId = null;
+    routeAgentId = null;
+    persistedId = null;
+    listTargetsMock = vi.fn(async () => targets);
+    setPersistedMock = vi.fn((id: string | null) => {
+      persistedId = id;
+    });
+    sendMock = vi.fn(async (req: QitsElementShareRequest) => ({
+      summary: `Sent screenshot to ${targets.find((t) => t.id === req.targetId)?.label ?? req.targetId}`,
+    }));
+
+    const handler: QitsElementShareHandler = {
+      listTargets: () => listTargetsMock(),
+      preferredTargetId: (active) => {
+        const ids = active ? new Set(active.map((t) => t.id)) : null;
+        if (voiceLiveId && (!ids || ids.has(voiceLiveId))) {
+          return voiceLiveId;
+        }
+        if (persistedId && (!ids || ids.has(persistedId))) {
+          return persistedId;
+        }
+        if (routeAgentId && (!ids || ids.has(routeAgentId))) {
+          return routeAgentId;
+        }
+        return null;
+      },
+      persistedTargetId: () => persistedId,
+      setPersistedTargetId: (id) => setPersistedMock(id),
+      send: (req) => sendMock(req),
+    };
+
+    hostArea = document.createElement('div');
+    targetEl = document.createElement('button');
+    targetEl.id = 'persist-target-1';
+    targetEl.textContent = 'Target 1';
+    targetEl.style.width = '100px';
+    targetEl.style.height = '32px';
+
+    secondEl = document.createElement('button');
+    secondEl.id = 'persist-target-2';
+    secondEl.textContent = 'Target 2';
+    secondEl.style.width = '100px';
+    secondEl.style.height = '32px';
+
+    hostArea.append(targetEl, secondEl);
+    document.body.appendChild(hostArea);
+
+    TestBed.configureTestingModule({
+      providers: [{ provide: QITS_ELEMENT_SHARE, useValue: handler }],
+    });
+    fixture = TestBed.createComponent(QitsCaptureButton);
+    fixture.detectChanges();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    fixture.destroy();
+    TestBed.resetTestingModule();
+    hostArea.remove();
+    document.querySelectorAll('[data-qits-pick-overlay]').forEach((n) => {
+      if (n.tagName.toLowerCase() !== 'qits-capture-button') {
+        n.remove();
+      }
+    });
+  });
+
+  function rootEl(): HTMLElement {
+    return fixture.nativeElement as HTMLElement;
+  }
+
+  async function pickAndOpenDialog(el: HTMLElement = targetEl): Promise<HTMLElement> {
+    rootEl().querySelector<HTMLButtonElement>('button.qits-element-share-button')!.click();
+    fixture.detectChanges();
+    el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+    let dialog: HTMLElement | null = null;
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      dialog = rootEl().querySelector('[role="dialog"]');
+      expect(dialog).not.toBeNull();
+    });
+    return dialog!;
+  }
+
+  it('persists target on select change across Re-pick, Cancel, and subsequent captures', async () => {
+    const dialog1 = await pickAndOpenDialog(targetEl);
+    const select1 = dialog1.querySelector<HTMLSelectElement>('select.qits-element-share-select')!;
+    expect(select1.value).toBe('agent-1');
+    expect(dialog1.querySelector('.qits-element-share-saved')).toBeNull();
+    expect(dialog1.querySelector('button.qits-element-share-clear')).toBeNull();
+
+    // Change selection to Beta Agent — immediately persisted.
+    select1.value = 'agent-2';
+    select1.dispatchEvent(new Event('change', { bubbles: true }));
+    fixture.detectChanges();
+
+    expect(setPersistedMock).toHaveBeenCalledWith('agent-2');
+    expect(persistedId).toBe('agent-2');
+    expect(dialog1.querySelector('.qits-element-share-saved')?.textContent?.trim()).toBe('Saved');
+    expect(dialog1.querySelector('button.qits-element-share-clear')).not.toBeNull();
+
+    // Re-pick keeps Beta Agent pre-selected and Saved.
+    dialog1.querySelector<HTMLButtonElement>('button.qits-element-share-repick')!.click();
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      expect(rootEl().querySelector('[role="dialog"]')).toBeNull();
+      expect(document.querySelector('[data-qits-pick-cancel]')).not.toBeNull();
+    });
+    secondEl.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+    let dialog2: HTMLElement | null = null;
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      dialog2 = rootEl().querySelector('[role="dialog"]');
+      expect(dialog2).not.toBeNull();
+    });
+    expect(
+      dialog2!.querySelector<HTMLSelectElement>('select.qits-element-share-select')!.value,
+    ).toBe('agent-2');
+    expect(dialog2!.querySelector('.qits-element-share-saved')?.textContent?.trim()).toBe('Saved');
+
+    // Cancel preserves persisted choice for the next capture.
+    dialog2!.querySelector<HTMLButtonElement>('button.qits-element-share-cancel')!.click();
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      expect(rootEl().querySelector('[role="dialog"]')).toBeNull();
+    });
+
+    const dialog3 = await pickAndOpenDialog(targetEl);
+    expect(
+      dialog3.querySelector<HTMLSelectElement>('select.qits-element-share-select')!.value,
+    ).toBe('agent-2');
+    expect(dialog3.querySelector('.qits-element-share-saved')?.textContent?.trim()).toBe('Saved');
+  });
+
+  it('persists the accepted default target on first Send when unpinned and pre-selects it next time', async () => {
+    const dialog1 = await pickAndOpenDialog();
+    expect(
+      dialog1.querySelector<HTMLSelectElement>('select.qits-element-share-select')!.value,
+    ).toBe('agent-1');
+    expect(persistedId).toBeNull();
+
+    dialog1.querySelector<HTMLButtonElement>('button.qits-element-share-send')!.click();
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      expect(rootEl().querySelector('[role="dialog"]')).toBeNull();
+    });
+
+    expect(sendMock).toHaveBeenCalledTimes(1);
+    expect(sendMock.mock.calls[0][0].targetId).toBe('agent-1');
+    expect(setPersistedMock).toHaveBeenCalledWith('agent-1');
+    expect(persistedId).toBe('agent-1');
+
+    // Re-order targets so agent-3 is first — persisted agent-1 still pre-selects automatically.
+    targets = [
+      { id: 'agent-3', label: 'Gamma Agent', detail: 'CODEX · qits' },
+      { id: 'agent-1', label: 'Alpha Agent', detail: 'AGY · qits' },
+    ];
+    const dialog2 = await pickAndOpenDialog();
+    expect(
+      dialog2.querySelector<HTMLSelectElement>('select.qits-element-share-select')!.value,
+    ).toBe('agent-1');
+    expect(dialog2.querySelector('.qits-element-share-saved')?.textContent?.trim()).toBe('Saved');
+  });
+
+  it('clears persisted target via Clear saved, re-evaluates fallback, and stays cleared across Cancel or Send', async () => {
+    persistedId = 'agent-2';
+    routeAgentId = 'agent-3';
+
+    const dialog1 = await pickAndOpenDialog();
+    const select1 = dialog1.querySelector<HTMLSelectElement>('select.qits-element-share-select')!;
+    expect(select1.value).toBe('agent-2');
+    expect(dialog1.querySelector('.qits-element-share-saved')?.textContent?.trim()).toBe('Saved');
+
+    dialog1.querySelector<HTMLButtonElement>('button.qits-element-share-clear')!.click();
+    fixture.detectChanges();
+
+    expect(setPersistedMock).toHaveBeenCalledWith(null);
+    expect(persistedId).toBeNull();
+    expect(dialog1.querySelector('.qits-element-share-saved')).toBeNull();
+    expect(dialog1.querySelector('button.qits-element-share-clear')).toBeNull();
+    // Fallback re-evaluated preferredTargetId(targets) → routeAgentId ('agent-3').
+    expect(select1.value).toBe('agent-3');
+
+    // Sending after Clear saved without re-selecting must NOT re-persist.
+    setPersistedMock.mockClear();
+    dialog1.querySelector<HTMLButtonElement>('button.qits-element-share-send')!.click();
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      expect(rootEl().querySelector('[role="dialog"]')).toBeNull();
+    });
+    expect(sendMock.mock.calls[0][0].targetId).toBe('agent-3');
+    expect(setPersistedMock).not.toHaveBeenCalled();
+    expect(persistedId).toBeNull();
+
+    // Repeat with Cancel: clearing stays cleared after Cancel too.
+    persistedId = 'agent-2';
+    routeAgentId = null;
+    const dialog2 = await pickAndOpenDialog();
+    dialog2.querySelector<HTMLButtonElement>('button.qits-element-share-clear')!.click();
+    fixture.detectChanges();
+    expect(
+      dialog2.querySelector<HTMLSelectElement>('select.qits-element-share-select')!.value,
+    ).toBe('agent-1');
+    dialog2.querySelector<HTMLButtonElement>('button.qits-element-share-cancel')!.click();
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      expect(rootEl().querySelector('[role="dialog"]')).toBeNull();
+    });
+    expect(persistedId).toBeNull();
+  });
+
+  it('auto-clears a stale persisted target, shows a non-blocking notice, and falls back cleanly', async () => {
+    persistedId = 'agent-stopped';
+    routeAgentId = 'agent-3';
+
+    const dialog = await pickAndOpenDialog();
+    expect(setPersistedMock).toHaveBeenCalledWith(null);
+    expect(persistedId).toBeNull();
+    expect(dialog.querySelector('.qits-element-share-notice')?.textContent?.trim()).toBe(
+      'Previous saved target is no longer active.',
+    );
+    expect(dialog.querySelector('.qits-element-share-saved')).toBeNull();
+    expect(dialog.querySelector('button.qits-element-share-clear')).toBeNull();
+    // Fell back to preferredTargetId(targets) → routeAgentId ('agent-3').
+    const select = dialog.querySelector<HTMLSelectElement>('select.qits-element-share-select')!;
+    expect(select.value).toBe('agent-3');
+    // Send remains enabled (non-blocking notice).
+    expect(
+      dialog.querySelector<HTMLButtonElement>('button.qits-element-share-send')!.disabled,
+    ).toBe(false);
+
+    // Changing selection clears the stale notice and saves the new choice.
+    select.value = 'agent-2';
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+    fixture.detectChanges();
+    expect(dialog.querySelector('.qits-element-share-notice')).toBeNull();
+    expect(persistedId).toBe('agent-2');
+    expect(dialog.querySelector('.qits-element-share-saved')?.textContent?.trim()).toBe('Saved');
+  });
+
+  it('does not wipe persisted target when listTargets throws a transient error', async () => {
+    persistedId = 'agent-2';
+    listTargetsMock.mockRejectedValueOnce(new Error('Network unavailable'));
+
+    rootEl().querySelector<HTMLButtonElement>('button.qits-element-share-button')!.click();
+    fixture.detectChanges();
+    targetEl.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      expect(rootEl().querySelector('[role="alert"]')?.textContent).toContain(
+        'Network unavailable',
+      );
+    });
+    expect(setPersistedMock).not.toHaveBeenCalled();
+    expect(persistedId).toBe('agent-2');
+  });
+
+  it('prioritizes active Voice Live over persisted target without clobbering saved target or breaking manual override', async () => {
+    persistedId = 'agent-2';
+    voiceLiveId = 'agent-1';
+
+    let releaseSend!: (res: QitsElementShareResult) => void;
+    sendMock.mockImplementationOnce(
+      () => new Promise<QitsElementShareResult>((r) => (releaseSend = r)),
+    );
+
+    const dialog1 = await pickAndOpenDialog();
+    const select1 = dialog1.querySelector<HTMLSelectElement>('select.qits-element-share-select')!;
+    expect(select1.value).toBe('agent-1');
+    expect(dialog1.querySelector('.qits-element-share-saved')?.textContent?.trim()).toBe(
+      'Saved: Beta Agent',
+    );
+    const clearBtn = dialog1.querySelector<HTMLButtonElement>('button.qits-element-share-clear')!;
+    expect(clearBtn.disabled).toBe(false);
+
+    // Send to Voice Live target — Clear button disables during send, and saved Beta Agent is not clobbered.
+    dialog1.querySelector<HTMLButtonElement>('button.qits-element-share-send')!.click();
+    fixture.detectChanges();
+    expect(clearBtn.disabled).toBe(true);
+    await vi.waitFor(() => expect(sendMock).toHaveBeenCalledTimes(1));
+    expect(sendMock.mock.calls[0][0].targetId).toBe('agent-1');
+
+    releaseSend({ summary: 'Sent screenshot to Alpha Agent' });
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      expect(rootEl().querySelector('[role="dialog"]')).toBeNull();
+    });
+    expect(setPersistedMock).not.toHaveBeenCalled();
+    expect(persistedId).toBe('agent-2');
+
+    // Manual override in the dialog while Voice Live is active is never fought and delivers cleanly.
+    const dialog2 = await pickAndOpenDialog();
+    const select2 = dialog2.querySelector<HTMLSelectElement>('select.qits-element-share-select')!;
+    expect(select2.value).toBe('agent-1');
+
+    select2.value = 'agent-3';
+    select2.dispatchEvent(new Event('change', { bubbles: true }));
+    fixture.detectChanges();
+    expect(select2.value).toBe('agent-3');
+    expect(persistedId).toBe('agent-3');
+    expect(dialog2.querySelector('.qits-element-share-saved')?.textContent?.trim()).toBe('Saved');
+
+    dialog2.querySelector<HTMLButtonElement>('button.qits-element-share-send')!.click();
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      expect(rootEl().querySelector('[role="dialog"]')).toBeNull();
+    });
+    expect(sendMock).toHaveBeenCalledTimes(2);
+    expect(sendMock.mock.calls[1][0].targetId).toBe('agent-3');
+  });
 });
