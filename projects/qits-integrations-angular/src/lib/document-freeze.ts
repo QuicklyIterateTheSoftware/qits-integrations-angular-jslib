@@ -9,6 +9,26 @@ export const DATA_QITS_CAPTURE_REDACT = 'data-qits-capture-redact';
 
 const REDACT_SELECTOR = `[${DATA_QITS_CAPTURE_REDACT}]`;
 const REDACTED_PLACEHOLDER = '[redacted]';
+const SVG_NS = 'http://www.w3.org/2000/svg';
+
+/**
+ * Width properties whose computed value collapses to `0px` when their paired `*-style` is `none`
+ * (the UA default in the baseline iframe), but whose initial value is `medium` (`3px`) once
+ * `*-style` is non-none (e.g. Tailwind v4's `* { border: 0 solid; }`). Always emit these widths
+ * whenever their paired `*-style` is active so the frozen DOM never expands `0px` into `3px`.
+ */
+const STYLE_GATED_WIDTH_STYLE: ReadonlyMap<string, string> = new Map([
+  ['border-top-width', 'border-top-style'],
+  ['border-right-width', 'border-right-style'],
+  ['border-bottom-width', 'border-bottom-style'],
+  ['border-left-width', 'border-left-style'],
+  ['border-block-start-width', 'border-block-start-style'],
+  ['border-block-end-width', 'border-block-end-style'],
+  ['border-inline-start-width', 'border-inline-start-style'],
+  ['border-inline-end-width', 'border-inline-end-style'],
+  ['outline-width', 'outline-style'],
+  ['column-rule-width', 'column-rule-style'],
+]);
 
 /**
  * Freezes a DOM subtree into a self-contained HTML string: a deep clone where every element
@@ -262,7 +282,7 @@ interface FreezeContext {
 
 function freezeInto(orig: Element, clone: Element, ctx: FreezeContext): void {
   // Not-the-page's-content: the capture button and picker overlays (both marked), inert scripts.
-  if (orig.hasAttribute('data-qits-pick-overlay') || orig.tagName === 'SCRIPT') {
+  if (orig.hasAttribute('data-qits-pick-overlay') || orig.tagName.toUpperCase() === 'SCRIPT') {
     clone.remove();
     return;
   }
@@ -322,18 +342,27 @@ function isInsideRedacted(element: Element): boolean {
 
 function applyComputedStyles(orig: Element, clone: Element, ctx: FreezeContext): void {
   const computed = ctx.view.getComputedStyle(orig);
-  const defaults = defaultsFor(orig.tagName, ctx);
+  const defaults = defaultsFor(orig, ctx);
   const decls: string[] = [];
   for (let i = 0; i < computed.length; i++) {
     const prop = computed.item(i);
     const value = computed.getPropertyValue(prop);
-    if (defaults.get(prop) !== value) {
+    if (defaults.get(prop) !== value || isStyleGatedWidthActive(prop, computed)) {
       decls.push(prop + ': ' + value);
     }
   }
   if (decls.length > 0) {
     clone.setAttribute('style', decls.join('; '));
   }
+}
+
+function isStyleGatedWidthActive(prop: string, computed: CSSStyleDeclaration): boolean {
+  const styleProp = STYLE_GATED_WIDTH_STYLE.get(prop);
+  if (!styleProp) {
+    return false;
+  }
+  const styleValue = computed.getPropertyValue(styleProp);
+  return styleValue !== '' && styleValue !== 'none' && styleValue !== 'hidden';
 }
 
 function redactElement(orig: Element, clone: Element, ctx: FreezeContext): void {
@@ -414,13 +443,30 @@ function approximateCost(clone: Element): number {
   return cost;
 }
 
-function defaultsFor(tagName: string, ctx: FreezeContext): Map<string, string> {
-  const cached = ctx.defaults.get(tagName);
+function defaultsFor(orig: Element, ctx: FreezeContext): Map<string, string> {
+  const isSvg = orig.namespaceURI === SVG_NS;
+  const cacheKey = isSvg ? `svg:${orig.localName}` : orig.tagName;
+  const cached = ctx.defaults.get(cacheKey);
   if (cached) {
     return cached;
   }
-  const probe = ctx.baselineDoc.createElement(tagName);
-  ctx.baselineDoc.body.appendChild(probe);
+  let rootToRemove: Element;
+  let probe: Element;
+  if (isSvg) {
+    if (orig.localName === 'svg') {
+      probe = ctx.baselineDoc.createElementNS(SVG_NS, 'svg');
+      rootToRemove = probe;
+    } else {
+      const svgWrapper = ctx.baselineDoc.createElementNS(SVG_NS, 'svg');
+      probe = ctx.baselineDoc.createElementNS(SVG_NS, orig.localName);
+      svgWrapper.appendChild(probe);
+      rootToRemove = svgWrapper;
+    }
+  } else {
+    probe = ctx.baselineDoc.createElement(orig.tagName);
+    rootToRemove = probe;
+  }
+  ctx.baselineDoc.body.appendChild(rootToRemove);
   const style = ctx.baselineDoc.defaultView!.getComputedStyle(probe);
   // Snapshot: the declaration object is live and empties once the probe is removed.
   const snapshot = new Map<string, string>();
@@ -428,7 +474,7 @@ function defaultsFor(tagName: string, ctx: FreezeContext): Map<string, string> {
     const prop = style.item(i);
     snapshot.set(prop, style.getPropertyValue(prop));
   }
-  probe.remove();
-  ctx.defaults.set(tagName, snapshot);
+  rootToRemove.remove();
+  ctx.defaults.set(cacheKey, snapshot);
   return snapshot;
 }

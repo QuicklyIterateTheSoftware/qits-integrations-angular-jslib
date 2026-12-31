@@ -258,6 +258,82 @@ describe('freezeDocument', () => {
     expect(frozen.html).toContain('visible');
   });
 
+  it('preserves zero border widths under Tailwind v4 preflight (* { border: 0 solid }) without phantom 3px borders or downward shift', async () => {
+    const iframe = await frameWith(
+      '<style>' +
+        '*, ::before, ::after { box-sizing: border-box; margin: 0; padding: 0; border: 0 solid; }' +
+        '#pinned { height: 46px; display: flex; align-items: center; background: rgb(248, 250, 252); color: rgb(17, 24, 39); border-bottom-width: 1px; border-bottom-color: rgb(226, 232, 240); }' +
+        'nav ul { display: flex; list-style: none; }' +
+        'a { display: inline-flex; align-items: center; padding: 0 12px; height: 32px; }' +
+        '</style>' +
+        '<div id="pinned"><nav><ul><li><a><span id="label">Refinement</span></a></li></ul></nav></div>',
+    );
+    const origDoc = iframe.contentDocument!;
+    const origTop = origDoc.getElementById('label')!.getBoundingClientRect().top;
+
+    const frozen = freezeDocument(origDoc)!;
+    expect(frozen.html).toContain('border-top-width: 0px');
+    expect(frozen.html).toContain('border-right-width: 0px');
+    expect(frozen.html).toContain('border-left-width: 0px');
+
+    const rendered = await frameWith(frozen.html);
+    const doc = rendered.contentDocument!;
+    doc.querySelectorAll('style, link[rel="stylesheet"]').forEach((s) => s.remove());
+    const view = doc.defaultView!;
+    for (const selector of ['#pinned', 'nav', 'ul', 'li', 'a', '#label']) {
+      const style = view.getComputedStyle(doc.querySelector(selector)!);
+      expect(style.borderTopWidth).toBe('0px');
+      expect(style.borderRightWidth).toBe('0px');
+      expect(style.borderLeftWidth).toBe('0px');
+    }
+    expect(view.getComputedStyle(doc.querySelector('#pinned')!).borderBottomWidth).toBe('1px');
+    const renderedTop = doc.getElementById('label')!.getBoundingClientRect().top;
+    expect(Math.abs(renderedTop - origTop)).toBeLessThanOrEqual(1);
+  });
+
+  it('preserves zero outline-width and column-rule-width when their paired style is non-none', async () => {
+    const iframe = await frameWith(
+      '<style>#box { outline: 0 solid rgb(255, 0, 0); column-count: 2; column-rule: 0 solid rgb(0, 0, 255); }</style>' +
+        '<div id="box"><p>One</p><p>Two</p></div>',
+    );
+
+    const frozen = freezeDocument(iframe.contentDocument!)!;
+    expect(frozen.html).toContain('outline-width: 0px');
+    expect(frozen.html).toContain('column-rule-width: 0px');
+
+    const rendered = await frameWith(frozen.html);
+    const doc = rendered.contentDocument!;
+    doc.querySelectorAll('style, link[rel="stylesheet"]').forEach((s) => s.remove());
+    const style = doc.defaultView!.getComputedStyle(doc.getElementById('box')!);
+    expect(style.outlineWidth).toBe('0px');
+    expect(style.columnRuleWidth).toBe('0px');
+  });
+
+  it('freezes inline <svg> and <path> using SVG namespace probes without HTMLUnknownElement default mismatches', async () => {
+    const iframe = await frameWith(
+      '<style>svg { color: rgb(22, 163, 74); }</style>' +
+        '<svg id="icon" width="24" height="24" viewBox="0 0 24 24">' +
+        '<path id="stroke-path" d="M4 12h16" stroke="currentColor" stroke-width="2" fill="none"></path>' +
+        '<path id="default-path" d="M2 2h4v4H2z"></path>' +
+        '</svg>',
+    );
+
+    const frozen = freezeDocument(iframe.contentDocument!)!;
+    const rendered = await frameWith(frozen.html);
+    const doc = rendered.contentDocument!;
+    doc.querySelectorAll('style, link[rel="stylesheet"]').forEach((s) => s.remove());
+    const view = doc.defaultView!;
+    const strokeStyle = view.getComputedStyle(doc.getElementById('stroke-path')!);
+    expect(strokeStyle.stroke).toBe('rgb(22, 163, 74)');
+    expect(strokeStyle.strokeWidth).toBe('2px');
+    expect(strokeStyle.fill).toBe('none');
+    // An <svg> element's SVG-namespace UA default for overflow is `hidden`, whereas
+    // `createElement('svg')` (HTMLUnknownElement) has `visible` — verify it is not spuriously
+    // emitted as a diff on a plain <svg>.
+    const svgMatch = /<svg[^>]*style="([^"]*)"/.exec(frozen.html);
+    expect(svgMatch?.[1] ?? '').not.toContain('overflow: hidden');
+  });
+
   it('redacts when picking a plain descendant inside a redacted ancestor with no app-* wrapper', async () => {
     const secret = ['picked', 'plain', 'secret'].join('-');
     const iframe = await frameWith(
