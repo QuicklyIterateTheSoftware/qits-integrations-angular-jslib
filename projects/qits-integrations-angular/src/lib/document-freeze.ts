@@ -78,6 +78,18 @@ export function freezeElement(
   return frozen && finalize(frozen.outerHTML, frozen.truncated);
 }
 
+/**
+ * Internal helper sharing {@link freezeSubtree}'s core that returns the frozen cloned `Element`
+ * directly without serializing through `DOMParser`, preserving roots such as `<tr>`, `<td>`, and
+ * `<th>` and replacing a `<canvas>` root with its pixel snapshot `<img>`.
+ */
+export function freezeElementClone(
+  element: Element,
+  options?: FreezeOptions,
+): { element: Element; truncated: boolean } | undefined {
+  return freezeSubtreeClone(element.ownerDocument, element, options);
+}
+
 function finalize(html: string, truncated: boolean): FrozenDocument {
   return { html, truncated, bytes: new TextEncoder().encode(html).length };
 }
@@ -145,10 +157,24 @@ function freezeSubtree(
   root: Element,
   options?: FreezeOptions,
 ): { outerHTML: string; truncated: boolean } | undefined {
+  const frozen = freezeSubtreeClone(doc, root, options);
+  return frozen && { outerHTML: frozen.element.outerHTML, truncated: frozen.truncated };
+}
+
+/** Clones and style-freezes `root` (within `doc`), returning the frozen `Element` directly. */
+function freezeSubtreeClone(
+  doc: Document,
+  root: Element,
+  options?: FreezeOptions,
+): { element: Element; truncated: boolean } | undefined {
   return withBaseline(doc, (view, baselineDoc) => {
     const picked = options?.picked && root.contains(options.picked) ? options.picked : undefined;
     const redacted = isInsideRedacted(root);
     const clone = root.cloneNode(!redacted) as Element;
+    // Wrap in a DocumentFragment so root-level removal (overlay/script) or replacement (canvas -> img)
+    // updates `holder.firstElementChild` cleanly without any HTML parser stripping table elements.
+    const holder = doc.createDocumentFragment();
+    holder.appendChild(clone);
     const ctx: FreezeContext = {
       view,
       baselineDoc,
@@ -164,7 +190,12 @@ function freezeSubtree(
     } else {
       freezeInto(root, clone, ctx);
     }
-    return { outerHTML: clone.outerHTML, truncated: ctx.truncated };
+    const result = holder.firstElementChild;
+    if (!result) {
+      return undefined;
+    }
+    result.remove();
+    return { element: result, truncated: ctx.truncated };
   });
 }
 

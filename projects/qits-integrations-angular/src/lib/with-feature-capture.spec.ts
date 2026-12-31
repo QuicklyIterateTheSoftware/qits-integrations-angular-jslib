@@ -12,6 +12,7 @@ import { provideRouter, Router, RouterOutlet, type Routes } from '@angular/route
 import type { Subscription } from 'rxjs';
 import { captureOptions, resetCaptureForTesting, setCaptureRelay } from './capture-config';
 import type { CaptureFeatureOptions } from './capture-config';
+import { QITS_ELEMENT_SHARE, type QitsElementShareHandler } from './element-share';
 import { provideQitsIntegration } from './provide-qits-integration';
 import { resetRouteContextForTesting } from './route-context';
 import { qitsAuthCallbackRoute } from './sign-in/auth-callback.page';
@@ -86,13 +87,39 @@ describe('withFeatureCapture', () => {
     TestBed.configureTestingModule({ providers: [provideQitsIntegration(withFeatureCapture())] });
     await mount();
     await mount();
+    TestBed.inject(ApplicationRef).tick();
     const buttons = document.querySelectorAll('qits-capture-button');
     expect(buttons).toHaveLength(1);
     expect(buttons[0].parentElement).toBe(document.body);
     // The picker/freeze exclusion convention — the snapshot must not contain its own trigger.
     expect(buttons[0].hasAttribute('data-qits-pick-overlay')).toBe(true);
+    // Opt-in: without QITS_ELEMENT_SHARE only the single camera button renders.
+    expect(buttons[0].querySelectorAll('button.qits-capture-button')).toHaveLength(1);
+    expect(buttons[0].querySelector('button.qits-element-share-button')).toBeNull();
     // The probe targets exactly where the POST would go.
     expect(probe).toHaveBeenCalledWith(RELAY.ingestUrl, { method: 'OPTIONS' });
+  });
+
+  it('renders both floating buttons inside [data-qits-pick-overlay] when QITS_ELEMENT_SHARE is provided', async () => {
+    stubProbe(204);
+    setCaptureRelay(RELAY);
+    const handler: QitsElementShareHandler = {
+      listTargets: () => [],
+      send: async () => undefined,
+    };
+    TestBed.configureTestingModule({
+      providers: [
+        provideQitsIntegration(withFeatureCapture()),
+        { provide: QITS_ELEMENT_SHARE, useValue: handler },
+      ],
+    });
+    await mount();
+    TestBed.inject(ApplicationRef).tick();
+    const host = document.querySelector('qits-capture-button')!;
+    expect(host).not.toBeNull();
+    expect(host.hasAttribute('data-qits-pick-overlay')).toBe(true);
+    expect(host.querySelectorAll('button.qits-capture-button')).toHaveLength(2);
+    expect(host.querySelector('button.qits-element-share-button')).not.toBeNull();
   });
 
   it('probes through the bearer-carrying fetch when one is given (the ingress 401s without)', async () => {

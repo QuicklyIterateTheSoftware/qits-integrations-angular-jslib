@@ -1,6 +1,8 @@
 import {
   ChangeDetectionStrategy,
   Component,
+  computed,
+  DestroyRef,
   type ElementRef,
   inject,
   signal,
@@ -8,7 +10,28 @@ import {
 } from '@angular/core';
 import { type CaptureSnapshot, prepareCaptureSnapshot, submitCaptureSnapshot } from './capture-now';
 import { pickElement } from './element-picker';
+import {
+  QITS_ELEMENT_SHARE,
+  type QitsElementScreenshot,
+  type QitsElementShareTarget,
+} from './element-share';
+import { captureElementScreenshot } from './screenshot-capture';
 import { QitsBearerFetch } from './sign-in/bearer-fetch';
+
+type CaptureButtonState =
+  | 'idle'
+  | 'picking'
+  | 'capturing'
+  | 'annotating'
+  | 'busy'
+  | 'filed'
+  | 'error'
+  | 'share-picking'
+  | 'share-capturing'
+  | 'share-preview'
+  | 'share-sending'
+  | 'share-sent'
+  | 'share-error';
 
 /**
  * The floaty capture button: press → pick an element → snapshot undisturbed page (PNG screenshot +
@@ -18,14 +41,14 @@ import { QitsBearerFetch } from './sign-in/bearer-fetch';
  * the web view. Styles are self-contained — no dependency on the host app's CSS framework. On
  * failure a retry-able toast, the app undisturbed.
  *
- * The press arms an in-app element picker (see pickElement): the user clicks the element to submit,
- * and its owning `app-*` component is frozen alongside the whole page. Escape or a right-click
- * cancels back to idle. Cancelling the note dialog (Cancel button or Escape) discards the snapshot
- * and sends nothing.
+ * When the host app opts in by providing {@link QITS_ELEMENT_SHARE}, a second floating button
+ * appears beside the camera button: press → pick a single element → render an element-only PNG →
+ * preview confirmation dialog with target agent selector, optional note, Re-pick, Cancel, and Send
+ * → confirmation toast without navigating.
  *
- * The host (and the note dialog) carries data-qits-pick-overlay so the frozen snapshot excludes the
- * button and dialog — and, reusing the picker's convention, both this button's own picker and qits'
- * element picker skip them too.
+ * The host (and both dialogs) carries data-qits-pick-overlay so frozen snapshots exclude them —
+ * and, reusing the picker's convention, both this component's picker and qits' element picker skip
+ * them too.
  */
 @Component({
   selector: 'qits-capture-button',
@@ -65,23 +88,122 @@ import { QitsBearerFetch } from './sign-in/bearer-fetch';
         </form>
       </div>
     }
+    @if (state() === 'share-preview' || state() === 'share-sending') {
+      <div
+        class="qits-capture-backdrop"
+        data-qits-pick-overlay=""
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="qits-element-share-dialog-title"
+      >
+        <form
+          class="qits-capture-dialog qits-element-share-dialog"
+          (submit)="sendElementShare($event)"
+        >
+          <h2 id="qits-element-share-dialog-title" class="qits-capture-dialog-title">
+            Send element screenshot
+          </h2>
+          @if (pendingShareScreenshot(); as shot) {
+            <div class="qits-element-share-preview-frame">
+              @if (previewUrl(); as url) {
+                <img
+                  class="qits-element-share-preview-img"
+                  [src]="url"
+                  [alt]="'Preview of ' + shot.tag + ' element'"
+                />
+              }
+            </div>
+            <div class="qits-element-share-meta">
+              <span class="qits-element-share-selector">
+                &lt;{{ shot.tag }}&gt; {{ shot.selector }}
+              </span>
+              <span class="qits-element-share-dims">
+                {{ shot.width }} &times; {{ shot.height }} px
+              </span>
+            </div>
+          }
+          <label for="qits-element-share-target" class="qits-capture-dialog-label">
+            Target agent
+          </label>
+          @if (shareTargets().length > 0) {
+            <select
+              id="qits-element-share-target"
+              class="qits-element-share-select"
+              [disabled]="state() === 'share-sending'"
+              [value]="selectedTargetId()"
+              (change)="onShareTargetChange($event)"
+            >
+              @for (target of shareTargets(); track target.id) {
+                <option [value]="target.id" [selected]="target.id === selectedTargetId()">
+                  {{ target.detail ? target.label + ' — ' + target.detail : target.label }}
+                </option>
+              }
+            </select>
+          } @else {
+            <p class="qits-element-share-empty" role="status">No active running agents available</p>
+          }
+          <label for="qits-element-share-note" class="qits-capture-dialog-label">
+            Note (optional)
+          </label>
+          <textarea
+            id="qits-element-share-note"
+            class="qits-capture-note"
+            rows="3"
+            placeholder="Add a note for the agent (optional)"
+            [disabled]="state() === 'share-sending'"
+            [value]="shareNote()"
+            (input)="onShareNoteInput($event)"
+            (keydown)="onShareNoteKeydown($event)"
+          ></textarea>
+          @if (shareDialogError()) {
+            <div class="qits-element-share-error" role="alert">{{ shareDialogError() }}</div>
+          }
+          <div class="qits-capture-dialog-actions">
+            <button
+              type="button"
+              class="qits-capture-cancel qits-element-share-repick"
+              [disabled]="state() === 'share-sending'"
+              (click)="repickElementShare()"
+            >
+              Re-pick
+            </button>
+            <button
+              type="button"
+              class="qits-capture-cancel qits-element-share-cancel"
+              [disabled]="state() === 'share-sending'"
+              (click)="cancelElementShare()"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              class="qits-capture-submit qits-element-share-send"
+              [disabled]="!canSendShare()"
+            >
+              {{ state() === 'share-sending' ? 'Sending…' : 'Send' }}
+            </button>
+          </div>
+        </form>
+      </div>
+    }
     @if (state() === 'error') {
       <div class="qits-capture-toast" role="alert">Capture failed — press to retry</div>
     }
     @if (state() === 'filed') {
       <div class="qits-capture-toast qits-capture-filed" role="status">Filed {{ filed() }}</div>
     }
+    @if (state() === 'share-error') {
+      <div class="qits-capture-toast" role="alert">{{ shareError() }}</div>
+    }
+    @if (state() === 'share-sent') {
+      <div class="qits-capture-toast qits-capture-filed" role="status">{{ shareSummary() }}</div>
+    }
     <button
       type="button"
       class="qits-capture-button"
       [class.qits-capture-busy]="state() === 'busy' || state() === 'capturing'"
       [class.qits-capture-picking]="state() === 'picking'"
-      [disabled]="
-        state() === 'busy' ||
-        state() === 'picking' ||
-        state() === 'capturing' ||
-        state() === 'annotating'
-      "
+      [disabled]="isFlowActive()"
       (click)="capture()"
       aria-label="Capture this page into qits"
       title="Capture this page into qits"
@@ -99,6 +221,30 @@ import { QitsBearerFetch } from './sign-in/bearer-fetch';
         </svg>
       }
     </button>
+    @if (hasElementShare) {
+      <button
+        type="button"
+        class="qits-capture-button qits-element-share-button"
+        [class.qits-capture-busy]="state() === 'share-capturing' || state() === 'share-sending'"
+        [class.qits-capture-picking]="state() === 'share-picking'"
+        [disabled]="isFlowActive()"
+        (click)="shareElement()"
+        aria-label="Send element screenshot to an agent"
+        title="Send element screenshot to an agent"
+      >
+        @if (state() === 'share-capturing' || state() === 'share-sending') {
+          <span class="qits-capture-spinner" aria-hidden="true"></span>
+        } @else {
+          <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
+            <path
+              fill="currentColor"
+              d="M4 4h5v2H6v3H4V4zm11 0h5v5h-2V6h-3V4zM4 15h2v3h3v2H4v-5zm7.5-3.5L21 15l-4.2
+                 1.4L15.4 21l-3.9-9.5z"
+            />
+          </svg>
+        }
+      </button>
+    }
   `,
   styles: `
     :host {
@@ -126,6 +272,9 @@ import { QitsBearerFetch } from './sign-in/bearer-fetch';
     }
     .qits-capture-button:hover:not(:disabled) {
       background: #374151;
+    }
+    .qits-capture-button:disabled {
+      opacity: 0.7;
     }
     .qits-capture-busy {
       cursor: wait;
@@ -170,6 +319,7 @@ import { QitsBearerFetch } from './sign-in/bearer-fetch';
       align-items: center;
       justify-content: center;
       padding: 16px;
+      box-sizing: border-box;
     }
     .qits-capture-dialog {
       background: #1f2937;
@@ -177,11 +327,16 @@ import { QitsBearerFetch } from './sign-in/bearer-fetch';
       border-radius: 10px;
       padding: 16px;
       width: min(440px, 100%);
+      max-height: calc(100vh - 32px);
+      overflow-y: auto;
       box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
       display: flex;
       flex-direction: column;
       gap: 10px;
       box-sizing: border-box;
+    }
+    .qits-element-share-dialog {
+      width: min(480px, 100%);
     }
     .qits-capture-dialog-title {
       margin: 0;
@@ -191,6 +346,74 @@ import { QitsBearerFetch } from './sign-in/bearer-fetch';
     .qits-capture-dialog-label {
       font-size: 13px;
       color: #d1d5db;
+    }
+    .qits-element-share-preview-frame {
+      background: #0f172a;
+      border: 1px solid #374151;
+      border-radius: 8px;
+      padding: 8px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 64px;
+      overflow: hidden;
+    }
+    .qits-element-share-preview-img {
+      display: block;
+      max-width: 100%;
+      max-height: 40vh;
+      object-fit: contain;
+      border-radius: 4px;
+    }
+    .qits-element-share-meta {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 12px;
+      color: #9ca3af;
+    }
+    .qits-element-share-selector {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      min-width: 0;
+    }
+    .qits-element-share-dims {
+      flex-shrink: 0;
+    }
+    .qits-element-share-select {
+      width: 100%;
+      box-sizing: border-box;
+      border: 1px solid #4b5563;
+      border-radius: 6px;
+      background: #111827;
+      color: #f9fafb;
+      padding: 8px 10px;
+      font:
+        14px/1.4 system-ui,
+        sans-serif;
+    }
+    .qits-element-share-select:focus {
+      outline: 2px solid #3b82f6;
+      outline-offset: 1px;
+    }
+    .qits-element-share-empty {
+      margin: 0;
+      padding: 8px 10px;
+      border-radius: 6px;
+      background: #111827;
+      border: 1px solid #374151;
+      color: #d1d5db;
+      font-size: 13px;
+    }
+    .qits-element-share-error {
+      background: #7f1d1d;
+      color: #fef2f2;
+      padding: 8px 10px;
+      border-radius: 6px;
+      font-size: 13px;
     }
     .qits-capture-note {
       width: 100%;
@@ -212,8 +435,12 @@ import { QitsBearerFetch } from './sign-in/bearer-fetch';
     .qits-capture-dialog-actions {
       display: flex;
       justify-content: flex-end;
+      flex-wrap: wrap;
       gap: 8px;
       margin-top: 4px;
+    }
+    .qits-element-share-repick {
+      margin-right: auto;
     }
     .qits-capture-cancel,
     .qits-capture-submit {
@@ -226,60 +453,163 @@ import { QitsBearerFetch } from './sign-in/bearer-fetch';
       font-weight: 500;
       cursor: pointer;
     }
+    .qits-capture-cancel:disabled,
+    .qits-capture-submit:disabled {
+      opacity: 0.55;
+      cursor: not-allowed;
+    }
     .qits-capture-cancel {
       background: #374151;
       color: #f9fafb;
     }
-    .qits-capture-cancel:hover {
+    .qits-capture-cancel:hover:not(:disabled) {
       background: #4b5563;
     }
     .qits-capture-submit {
       background: #2563eb;
       color: #ffffff;
     }
-    .qits-capture-submit:hover {
+    .qits-capture-submit:hover:not(:disabled) {
       background: #1d4ed8;
     }
   `,
 })
 export class QitsCaptureButton {
   private readonly bearerFetch = inject(QitsBearerFetch, { optional: true });
+  private readonly elementShare = inject(QITS_ELEMENT_SHARE, { optional: true });
+  private readonly destroyRef = inject(DestroyRef);
   private readonly noteInput = viewChild<ElementRef<HTMLTextAreaElement>>('noteInput');
   private pendingSnapshot: CaptureSnapshot | undefined;
+  private destroyed = false;
 
-  protected readonly state = signal<
-    'idle' | 'picking' | 'capturing' | 'annotating' | 'busy' | 'filed' | 'error'
-  >('idle');
+  protected readonly hasElementShare = this.elementShare !== null;
+
+  protected readonly state = signal<CaptureButtonState>('idle');
   protected readonly filed = signal('');
   protected readonly note = signal('');
 
+  protected readonly pendingShareScreenshot = signal<QitsElementScreenshot | null>(null);
+  protected readonly previewUrl = signal<string | null>(null);
+  protected readonly shareTargets = signal<readonly QitsElementShareTarget[]>([]);
+  protected readonly selectedTargetId = signal('');
+  protected readonly shareNote = signal('');
+  protected readonly shareDialogError = signal('');
+  protected readonly shareSummary = signal('');
+  protected readonly shareError = signal('');
+
+  protected readonly isFlowActive = computed(() => {
+    const s = this.state();
+    return (
+      s === 'picking' ||
+      s === 'capturing' ||
+      s === 'annotating' ||
+      s === 'busy' ||
+      s === 'share-picking' ||
+      s === 'share-capturing' ||
+      s === 'share-preview' ||
+      s === 'share-sending'
+    );
+  });
+
+  protected readonly canSendShare = computed(
+    () =>
+      this.state() === 'share-preview' &&
+      this.pendingShareScreenshot() !== null &&
+      this.shareTargets().length > 0 &&
+      this.selectedTargetId().length > 0,
+  );
+
+  constructor() {
+    this.destroyRef.onDestroy(() => {
+      this.destroyed = true;
+      this.revokePreviewUrl();
+    });
+  }
+
   protected async capture(): Promise<void> {
-    if (
-      this.state() === 'busy' ||
-      this.state() === 'picking' ||
-      this.state() === 'capturing' ||
-      this.state() === 'annotating'
-    ) {
+    if (this.isFlowActive()) {
       return;
     }
     this.filed.set('');
     this.note.set('');
+    this.shareSummary.set('');
+    this.shareError.set('');
     this.pendingSnapshot = undefined;
     this.state.set('picking');
     const target = await pickElement(document);
+    if (this.destroyed) {
+      return;
+    }
     if (!target) {
-      this.state.set('idle'); // Escape / right-click cancelled the pick — no capture
+      this.state.set('idle'); // Escape / Cancel / right-click cancelled the pick — no capture
       return;
     }
     this.state.set('capturing');
     try {
       // Snapshot immediately after the picker overlay is removed, before opening the note dialog.
       this.pendingSnapshot = await prepareCaptureSnapshot(target);
+      if (this.destroyed) {
+        return;
+      }
       this.state.set('annotating');
       queueMicrotask(() => this.noteInput()?.nativeElement.focus());
     } catch {
       this.pendingSnapshot = undefined;
       this.state.set('error');
+    }
+  }
+
+  protected async shareElement(): Promise<void> {
+    if (!this.elementShare || this.isFlowActive()) {
+      return;
+    }
+    this.filed.set('');
+    this.shareSummary.set('');
+    this.shareError.set('');
+    this.clearSharePreviewState();
+    this.state.set('share-picking');
+    const target = await pickElement(document, {
+      hint: 'Tap or click an element to send to an agent',
+    });
+    if (this.destroyed) {
+      return;
+    }
+    if (!target) {
+      this.state.set('idle');
+      return;
+    }
+    this.state.set('share-capturing');
+    try {
+      const screenshot = await captureElementScreenshot(target);
+      if (this.destroyed) {
+        return;
+      }
+      if (!screenshot) {
+        this.shareError.set('Element screenshot failed — press to retry');
+        this.state.set('share-error');
+        return;
+      }
+      const targets = await this.elementShare.listTargets();
+      if (this.destroyed) {
+        return;
+      }
+      const preferred = this.elementShare.preferredTargetId?.();
+      const initialTarget =
+        preferred && targets.some((t) => t.id === preferred) ? preferred : (targets[0]?.id ?? '');
+
+      this.pendingShareScreenshot.set(screenshot);
+      this.setPreviewUrl(URL.createObjectURL(screenshot.blob));
+      this.shareTargets.set(targets);
+      this.selectedTargetId.set(initialTarget);
+      this.shareNote.set('');
+      this.shareDialogError.set('');
+      this.state.set('share-preview');
+    } catch (err) {
+      if (this.destroyed) {
+        return;
+      }
+      this.shareError.set(formatError(err, 'Element screenshot failed — press to retry'));
+      this.state.set('share-error');
     }
   }
 
@@ -294,18 +624,56 @@ export class QitsCaptureButton {
     }
   }
 
+  protected onShareTargetChange(event: Event): void {
+    this.selectedTargetId.set((event.target as HTMLSelectElement).value);
+  }
+
+  protected onShareNoteInput(event: Event): void {
+    this.shareNote.set((event.target as HTMLTextAreaElement).value);
+  }
+
+  protected onShareNoteKeydown(event: KeyboardEvent): void {
+    if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
+      event.preventDefault();
+      if (this.canSendShare()) {
+        void this.sendElementShare(event);
+      }
+    }
+  }
+
   protected onEscape(event: Event): void {
-    if (this.state() !== 'annotating') {
+    if (this.state() === 'annotating') {
+      event.preventDefault();
+      this.cancelNote();
       return;
     }
-    event.preventDefault();
-    this.cancelNote();
+    if (this.state() === 'share-preview') {
+      event.preventDefault();
+      this.cancelElementShare();
+    }
   }
 
   protected cancelNote(): void {
     this.pendingSnapshot = undefined;
     this.note.set('');
     this.state.set('idle');
+  }
+
+  protected cancelElementShare(): void {
+    if (this.state() === 'share-sending') {
+      return;
+    }
+    this.clearSharePreviewState();
+    this.state.set('idle');
+  }
+
+  protected repickElementShare(): void {
+    if (this.state() === 'share-sending') {
+      return;
+    }
+    this.clearSharePreviewState();
+    this.state.set('idle');
+    void this.shareElement();
   }
 
   protected async submitNote(event: Event): Promise<void> {
@@ -330,4 +698,64 @@ export class QitsCaptureButton {
       this.state.set('error'); // the button stays pressable — the toast says retry
     }
   }
+
+  protected async sendElementShare(event: Event): Promise<void> {
+    event.preventDefault();
+    if (!this.elementShare || !this.canSendShare()) {
+      return;
+    }
+    const screenshot = this.pendingShareScreenshot()!;
+    const targetId = this.selectedTargetId();
+    const note = this.shareNote();
+    this.shareDialogError.set('');
+    this.state.set('share-sending');
+    try {
+      const result = await this.elementShare.send({ targetId, screenshot, note });
+      if (this.destroyed) {
+        return;
+      }
+      const summary = result?.summary?.trim() || 'Sent element screenshot';
+      this.clearSharePreviewState();
+      this.shareSummary.set(summary);
+      this.state.set('share-sent');
+    } catch (err) {
+      if (this.destroyed) {
+        return;
+      }
+      this.shareDialogError.set(formatError(err, 'Failed to send screenshot'));
+      this.state.set('share-preview');
+    }
+  }
+
+  private setPreviewUrl(url: string): void {
+    this.revokePreviewUrl();
+    this.previewUrl.set(url);
+  }
+
+  private revokePreviewUrl(): void {
+    const current = this.previewUrl();
+    if (current) {
+      URL.revokeObjectURL(current);
+      this.previewUrl.set(null);
+    }
+  }
+
+  private clearSharePreviewState(): void {
+    this.revokePreviewUrl();
+    this.pendingShareScreenshot.set(null);
+    this.shareTargets.set([]);
+    this.selectedTargetId.set('');
+    this.shareNote.set('');
+    this.shareDialogError.set('');
+  }
+}
+
+function formatError(err: unknown, fallback: string): string {
+  if (err instanceof Error && err.message.trim()) {
+    return err.message.trim();
+  }
+  if (typeof err === 'string' && err.trim()) {
+    return err.trim();
+  }
+  return fallback;
 }

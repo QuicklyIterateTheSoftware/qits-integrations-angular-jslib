@@ -2,6 +2,13 @@ import { TestBed, type ComponentFixture } from '@angular/core/testing';
 import { QitsCaptureButton } from './capture-button.component';
 import { resetCaptureForTesting, setCaptureRelay } from './capture-config';
 import type { CapturePayload } from './capture-payload';
+import {
+  QITS_ELEMENT_SHARE,
+  type QitsElementShareHandler,
+  type QitsElementShareRequest,
+  type QitsElementShareResult,
+  type QitsElementShareTarget,
+} from './element-share';
 
 /**
  * The full gesture — pick an element, then freeze this very document — needs a real layout engine,
@@ -276,5 +283,367 @@ describe('QitsCaptureButton', () => {
       ).toContain('Filed qits-2');
     });
     expect((fixture.nativeElement as HTMLElement).querySelector('[role="alert"]')).toBeNull();
+  });
+
+  it('omits the second floating button when QITS_ELEMENT_SHARE is not provided', () => {
+    const root = fixture.nativeElement as HTMLElement;
+    expect(root.querySelectorAll('button.qits-capture-button')).toHaveLength(1);
+    expect(root.querySelector('button.qits-element-share-button')).toBeNull();
+  });
+});
+
+describe('QitsCaptureButton with QITS_ELEMENT_SHARE', () => {
+  let fixture: ComponentFixture<QitsCaptureButton>;
+  let hrefBefore: string;
+  let hostArea: HTMLElement;
+  let linkTarget: HTMLAnchorElement;
+  let buttonTarget: HTMLButtonElement;
+  let targets: QitsElementShareTarget[];
+  let preferredId: string | null;
+  let sendMock: ReturnType<
+    typeof vi.fn<(req: QitsElementShareRequest) => Promise<QitsElementShareResult | void>>
+  >;
+  let listTargetsMock: ReturnType<typeof vi.fn<() => Promise<readonly QitsElementShareTarget[]>>>;
+
+  beforeEach(() => {
+    hrefBefore = location.href;
+    targets = [
+      { id: 'agent-1', label: 'Alpha Agent', detail: 'AGY · qits' },
+      { id: 'agent-2', label: 'Beta Agent', detail: 'CLAUDE · qits' },
+    ];
+    preferredId = 'agent-2';
+    listTargetsMock = vi.fn(async () => targets);
+    sendMock = vi.fn(async (req: QitsElementShareRequest) => ({
+      summary: `Sent screenshot to ${targets.find((t) => t.id === req.targetId)?.label ?? req.targetId}`,
+    }));
+
+    const handler: QitsElementShareHandler = {
+      listTargets: () => listTargetsMock(),
+      preferredTargetId: () => preferredId,
+      send: (req) => sendMock(req),
+    };
+
+    hostArea = document.createElement('div');
+    hostArea.style.padding = '16px';
+    hostArea.style.background = 'rgb(15, 23, 42)';
+    linkTarget = document.createElement('a');
+    linkTarget.id = 'share-link';
+    linkTarget.href = '#should-never-navigate';
+    linkTarget.textContent = 'Interactive Link';
+    linkTarget.style.display = 'inline-block';
+    linkTarget.style.width = '140px';
+    linkTarget.style.height = '36px';
+    linkTarget.style.background = 'rgb(37, 99, 235)';
+    linkTarget.style.color = 'white';
+
+    buttonTarget = document.createElement('button');
+    buttonTarget.id = 'share-btn';
+    buttonTarget.textContent = 'Interactive Action';
+    buttonTarget.style.width = '110px';
+    buttonTarget.style.height = '32px';
+    buttonTarget.style.background = 'rgb(22, 163, 74)';
+    buttonTarget.style.color = 'white';
+
+    hostArea.append(linkTarget, buttonTarget);
+    document.body.appendChild(hostArea);
+
+    TestBed.configureTestingModule({
+      providers: [{ provide: QITS_ELEMENT_SHARE, useValue: handler }],
+    });
+    fixture = TestBed.createComponent(QitsCaptureButton);
+    fixture.detectChanges();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    fixture.destroy();
+    TestBed.resetTestingModule();
+    hostArea.remove();
+    document.querySelectorAll('[data-qits-pick-overlay]').forEach((n) => {
+      if (n.tagName.toLowerCase() !== 'qits-capture-button') {
+        n.remove();
+      }
+    });
+  });
+
+  function rootEl(): HTMLElement {
+    return fixture.nativeElement as HTMLElement;
+  }
+
+  function pressShareButton(): void {
+    rootEl().querySelector<HTMLButtonElement>('button.qits-element-share-button')!.click();
+  }
+
+  async function waitForPreviewDialog(): Promise<HTMLElement> {
+    let dialog: HTMLElement | null = null;
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      dialog = rootEl().querySelector('[role="dialog"]');
+      expect(dialog).not.toBeNull();
+    });
+    return dialog!;
+  }
+
+  function tapElement(el: HTMLElement): void {
+    const rect = el.getBoundingClientRect();
+    const x = Math.round(rect.left + rect.width / 2);
+    const y = Math.round(rect.top + rect.height / 2);
+    const mkTouch = (type: 'touchstart' | 'touchend'): Event => {
+      const ev = new Event(type, { bubbles: true, cancelable: true });
+      const touch = { clientX: x, clientY: y } as Touch;
+      Object.defineProperty(ev, 'touches', { value: type === 'touchend' ? [] : [touch] });
+      Object.defineProperty(ev, 'changedTouches', { value: [touch] });
+      return ev;
+    };
+    el.dispatchEvent(mkTouch('touchstart'));
+    el.dispatchEvent(mkTouch('touchend'));
+  }
+
+  it('renders the second button beside the camera button, never navigates or auto-submits on click, previews element-only PNG, and sends cleanly', async () => {
+    const revokeSpy = vi.spyOn(URL, 'revokeObjectURL');
+    const linkClicked = vi.fn();
+    linkTarget.addEventListener('click', linkClicked);
+
+    let releaseSend!: (res: QitsElementShareResult) => void;
+    sendMock.mockImplementationOnce(
+      () => new Promise<QitsElementShareResult>((r) => (releaseSend = r)),
+    );
+
+    expect(rootEl().querySelectorAll('button.qits-capture-button')).toHaveLength(2);
+
+    pressShareButton();
+    fixture.detectChanges();
+
+    // Both floating buttons are disabled while picking so the two flows never collide.
+    const buttons = rootEl().querySelectorAll<HTMLButtonElement>('button.qits-capture-button');
+    expect(buttons[0].disabled).toBe(true);
+    expect(buttons[1].disabled).toBe(true);
+    expect(buttons[1].classList.contains('qits-capture-picking')).toBe(true);
+
+    // Click interactive <a href> — must not navigate, invoke its handler, or auto-submit.
+    linkTarget.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
+    linkTarget.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+    expect(linkClicked).not.toHaveBeenCalled();
+    expect(location.href).toBe(hrefBefore);
+    expect(sendMock).not.toHaveBeenCalled();
+
+    const dialog = await waitForPreviewDialog();
+    expect(dialog.getAttribute('aria-modal')).toBe('true');
+    expect(dialog.hasAttribute('data-qits-pick-overlay')).toBe(true);
+    expect(sendMock).not.toHaveBeenCalled();
+
+    const img = dialog.querySelector<HTMLImageElement>('img.qits-element-share-preview-img')!;
+    expect(img).not.toBeNull();
+    expect(img.src.startsWith('blob:')).toBe(true);
+    const previewObjectUrl = img.src;
+    await img.decode();
+    expect(img.naturalWidth).toBeGreaterThan(0);
+    expect(img.naturalWidth).toBeLessThanOrEqual(280); // element-only (140px * dpr<=2), not viewport
+
+    const meta = dialog.querySelector('.qits-element-share-meta')!.textContent!;
+    expect(meta).toContain('<a>');
+    expect(meta).toContain('#share-link');
+    expect(meta).toContain('140');
+    expect(meta).toContain('36');
+
+    // Pre-selected to preferredTargetId ('agent-2').
+    const select = dialog.querySelector<HTMLSelectElement>('select.qits-element-share-select')!;
+    expect(select.value).toBe('agent-2');
+
+    const noteInput = dialog.querySelector<HTMLTextAreaElement>('textarea.qits-capture-note')!;
+    noteInput.value = 'Fix padding on this link';
+    noteInput.dispatchEvent(new Event('input', { bubbles: true }));
+    fixture.detectChanges();
+
+    const sendBtn = dialog.querySelector<HTMLButtonElement>('button.qits-element-share-send')!;
+    sendBtn.click();
+    fixture.detectChanges();
+
+    expect(sendBtn.disabled).toBe(true);
+    expect(sendBtn.textContent?.trim()).toBe('Sending…');
+    await vi.waitFor(() => expect(sendMock).toHaveBeenCalledTimes(1));
+
+    const req = sendMock.mock.calls[0][0];
+    expect(req.targetId).toBe('agent-2');
+    expect(req.note).toBe('Fix padding on this link');
+    expect(req.screenshot.mimeType).toBe('image/png');
+    expect(req.screenshot.tag).toBe('a');
+    expect(req.screenshot.selector).toBe('#share-link');
+    expect(req.screenshot.blob.type).toBe('image/png');
+    expect(req.screenshot.blob.size).toBeGreaterThan(0);
+
+    releaseSend({ summary: 'Sent screenshot to Beta Agent' });
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      expect(rootEl().querySelector('[role="dialog"]')).toBeNull();
+      expect(rootEl().querySelector('[role="status"]')?.textContent).toContain(
+        'Sent screenshot to Beta Agent',
+      );
+    });
+    expect(revokeSpy).toHaveBeenCalledWith(previewObjectUrl);
+    expect(location.href).toBe(hrefBefore);
+  });
+
+  it('shows empty-agent state and disables Send when no active running agents exist', async () => {
+    targets = [];
+    preferredId = null;
+
+    pressShareButton();
+    buttonTarget.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+    const dialog = await waitForPreviewDialog();
+
+    expect(dialog.querySelector('select.qits-element-share-select')).toBeNull();
+    expect(dialog.querySelector('.qits-element-share-empty')?.textContent).toContain(
+      'No active running agents available',
+    );
+    const sendBtn = dialog.querySelector<HTMLButtonElement>('button.qits-element-share-send')!;
+    expect(sendBtn.disabled).toBe(true);
+    expect(sendMock).not.toHaveBeenCalled();
+  });
+
+  it('supports Re-pick, revoking the old preview URL and capturing the newly picked element', async () => {
+    const revokeSpy = vi.spyOn(URL, 'revokeObjectURL');
+
+    pressShareButton();
+    linkTarget.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+    const firstDialog = await waitForPreviewDialog();
+    const firstUrl = firstDialog.querySelector<HTMLImageElement>(
+      'img.qits-element-share-preview-img',
+    )!.src;
+
+    firstDialog.querySelector<HTMLButtonElement>('button.qits-element-share-repick')!.click();
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      expect(rootEl().querySelector('[role="dialog"]')).toBeNull();
+      expect(document.querySelector('[data-qits-pick-cancel]')).not.toBeNull();
+    });
+    expect(revokeSpy).toHaveBeenCalledWith(firstUrl);
+
+    buttonTarget.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+    const secondDialog = await waitForPreviewDialog();
+    expect(secondDialog.querySelector('.qits-element-share-meta')?.textContent).toContain(
+      '#share-btn',
+    );
+    expect(sendMock).not.toHaveBeenCalled();
+  });
+
+  it('closes on Cancel and Escape without sending and revokes the preview object URL', async () => {
+    const revokeSpy = vi.spyOn(URL, 'revokeObjectURL');
+
+    pressShareButton();
+    buttonTarget.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+    const dialog1 = await waitForPreviewDialog();
+    const url1 = dialog1.querySelector<HTMLImageElement>('img.qits-element-share-preview-img')!.src;
+    dialog1.querySelector<HTMLButtonElement>('button.qits-element-share-cancel')!.click();
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      expect(rootEl().querySelector('[role="dialog"]')).toBeNull();
+    });
+    expect(revokeSpy).toHaveBeenCalledWith(url1);
+    expect(sendMock).not.toHaveBeenCalled();
+
+    pressShareButton();
+    buttonTarget.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+    const dialog2 = await waitForPreviewDialog();
+    const url2 = dialog2.querySelector<HTMLImageElement>('img.qits-element-share-preview-img')!.src;
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }));
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      expect(rootEl().querySelector('[role="dialog"]')).toBeNull();
+    });
+    expect(revokeSpy).toHaveBeenCalledWith(url2);
+    expect(sendMock).not.toHaveBeenCalled();
+  });
+
+  it('keeps dialog open with inline alert, preview, target, and note on send failure and allows retry', async () => {
+    sendMock
+      .mockRejectedValueOnce(new Error('Agent container is unreachable'))
+      .mockResolvedValueOnce({ summary: 'Sent screenshot to Alpha Agent' });
+
+    pressShareButton();
+    buttonTarget.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+    const dialog = await waitForPreviewDialog();
+
+    const noteInput = dialog.querySelector<HTMLTextAreaElement>('textarea.qits-capture-note')!;
+    noteInput.value = 'Check button border';
+    noteInput.dispatchEvent(new Event('input', { bubbles: true }));
+    fixture.detectChanges();
+
+    dialog.querySelector<HTMLButtonElement>('button.qits-element-share-send')!.click();
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      expect(dialog.querySelector('[role="alert"]')?.textContent).toContain(
+        'Agent container is unreachable',
+      );
+    });
+
+    // Preview, note, and selected target remain intact.
+    expect(
+      dialog.querySelector<HTMLImageElement>('img.qits-element-share-preview-img')?.src,
+    ).toMatch(/^blob:/);
+    expect(dialog.querySelector<HTMLTextAreaElement>('textarea.qits-capture-note')?.value).toBe(
+      'Check button border',
+    );
+    const select = dialog.querySelector<HTMLSelectElement>('select.qits-element-share-select')!;
+    expect(select.value).toBe('agent-2');
+
+    // Switch target to Alpha Agent and retry.
+    select.value = 'agent-1';
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+    fixture.detectChanges();
+    dialog.querySelector<HTMLButtonElement>('button.qits-element-share-send')!.click();
+
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      expect(rootEl().querySelector('[role="dialog"]')).toBeNull();
+      expect(rootEl().querySelector('[role="status"]')?.textContent).toContain(
+        'Sent screenshot to Alpha Agent',
+      );
+    });
+    expect(sendMock).toHaveBeenCalledTimes(2);
+    expect(sendMock.mock.calls[1][0].targetId).toBe('agent-1');
+    expect(sendMock.mock.calls[1][0].note).toBe('Check button border');
+  });
+
+  it('revokes preview object URL on component destroy', async () => {
+    const revokeSpy = vi.spyOn(URL, 'revokeObjectURL');
+
+    pressShareButton();
+    buttonTarget.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+    const dialog = await waitForPreviewDialog();
+    const previewUrl = dialog.querySelector<HTMLImageElement>(
+      'img.qits-element-share-preview-img',
+    )!.src;
+
+    fixture.destroy();
+    expect(revokeSpy).toHaveBeenCalledWith(previewUrl);
+  });
+
+  it('supports mobile touch tap flow without navigation or auto-submit', async () => {
+    const linkClicked = vi.fn();
+    linkTarget.addEventListener('click', linkClicked);
+
+    pressShareButton();
+    tapElement(linkTarget);
+
+    expect(linkClicked).not.toHaveBeenCalled();
+    expect(location.href).toBe(hrefBefore);
+    expect(sendMock).not.toHaveBeenCalled();
+
+    const dialog = await waitForPreviewDialog();
+    const img = dialog.querySelector<HTMLImageElement>('img.qits-element-share-preview-img')!;
+    expect(img.src.startsWith('blob:')).toBe(true);
+    expect(dialog.querySelector('.qits-element-share-meta')?.textContent).toContain('#share-link');
+
+    dialog.querySelector<HTMLButtonElement>('button.qits-element-share-send')!.click();
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      expect(rootEl().querySelector('[role="dialog"]')).toBeNull();
+      expect(rootEl().querySelector('[role="status"]')?.textContent).toContain(
+        'Sent screenshot to Beta Agent',
+      );
+    });
+    expect(sendMock).toHaveBeenCalledTimes(1);
+    expect(location.href).toBe(hrefBefore);
   });
 });

@@ -11,6 +11,16 @@ export type { CaptureFetch } from './lib/capture-transport';
 export { DATA_QITS_CAPTURE_REDACT, freezeDocument, freezeElement } from './lib/document-freeze';
 export type { FreezeOptions, FrozenDocument } from './lib/document-freeze';
 export { pickElement } from './lib/element-picker';
+export type { PickElementOptions } from './lib/element-picker';
+export { captureElementScreenshot } from './lib/screenshot-capture';
+export { QITS_ELEMENT_SHARE } from './lib/element-share';
+export type {
+  QitsElementScreenshot,
+  QitsElementShareHandler,
+  QitsElementShareRequest,
+  QitsElementShareResult,
+  QitsElementShareTarget,
+} from './lib/element-share';
 export { nearestAppComponent } from './lib/app-component';
 export type { CaptureScreenshot, CaptureSelection } from './lib/capture-payload';
 export { withQitsSnapshot } from './lib/with-qits-snapshot';
