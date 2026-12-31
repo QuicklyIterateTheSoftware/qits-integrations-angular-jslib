@@ -5,6 +5,7 @@ import {
   DestroyRef,
   type ElementRef,
   inject,
+  InjectionToken,
   signal,
   viewChild,
 } from '@angular/core';
@@ -17,6 +18,17 @@ import {
 } from './element-share';
 import { captureElementScreenshot } from './screenshot-capture';
 import { QitsBearerFetch } from './sign-in/bearer-fetch';
+
+export const CAPTURE_TOAST_AUTO_DISMISS_MS = 5_000;
+
+export const CAPTURE_TOAST_TIMEOUT_MS = new InjectionToken<number>('CAPTURE_TOAST_TIMEOUT_MS', {
+  factory: () => CAPTURE_TOAST_AUTO_DISMISS_MS,
+});
+
+interface CaptureToast {
+  readonly message: string;
+  readonly kind: 'success' | 'error';
+}
 
 type CaptureButtonState =
   | 'idle'
@@ -204,17 +216,23 @@ type CaptureButtonState =
         </form>
       </div>
     }
-    @if (state() === 'error') {
-      <div class="qits-capture-toast" role="alert">Capture failed — press to retry</div>
-    }
-    @if (state() === 'filed') {
-      <div class="qits-capture-toast qits-capture-filed" role="status">Filed {{ filed() }}</div>
-    }
-    @if (state() === 'share-error') {
-      <div class="qits-capture-toast" role="alert">{{ shareError() }}</div>
-    }
-    @if (state() === 'share-sent') {
-      <div class="qits-capture-toast qits-capture-filed" role="status">{{ shareSummary() }}</div>
+    @if (toast(); as currentToast) {
+      <div
+        class="qits-capture-toast"
+        [class.qits-capture-filed]="currentToast.kind === 'success'"
+        [attr.role]="currentToast.kind === 'success' ? 'status' : 'alert'"
+      >
+        <span class="qits-capture-toast-message">{{ currentToast.message }}</span>
+        <button
+          type="button"
+          class="qits-capture-toast-close"
+          aria-label="Dismiss notification"
+          title="Dismiss"
+          (click)="dismissToast()"
+        >
+          &times;
+        </button>
+      </div>
     }
     <button
       type="button"
@@ -316,17 +334,55 @@ type CaptureButtonState =
     }
     .qits-capture-toast {
       order: 1;
+      display: flex;
+      align-items: flex-start;
+      gap: 8px;
       background: #7f1d1d;
       color: #fef2f2;
-      padding: 6px 10px;
+      padding: 6px 6px 6px 10px;
       border-radius: 6px;
       font-size: 13px;
-      max-width: 260px;
+      line-height: 1.35;
+      max-width: 280px;
       box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
     }
     .qits-capture-toast.qits-capture-filed {
       background: #14532d;
       color: #f0fdf4;
+    }
+    .qits-capture-toast-message {
+      flex: 1 1 auto;
+      min-width: 0;
+      padding-top: 1px;
+    }
+    .qits-capture-toast-close {
+      flex: 0 0 auto;
+      align-self: flex-start;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 20px;
+      height: 20px;
+      padding: 0;
+      margin: -2px -2px 0 0;
+      border: none;
+      border-radius: 4px;
+      background: transparent;
+      color: inherit;
+      font:
+        16px/1 system-ui,
+        sans-serif;
+      opacity: 0.85;
+      cursor: pointer;
+    }
+    .qits-capture-toast-close:hover {
+      opacity: 1;
+      background: rgba(255, 255, 255, 0.16);
+    }
+    .qits-capture-toast-close:focus-visible {
+      opacity: 1;
+      outline: 2px solid currentColor;
+      outline-offset: 1px;
     }
     .qits-capture-backdrop {
       position: fixed;
@@ -544,9 +600,11 @@ type CaptureButtonState =
 export class QitsCaptureButton {
   private readonly bearerFetch = inject(QitsBearerFetch, { optional: true });
   private readonly elementShare = inject(QITS_ELEMENT_SHARE, { optional: true });
+  private readonly toastAutoDismissMs = inject(CAPTURE_TOAST_TIMEOUT_MS);
   private readonly destroyRef = inject(DestroyRef);
   private readonly noteInput = viewChild<ElementRef<HTMLTextAreaElement>>('noteInput');
   private pendingSnapshot: CaptureSnapshot | undefined;
+  private toastTimer: ReturnType<typeof setTimeout> | null = null;
   private clearedInDialog = false;
   private destroyed = false;
 
@@ -568,6 +626,21 @@ export class QitsCaptureButton {
   protected readonly shareDialogError = signal('');
   protected readonly shareSummary = signal('');
   protected readonly shareError = signal('');
+
+  protected readonly toast = computed<CaptureToast | null>(() => {
+    switch (this.state()) {
+      case 'filed':
+        return { message: `Filed ${this.filed()}`, kind: 'success' };
+      case 'share-sent':
+        return { message: this.shareSummary(), kind: 'success' };
+      case 'error':
+        return { message: 'Capture failed — press to retry', kind: 'error' };
+      case 'share-error':
+        return { message: this.shareError(), kind: 'error' };
+      default:
+        return null;
+    }
+  });
 
   protected readonly savedTargetLabel = computed(() => {
     const savedId = this.persistedTargetId();
@@ -606,14 +679,33 @@ export class QitsCaptureButton {
   constructor() {
     this.destroyRef.onDestroy(() => {
       this.destroyed = true;
+      this.clearToastTimer();
       this.revokePreviewUrl();
     });
+  }
+
+  protected dismissToast(): void {
+    this.clearToastTimer();
+    const current = this.state();
+    if (
+      current !== 'filed' &&
+      current !== 'error' &&
+      current !== 'share-sent' &&
+      current !== 'share-error'
+    ) {
+      return;
+    }
+    this.filed.set('');
+    this.shareSummary.set('');
+    this.shareError.set('');
+    this.state.set('idle');
   }
 
   protected async capture(): Promise<void> {
     if (this.isFlowActive()) {
       return;
     }
+    this.clearToastTimer();
     this.filed.set('');
     this.note.set('');
     this.shareSummary.set('');
@@ -638,7 +730,11 @@ export class QitsCaptureButton {
       this.state.set('annotating');
       queueMicrotask(() => this.noteInput()?.nativeElement.focus());
     } catch {
+      if (this.destroyed) {
+        return;
+      }
       this.pendingSnapshot = undefined;
+      this.clearToastTimer();
       this.state.set('error');
     }
   }
@@ -647,6 +743,7 @@ export class QitsCaptureButton {
     if (!this.elementShare || this.isFlowActive()) {
       return;
     }
+    this.clearToastTimer();
     this.filed.set('');
     this.shareSummary.set('');
     this.shareError.set('');
@@ -669,6 +766,7 @@ export class QitsCaptureButton {
         return;
       }
       if (!screenshot) {
+        this.clearToastTimer();
         this.shareError.set('Element screenshot failed — press to retry');
         this.state.set('share-error');
         return;
@@ -704,6 +802,7 @@ export class QitsCaptureButton {
       if (this.destroyed) {
         return;
       }
+      this.clearToastTimer();
       this.shareError.set(formatError(err, 'Element screenshot failed — press to retry'));
       this.state.set('share-error');
     }
@@ -814,9 +913,17 @@ export class QitsCaptureButton {
         note,
         this.bearerFetch ? (u, i) => this.bearerFetch!.fetch(u, i) : undefined,
       );
+      if (this.destroyed) {
+        return;
+      }
       this.filed.set(result.qualifiedId);
       this.state.set('filed'); // the button stays pressable — a new capture clears the toast
+      this.scheduleToastAutoDismiss();
     } catch {
+      if (this.destroyed) {
+        return;
+      }
+      this.clearToastTimer();
       this.state.set('error'); // the button stays pressable — the toast says retry
     }
   }
@@ -843,12 +950,37 @@ export class QitsCaptureButton {
       this.clearSharePreviewState();
       this.shareSummary.set(summary);
       this.state.set('share-sent');
+      this.scheduleToastAutoDismiss();
     } catch (err) {
       if (this.destroyed) {
         return;
       }
       this.shareDialogError.set(formatError(err, 'Failed to send screenshot'));
       this.state.set('share-preview');
+    }
+  }
+
+  private scheduleToastAutoDismiss(): void {
+    this.clearToastTimer();
+    if (this.destroyed || this.toastAutoDismissMs <= 0) {
+      return;
+    }
+    this.toastTimer = setTimeout(() => {
+      this.toastTimer = null;
+      if (this.destroyed) {
+        return;
+      }
+      const current = this.state();
+      if (current === 'filed' || current === 'share-sent') {
+        this.dismissToast();
+      }
+    }, this.toastAutoDismissMs);
+  }
+
+  private clearToastTimer(): void {
+    if (this.toastTimer !== null) {
+      clearTimeout(this.toastTimer);
+      this.toastTimer = null;
     }
   }
 

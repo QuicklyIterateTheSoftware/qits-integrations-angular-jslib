@@ -1,5 +1,5 @@
 import { TestBed, type ComponentFixture } from '@angular/core/testing';
-import { QitsCaptureButton } from './capture-button.component';
+import { CAPTURE_TOAST_TIMEOUT_MS, QitsCaptureButton } from './capture-button.component';
 import { resetCaptureForTesting, setCaptureRelay } from './capture-config';
 import type { CapturePayload } from './capture-payload';
 import {
@@ -1017,5 +1017,308 @@ describe('QitsCaptureButton semi-persistent target routing', () => {
     });
     expect(sendMock).toHaveBeenCalledTimes(2);
     expect(sendMock.mock.calls[1][0].targetId).toBe('agent-3');
+  });
+});
+
+describe('QitsCaptureButton toast auto-dismiss and close button', () => {
+  const SHORT_TIMEOUT_MS = 150;
+  let fixture: ComponentFixture<QitsCaptureButton>;
+  let originalFetch: typeof fetch;
+  let hostArea: HTMLElement;
+  let targetEl: HTMLButtonElement;
+  let listTargetsMock: ReturnType<typeof vi.fn<() => Promise<readonly QitsElementShareTarget[]>>>;
+  let sendMock: ReturnType<
+    typeof vi.fn<(req: QitsElementShareRequest) => Promise<QitsElementShareResult | void>>
+  >;
+
+  beforeEach(() => {
+    originalFetch = window.fetch;
+    setCaptureRelay(RELAY);
+
+    const targets: QitsElementShareTarget[] = [
+      { id: 'agent-1', label: 'Alpha Agent', detail: 'AGY · qits' },
+    ];
+    listTargetsMock = vi.fn(async () => targets);
+    sendMock = vi.fn(async () => ({
+      summary: 'Sent screenshot to Alpha Agent — ready for review in workspace',
+    }));
+
+    const handler: QitsElementShareHandler = {
+      listTargets: () => listTargetsMock(),
+      preferredTargetId: () => 'agent-1',
+      send: (req) => sendMock(req),
+    };
+
+    hostArea = document.createElement('app-toast-host');
+    targetEl = document.createElement('button');
+    targetEl.id = 'toast-target';
+    targetEl.textContent = 'Toast Target';
+    targetEl.style.width = '120px';
+    targetEl.style.height = '36px';
+    hostArea.appendChild(targetEl);
+    document.body.appendChild(hostArea);
+
+    TestBed.configureTestingModule({
+      providers: [
+        { provide: QITS_ELEMENT_SHARE, useValue: handler },
+        { provide: CAPTURE_TOAST_TIMEOUT_MS, useValue: SHORT_TIMEOUT_MS },
+      ],
+    });
+    fixture = TestBed.createComponent(QitsCaptureButton);
+    fixture.detectChanges();
+  });
+
+  afterEach(() => {
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }));
+    vi.restoreAllMocks();
+    fixture.destroy();
+    TestBed.resetTestingModule();
+    window.fetch = originalFetch;
+    resetCaptureForTesting();
+    hostArea.remove();
+    document.querySelectorAll('[data-qits-pick-overlay]').forEach((n) => {
+      if (n.tagName.toLowerCase() !== 'qits-capture-button') {
+        n.remove();
+      }
+    });
+  });
+
+  function rootEl(): HTMLElement {
+    return fixture.nativeElement as HTMLElement;
+  }
+
+  function stubFetch(response: Partial<Response>): ReturnType<typeof vi.fn> {
+    const mock = vi.fn().mockReturnValue(Promise.resolve(response));
+    window.fetch = mock as unknown as typeof fetch;
+    return mock;
+  }
+
+  async function runCaptureToToast(response: Partial<Response>): Promise<HTMLElement> {
+    stubFetch(response);
+    rootEl().querySelector<HTMLButtonElement>('button.qits-capture-button')!.click();
+    fixture.detectChanges();
+    targetEl.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      expect(rootEl().querySelector('[role="dialog"]')).not.toBeNull();
+    });
+    rootEl().querySelector<HTMLButtonElement>('button.qits-capture-submit')!.click();
+    let toast: HTMLElement | null = null;
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      toast = rootEl().querySelector('.qits-capture-toast');
+      expect(toast).not.toBeNull();
+    });
+    return toast!;
+  }
+
+  async function runShareToToast(): Promise<HTMLElement> {
+    rootEl().querySelector<HTMLButtonElement>('button.qits-element-share-button')!.click();
+    fixture.detectChanges();
+    targetEl.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      expect(rootEl().querySelector('[role="dialog"]')).not.toBeNull();
+    });
+    rootEl().querySelector<HTMLButtonElement>('button.qits-element-share-send')!.click();
+    let toast: HTMLElement | null = null;
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      toast = rootEl().querySelector('.qits-capture-toast');
+      expect(toast).not.toBeNull();
+    });
+    return toast!;
+  }
+
+  async function runShareErrorToToast(message: string): Promise<HTMLElement> {
+    listTargetsMock.mockRejectedValueOnce(new Error(message));
+    rootEl().querySelector<HTMLButtonElement>('button.qits-element-share-button')!.click();
+    fixture.detectChanges();
+    targetEl.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+    let toast: HTMLElement | null = null;
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      toast = rootEl().querySelector('.qits-capture-toast');
+      expect(toast).not.toBeNull();
+    });
+    return toast!;
+  }
+
+  function expectCloseButtonAtTopRight(toast: HTMLElement): HTMLButtonElement {
+    const closeBtn = toast.querySelector<HTMLButtonElement>('button.qits-capture-toast-close')!;
+    const msgEl = toast.querySelector<HTMLElement>('.qits-capture-toast-message')!;
+    expect(closeBtn).not.toBeNull();
+    expect(closeBtn.getAttribute('aria-label')).toBe('Dismiss notification');
+    expect(closeBtn.classList.contains('qits-capture-button')).toBe(false);
+    expect(rootEl().querySelectorAll('button.qits-capture-button')).toHaveLength(2);
+
+    const toastRect = toast.getBoundingClientRect();
+    const msgRect = msgEl.getBoundingClientRect();
+    const closeRect = closeBtn.getBoundingClientRect();
+    expect(closeRect.width).toBeGreaterThan(0);
+    expect(closeRect.height).toBeGreaterThan(0);
+    // Pinned near the top-right corner of the toast and cleanly to the right of the message.
+    expect(closeRect.top).toBeGreaterThanOrEqual(toastRect.top - 1);
+    expect(closeRect.top - toastRect.top).toBeLessThanOrEqual(12);
+    expect(closeRect.right).toBeLessThanOrEqual(toastRect.right + 1);
+    expect(toastRect.right - closeRect.right).toBeLessThanOrEqual(12);
+    expect(closeRect.left).toBeGreaterThanOrEqual(msgRect.right - 1);
+    return closeBtn;
+  }
+
+  it('renders top-right X close button and dismisses filed, error, share-sent, and share-error toasts immediately', async () => {
+    // Use a long timeout so manual clicks are deterministic.
+    fixture.destroy();
+    TestBed.resetTestingModule();
+    TestBed.configureTestingModule({
+      providers: [
+        {
+          provide: QITS_ELEMENT_SHARE,
+          useValue: {
+            listTargets: () => listTargetsMock(),
+            preferredTargetId: () => 'agent-1',
+            send: (req) => sendMock(req),
+          } satisfies QitsElementShareHandler,
+        },
+        { provide: CAPTURE_TOAST_TIMEOUT_MS, useValue: 60_000 },
+      ],
+    });
+    fixture = TestBed.createComponent(QitsCaptureButton);
+    fixture.detectChanges();
+
+    // 1. filed toast
+    const filedToast = await runCaptureToToast({
+      status: 201,
+      json: () => Promise.resolve({ work: { qualifiedId: 'qits-901' } }),
+    });
+    expect(filedToast.getAttribute('role')).toBe('status');
+    expectCloseButtonAtTopRight(filedToast).click();
+    fixture.detectChanges();
+    expect(rootEl().querySelector('.qits-capture-toast')).toBeNull();
+
+    // 2. error toast
+    const errorToast = await runCaptureToToast({ status: 500 });
+    expect(errorToast.getAttribute('role')).toBe('alert');
+    expectCloseButtonAtTopRight(errorToast).click();
+    fixture.detectChanges();
+    expect(rootEl().querySelector('.qits-capture-toast')).toBeNull();
+
+    // 3. share-sent toast (multi-line text verifies top-right alignment)
+    const shareSentToast = await runShareToToast();
+    expect(shareSentToast.getAttribute('role')).toBe('status');
+    expectCloseButtonAtTopRight(shareSentToast).click();
+    fixture.detectChanges();
+    expect(rootEl().querySelector('.qits-capture-toast')).toBeNull();
+
+    // 4. share-error toast
+    const shareErrorToast = await runShareErrorToToast(
+      'Unable to reach agent service right now — please retry shortly',
+    );
+    expect(shareErrorToast.getAttribute('role')).toBe('alert');
+    expectCloseButtonAtTopRight(shareErrorToast).click();
+    fixture.detectChanges();
+    expect(rootEl().querySelector('.qits-capture-toast')).toBeNull();
+  });
+
+  it('auto-dismisses filed and share-sent toasts in Chromium while keeping error and share-error until X is clicked', async () => {
+    // filed auto-dismisses
+    const filedToast = await runCaptureToToast({
+      status: 201,
+      json: () => Promise.resolve({ work: { qualifiedId: 'qits-902' } }),
+    });
+    expect(filedToast.textContent).toContain('Filed qits-902');
+    await vi.waitFor(
+      () => {
+        fixture.detectChanges();
+        expect(rootEl().querySelector('.qits-capture-toast')).toBeNull();
+      },
+      { timeout: 1_500 },
+    );
+
+    // share-sent auto-dismisses
+    const shareSentToast = await runShareToToast();
+    expect(shareSentToast.textContent).toContain('Sent screenshot to Alpha Agent');
+    await vi.waitFor(
+      () => {
+        fixture.detectChanges();
+        expect(rootEl().querySelector('.qits-capture-toast')).toBeNull();
+      },
+      { timeout: 1_500 },
+    );
+
+    // capture error stays visible past the timeout until X is clicked
+    await runCaptureToToast({ status: 500 });
+    await new Promise((r) => setTimeout(r, SHORT_TIMEOUT_MS + 150));
+    fixture.detectChanges();
+    expect(rootEl().querySelector('.qits-capture-toast[role="alert"]')).not.toBeNull();
+    rootEl().querySelector<HTMLButtonElement>('button.qits-capture-toast-close')!.click();
+    fixture.detectChanges();
+    expect(rootEl().querySelector('.qits-capture-toast')).toBeNull();
+
+    // share-error stays visible past the timeout until X is clicked
+    await runShareErrorToToast('Agent list failed');
+    await new Promise((r) => setTimeout(r, SHORT_TIMEOUT_MS + 150));
+    fixture.detectChanges();
+    expect(rootEl().querySelector('.qits-capture-toast[role="alert"]')).not.toBeNull();
+    rootEl().querySelector<HTMLButtonElement>('button.qits-capture-toast-close')!.click();
+    fixture.detectChanges();
+    expect(rootEl().querySelector('.qits-capture-toast')).toBeNull();
+  });
+
+  it('cancels the pending toast timer when starting a new capture or share flow', async () => {
+    await runCaptureToToast({
+      status: 201,
+      json: () => Promise.resolve({ work: { qualifiedId: 'qits-903' } }),
+    });
+    rootEl().querySelector<HTMLButtonElement>('button.qits-capture-button')!.click();
+    fixture.detectChanges();
+    expect(rootEl().querySelector('.qits-capture-toast')).toBeNull();
+
+    await new Promise((r) => setTimeout(r, SHORT_TIMEOUT_MS + 150));
+    fixture.detectChanges();
+    expect(
+      rootEl()
+        .querySelector<HTMLButtonElement>('button.qits-capture-button')!
+        .classList.contains('qits-capture-picking'),
+    ).toBe(true);
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }));
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      expect(
+        rootEl()
+          .querySelector<HTMLButtonElement>('button.qits-capture-button')!
+          .classList.contains('qits-capture-picking'),
+      ).toBe(false);
+    });
+
+    await runShareToToast();
+    rootEl().querySelector<HTMLButtonElement>('button.qits-element-share-button')!.click();
+    fixture.detectChanges();
+    expect(rootEl().querySelector('.qits-capture-toast')).toBeNull();
+
+    await new Promise((r) => setTimeout(r, SHORT_TIMEOUT_MS + 150));
+    fixture.detectChanges();
+    expect(
+      rootEl()
+        .querySelector<HTMLButtonElement>('button.qits-element-share-button')!
+        .classList.contains('qits-capture-picking'),
+    ).toBe(true);
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }));
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      expect(
+        rootEl()
+          .querySelector<HTMLButtonElement>('button.qits-element-share-button')!
+          .classList.contains('qits-capture-picking'),
+      ).toBe(false);
+    });
+  });
+
+  it('clears the pending toast timer cleanly on fixture destroy', async () => {
+    const clearSpy = vi.spyOn(window, 'clearTimeout');
+    await runShareToToast();
+    fixture.destroy();
+    expect(clearSpy).toHaveBeenCalled();
+    await new Promise((r) => setTimeout(r, SHORT_TIMEOUT_MS + 100));
   });
 });
