@@ -1,5 +1,5 @@
 import type { CaptureScreenshot } from './capture-payload';
-import { freezeDocument, freezeElementClone } from './document-freeze';
+import { DATA_QITS_CAPTURE_REDACT, freezeDocument } from './document-freeze';
 import { selectorFor } from './element-selector';
 import type { QitsElementScreenshot } from './element-share';
 
@@ -7,6 +7,88 @@ const SVG_NS = 'http://www.w3.org/2000/svg';
 const XHTML_NS = 'http://www.w3.org/1999/xhtml';
 const PNG_DATA_URL_PREFIX = 'data:image/png;base64,';
 const MAX_ELEMENT_EDGE_PX = 4096;
+const CSS_IMPORT_RULE = 3;
+
+const REDACT_SELECTOR = `[${DATA_QITS_CAPTURE_REDACT}]`;
+const REDACTED_PLACEHOLDER = '[redacted]';
+const ATTR_TARGET = 'data-qits-el-target';
+const ATTR_HIDDEN = 'data-qits-el-hidden';
+const ATTR_COLLAPSED = 'data-qits-el-collapsed';
+const ATTR_UNCONTAIN = 'data-qits-el-uncontain';
+
+const DROPPED_LINK_RELS = new Set(['stylesheet', 'preload', 'modulepreload', 'prefetch']);
+const TABLE_INTERNAL_TAGS = new Set([
+  'tr',
+  'td',
+  'th',
+  'thead',
+  'tbody',
+  'tfoot',
+  'colgroup',
+  'col',
+]);
+const REDACTED_REPLACED_TAGS = new Set([
+  'canvas',
+  'img',
+  'svg',
+  'video',
+  'audio',
+  'iframe',
+  'object',
+  'embed',
+]);
+const REDACT_BOX_PROPS = [
+  'display',
+  'box-sizing',
+  'width',
+  'height',
+  'min-width',
+  'min-height',
+  'max-width',
+  'max-height',
+  'margin-top',
+  'margin-right',
+  'margin-bottom',
+  'margin-left',
+  'padding-top',
+  'padding-right',
+  'padding-bottom',
+  'padding-left',
+  'border-top-width',
+  'border-top-style',
+  'border-top-color',
+  'border-right-width',
+  'border-right-style',
+  'border-right-color',
+  'border-bottom-width',
+  'border-bottom-style',
+  'border-bottom-color',
+  'border-left-width',
+  'border-left-style',
+  'border-left-color',
+  'border-radius',
+  'background-color',
+  'color',
+  'font-family',
+  'font-size',
+  'font-weight',
+  'line-height',
+  'text-align',
+  'position',
+  'top',
+  'right',
+  'bottom',
+  'left',
+  'flex-grow',
+  'flex-shrink',
+  'flex-basis',
+  'align-self',
+  'justify-self',
+  'grid-column',
+  'grid-row',
+  'vertical-align',
+  'overflow',
+] as const;
 
 /**
  * Captures a PNG screenshot of the visible viewport using a zero-dependency SVG `<foreignObject>`
@@ -39,6 +121,9 @@ export async function captureScreenshot(
     const root = parsed.documentElement;
     const svg = doc.implementation.createDocument(SVG_NS, 'svg').documentElement;
     for (const { name, value } of Array.from(doc.documentElement.attributes)) {
+      if (name === 'xmlns') {
+        continue;
+      }
       try {
         svg.setAttribute(name, value);
       } catch {
@@ -101,11 +186,11 @@ export async function captureScreenshot(
 }
 
 /**
- * Captures an element-only PNG screenshot (never the whole viewport) by style-freezing `element`'s
- * subtree directly (preserving `<tr>`/`<td>`/`<th>` roots and strictly honoring
- * `data-qits-capture-redact` on both descendants and ancestors), rendering it inside a sized SVG
- * `<foreignObject>`, and rasterizing onto a `<canvas>` over the nearest non-transparent ancestor
- * background color.
+ * Captures an element-only PNG screenshot (never the whole viewport) by cloning the full document
+ * with its active stylesheets and root theme attributes, isolating visibility strictly to `element`
+ * (while honoring `data-qits-capture-redact`, `position: sticky`, scrolled containers, tables, and
+ * inline SVGs without mutating the live DOM), and cropping the `<foreignObject>` render strictly to
+ * `element`'s bounds over its nearest non-transparent ancestor backdrop.
  *
  * Best-effort: returns `undefined` when the element has zero size or rendering/canvas export fails.
  */
@@ -113,55 +198,123 @@ export async function captureElementScreenshot(
   element: Element,
   options?: { maxBytes?: number },
 ): Promise<QitsElementScreenshot | undefined> {
+  void options;
   const doc = element.ownerDocument;
   const view = doc?.defaultView;
-  if (!view || !doc.body) {
+  if (!view || !doc.body || !doc.documentElement) {
     return undefined;
   }
   const rect = element.getBoundingClientRect();
+  if (
+    !Number.isFinite(rect.width) ||
+    !Number.isFinite(rect.height) ||
+    !Number.isFinite(rect.left) ||
+    !Number.isFinite(rect.top)
+  ) {
+    return undefined;
+  }
   const rawWidth = Math.ceil(rect.width);
   const rawHeight = Math.ceil(rect.height);
-  if (
-    !Number.isFinite(rawWidth) ||
-    !Number.isFinite(rawHeight) ||
-    rawWidth <= 0 ||
-    rawHeight <= 0
-  ) {
+  if (rawWidth <= 0 || rawHeight <= 0) {
     return undefined;
   }
   const cssWidth = Math.min(rawWidth, MAX_ELEMENT_EDGE_PX);
   const cssHeight = Math.min(rawHeight, MAX_ELEMENT_EDGE_PX);
+  const vw = Math.max(1, Math.round(view.innerWidth));
+  const vh = Math.max(1, Math.round(view.innerHeight));
+  const svgW = Math.max(vw, cssWidth);
+  const svgH = Math.max(vh, cssHeight);
 
   try {
-    const frozen = freezeElementClone(element, options);
-    if (!frozen) {
+    const svgDoc = doc.implementation.createDocument(SVG_NS, 'svg');
+    const svg = svgDoc.documentElement;
+    for (const { name, value } of Array.from(doc.documentElement.attributes)) {
+      if (name === 'xmlns') {
+        continue;
+      }
+      try {
+        svg.setAttribute(name, value);
+      } catch {
+        // Skip attributes invalid in XML/SVG context.
+      }
+    }
+    svg.setAttribute('width', `${svgW}`);
+    svg.setAttribute('height', `${svgH}`);
+
+    const chain: Element[] = [];
+    const chainStyles: CSSStyleDeclaration[] = [];
+    for (let cur: Element | null = element; cur; cur = cur.parentElement) {
+      chain.push(cur);
+      chainStyles.push(view.getComputedStyle(cur));
+    }
+    const targetAncestors = new Set<Element>(chain.slice(1));
+    const targetRedacted = element.closest(REDACT_SELECTOR) !== null;
+
+    const clonedByOrig = new Map<Element, Element>();
+    const clonedHtml = cloneElementTree(doc.documentElement, {
+      doc,
+      view,
+      svgDoc,
+      target: element,
+      targetAncestors,
+      targetRedacted,
+      clonedByOrig,
+      insideTarget: false,
+    });
+    if (!clonedHtml || !clonedByOrig.has(element)) {
       return undefined;
     }
 
-    const svgDoc = doc.implementation.createDocument(SVG_NS, 'svg');
-    const svg = svgDoc.documentElement;
-    svg.setAttribute('width', `${cssWidth}`);
-    svg.setAttribute('height', `${cssHeight}`);
+    const { cropX, cropY, hasUncontain } = applyScrollAndStickyAdjustments({
+      doc,
+      view,
+      rect,
+      chain,
+      chainStyles,
+      clonedByOrig,
+      clonedHtml,
+      vw,
+      cssWidth,
+    });
+
+    let drawSrcX = cropX;
+    let drawSrcY = cropY;
+    const fitsInSvg =
+      cropX >= 0 && cropY >= 0 && cropX + cssWidth <= svgW && cropY + cssHeight <= svgH;
+    if (!fitsInSvg) {
+      clonedHtml.removeAttribute(ATTR_UNCONTAIN);
+      appendInlineStyle(
+        clonedHtml,
+        `transform: translate(${-cropX}px, ${-cropY}px) !important; transform-origin: 0 0 !important;`,
+      );
+      drawSrcX = 0;
+      drawSrcY = 0;
+    }
+
+    let head = Array.from(clonedHtml.children).find((c) => c.localName.toLowerCase() === 'head');
+    if (!head) {
+      head = svgDoc.createElementNS(XHTML_NS, 'head');
+      clonedHtml.insertBefore(head, clonedHtml.firstChild);
+    }
+
+    const pageCss = collectDocumentCss(doc);
+    if (pageCss) {
+      const pageStyle = svgDoc.createElementNS(XHTML_NS, 'style');
+      pageStyle.textContent = pageCss;
+      head.appendChild(pageStyle);
+    }
+
+    const isolationStyle = svgDoc.createElementNS(XHTML_NS, 'style');
+    isolationStyle.textContent = buildIsolationCss(
+      element === doc.documentElement || element === doc.body,
+      hasUncontain,
+    );
+    head.appendChild(isolationStyle);
 
     const holder = svg.appendChild(svgDoc.createElementNS(SVG_NS, 'foreignObject'));
-    holder.setAttribute('width', `${cssWidth}`);
-    holder.setAttribute('height', `${cssHeight}`);
-
-    const wrapper = svgDoc.createElementNS(XHTML_NS, 'div');
-    wrapper.setAttribute(
-      'style',
-      `margin: 0; padding: 0; width: ${cssWidth}px; height: ${cssHeight}px; overflow: hidden; box-sizing: border-box;`,
-    );
-
-    const imported = svgDoc.importNode(frozen.element, true) as Element;
-    const existingStyle = imported.getAttribute('style') ?? '';
-    const sep = existingStyle && !existingStyle.trimEnd().endsWith(';') ? '; ' : '';
-    imported.setAttribute(
-      'style',
-      `${existingStyle}${sep}margin: 0; position: static; top: auto; right: auto; bottom: auto; left: auto; inset: auto; float: none; transform: none; translate: none; rotate: none; scale: none; width: ${cssWidth}px; height: ${cssHeight}px; box-sizing: border-box;`,
-    );
-    wrapper.appendChild(imported);
-    holder.appendChild(wrapper);
+    holder.setAttribute('width', '100%');
+    holder.setAttribute('height', '100%');
+    holder.appendChild(clonedHtml);
 
     const serialized = new XMLSerializer().serializeToString(svg);
     const image = doc.createElement('img');
@@ -183,7 +336,7 @@ export async function captureElementScreenshot(
       ctx.fillStyle = bg;
       ctx.fillRect(0, 0, cssWidth, cssHeight);
     }
-    ctx.drawImage(image, 0, 0, cssWidth, cssHeight);
+    ctx.drawImage(image, drawSrcX, drawSrcY, cssWidth, cssHeight, 0, 0, cssWidth, cssHeight);
 
     const dataUrl = canvas.toDataURL('image/png');
     if (!dataUrl.startsWith(PNG_DATA_URL_PREFIX)) {
@@ -209,20 +362,628 @@ export async function captureElementScreenshot(
   }
 }
 
+interface CloneTreeContext {
+  doc: Document;
+  view: Window;
+  svgDoc: XMLDocument;
+  target: Element;
+  targetAncestors: ReadonlySet<Element>;
+  targetRedacted: boolean;
+  clonedByOrig: Map<Element, Element>;
+  insideTarget: boolean;
+}
+
+function cloneElementTree(orig: Element, ctx: CloneTreeContext): Element | null {
+  const isTarget = orig === ctx.target;
+  const isAncestor = ctx.targetAncestors.has(orig);
+  if (!isTarget && !isAncestor && shouldDropElement(orig)) {
+    return null;
+  }
+
+  const isRedacted = isTarget ? ctx.targetRedacted : orig.hasAttribute(DATA_QITS_CAPTURE_REDACT);
+  if (isRedacted && !isAncestor) {
+    const redactedClone = createRedactedClone(orig, ctx.svgDoc, ctx.view);
+    if (isTarget) {
+      redactedClone.setAttribute(ATTR_TARGET, '');
+      ctx.clonedByOrig.set(orig, redactedClone);
+    }
+    return redactedClone;
+  }
+
+  const tag = orig.localName.toLowerCase();
+  const inTargetSubtree = ctx.insideTarget || isTarget;
+
+  if (inTargetSubtree && tag === 'canvas') {
+    const imgClone = snapshotCanvasElement(orig as HTMLCanvasElement, ctx.svgDoc);
+    if (imgClone) {
+      if (isTarget) {
+        imgClone.setAttribute(ATTR_TARGET, '');
+        ctx.clonedByOrig.set(orig, imgClone);
+      } else if (ctx.insideTarget) {
+        markDescendantVisibility(orig, imgClone, ctx.view);
+      }
+      return imgClone;
+    }
+  }
+
+  const clone = ctx.svgDoc.createElementNS(orig.namespaceURI || XHTML_NS, orig.localName);
+  if (isRedacted) {
+    // Redacted ancestor of `target`: keep layout-bearing attributes so `target` stays in its exact
+    // box, while stripping sensitive attributes; `target` itself is redacted when reached.
+    copySafeAncestorAttributes(orig, clone);
+  } else {
+    copyAttributes(orig, clone);
+  }
+
+  if (isTarget) {
+    clone.setAttribute(ATTR_TARGET, '');
+  }
+  if (isTarget || isAncestor) {
+    ctx.clonedByOrig.set(orig, clone);
+  }
+  if (ctx.insideTarget) {
+    markDescendantVisibility(orig, clone, ctx.view);
+  }
+
+  if (inTargetSubtree) {
+    if (tag === 'textarea') {
+      clone.textContent = sanitizeXmlText((orig as HTMLTextAreaElement).value);
+      return clone;
+    }
+    reflectLiveElementState(orig, clone, ctx.doc);
+    if (tag === 'canvas') {
+      return clone;
+    }
+  }
+
+  const childCtx: CloneTreeContext = inTargetSubtree ? { ...ctx, insideTarget: true } : ctx;
+
+  for (let child = orig.firstChild; child; child = child.nextSibling) {
+    if (child.nodeType === 1) {
+      const childEl = child as Element;
+      if (isRedacted && childEl !== ctx.target && !ctx.targetAncestors.has(childEl)) {
+        // Non-target sibling inside a redacted ancestor: preserve box dimensions without secrets.
+        clone.appendChild(createRedactedClone(childEl, ctx.svgDoc, ctx.view));
+      } else {
+        const clonedChild = cloneElementTree(childEl, childCtx);
+        if (clonedChild) {
+          clone.appendChild(clonedChild);
+        }
+      }
+    } else if (child.nodeType === 3 && !isRedacted) {
+      const text = sanitizeXmlText(child.nodeValue ?? '');
+      if (text) {
+        clone.appendChild(ctx.svgDoc.createTextNode(text));
+      }
+    }
+  }
+
+  return clone;
+}
+
+function shouldDropElement(el: Element): boolean {
+  if (el.hasAttribute('data-qits-pick-overlay')) {
+    return true;
+  }
+  const tag = el.localName.toLowerCase();
+  if (tag === 'script' || tag === 'noscript' || tag === 'style') {
+    return true;
+  }
+  if (tag === 'link') {
+    const rels = (el.getAttribute('rel') ?? '').toLowerCase().trim().split(/\s+/);
+    return rels.some((r) => DROPPED_LINK_RELS.has(r));
+  }
+  return false;
+}
+
+function copyAttributes(orig: Element, clone: Element): void {
+  for (const attr of Array.from(orig.attributes)) {
+    try {
+      if (attr.namespaceURI) {
+        clone.setAttributeNS(attr.namespaceURI, attr.name, attr.value);
+      } else {
+        clone.setAttribute(attr.name, attr.value);
+      }
+    } catch {
+      // Skip attributes invalid in XML context.
+    }
+  }
+}
+
+function copySafeAncestorAttributes(orig: Element, clone: Element): void {
+  for (const name of ['class', 'style', 'id', 'dir', 'lang', 'role']) {
+    const val = orig.getAttribute(name);
+    if (val !== null) {
+      try {
+        clone.setAttribute(name, val);
+      } catch {
+        // Skip invalid XML attributes.
+      }
+    }
+  }
+  clone.setAttribute(DATA_QITS_CAPTURE_REDACT, '');
+}
+
+function createRedactedClone(orig: Element, svgDoc: XMLDocument, view: Window): Element {
+  const tag = orig.localName.toLowerCase();
+  const isReplaced = REDACTED_REPLACED_TAGS.has(tag);
+  const clone = isReplaced
+    ? svgDoc.createElementNS(XHTML_NS, 'span')
+    : svgDoc.createElementNS(orig.namespaceURI || XHTML_NS, orig.localName);
+  clone.setAttribute(DATA_QITS_CAPTURE_REDACT, '');
+
+  const computed = view.getComputedStyle(orig);
+  const decls: string[] = [];
+  for (const prop of REDACT_BOX_PROPS) {
+    let val = computed.getPropertyValue(prop);
+    if (!val) {
+      continue;
+    }
+    if (prop === 'display' && isReplaced && val === 'inline') {
+      val = 'inline-block';
+    }
+    decls.push(`${prop}: ${val}`);
+  }
+  if (decls.length > 0) {
+    clone.setAttribute('style', decls.join('; '));
+  }
+
+  if (tag === 'input') {
+    const type = orig.getAttribute('type');
+    if (type && type.toLowerCase() !== 'image') {
+      clone.setAttribute('type', type);
+    }
+    clone.setAttribute('value', REDACTED_PLACEHOLDER);
+  } else {
+    clone.textContent = REDACTED_PLACEHOLDER;
+  }
+  return clone;
+}
+
+function markDescendantVisibility(orig: Element, clone: Element, view: Window): void {
+  const vis = view.getComputedStyle(orig).visibility;
+  if (vis === 'hidden') {
+    clone.setAttribute(ATTR_HIDDEN, '');
+  } else if (vis === 'collapse') {
+    clone.setAttribute(ATTR_COLLAPSED, '');
+  }
+}
+
+function snapshotCanvasElement(orig: HTMLCanvasElement, svgDoc: XMLDocument): Element | null {
+  try {
+    const dataUrl = orig.toDataURL('image/png');
+    const img = svgDoc.createElementNS(XHTML_NS, 'img');
+    copyAttributes(orig, img);
+    img.setAttribute('src', dataUrl);
+    return img;
+  } catch {
+    return null;
+  }
+}
+
+function reflectLiveElementState(orig: Element, clone: Element, doc: Document): void {
+  const tag = orig.localName.toLowerCase();
+  if (tag === 'input') {
+    const input = orig as HTMLInputElement;
+    clone.setAttribute('value', input.value);
+    if (input.checked) {
+      clone.setAttribute('checked', '');
+    } else {
+      clone.removeAttribute('checked');
+    }
+  } else if (tag === 'option') {
+    if ((orig as HTMLOptionElement).selected) {
+      clone.setAttribute('selected', '');
+    } else {
+      clone.removeAttribute('selected');
+    }
+  } else if (tag === 'details' || tag === 'dialog') {
+    if ((orig as HTMLDetailsElement | HTMLDialogElement).open) {
+      clone.setAttribute('open', '');
+    } else {
+      clone.removeAttribute('open');
+    }
+  } else if (tag === 'img') {
+    const img = orig as HTMLImageElement;
+    const src = img.currentSrc || img.getAttribute('src') || '';
+    if (
+      img.complete &&
+      img.naturalWidth > 0 &&
+      img.naturalHeight > 0 &&
+      src &&
+      !src.startsWith('data:')
+    ) {
+      try {
+        const tmp = doc.createElement('canvas');
+        tmp.width = img.naturalWidth;
+        tmp.height = img.naturalHeight;
+        const tctx = tmp.getContext('2d');
+        if (tctx) {
+          tctx.drawImage(img, 0, 0);
+          clone.setAttribute('src', tmp.toDataURL('image/png'));
+          clone.removeAttribute('srcset');
+        }
+      } catch {
+        // Cross-origin tainted image; keep original attribute.
+      }
+    }
+  }
+}
+
+interface ScrollAdjustmentInput {
+  doc: Document;
+  view: Window;
+  rect: DOMRect;
+  chain: readonly Element[];
+  chainStyles: readonly CSSStyleDeclaration[];
+  clonedByOrig: ReadonlyMap<Element, Element>;
+  clonedHtml: Element;
+  vw: number;
+  cssWidth: number;
+}
+
+function applyScrollAndStickyAdjustments(input: ScrollAdjustmentInput): {
+  cropX: number;
+  cropY: number;
+  hasUncontain: boolean;
+} {
+  const { doc, view, rect, chain, chainStyles, clonedByOrig, clonedHtml, vw, cssWidth } = input;
+  const scrollingEl = doc.scrollingElement ?? doc.documentElement;
+
+  const hasFixedCBAbove: boolean[] = new Array<boolean>(chain.length).fill(false);
+  let seenFixedCB = false;
+  for (let i = chain.length - 1; i >= 0; i--) {
+    hasFixedCBAbove[i] = seenFixedCB;
+    if (establishesFixedContainingBlock(chainStyles[i])) {
+      seenFixedCB = true;
+    }
+  }
+
+  let fixedStopIdx = chain.length - 1;
+  for (let i = 0; i < chain.length; i++) {
+    if (chainStyles[i].position === 'fixed' && !hasFixedCBAbove[i]) {
+      fixedStopIdx = i;
+      break;
+    }
+  }
+
+  const scrollOf = (idx: number): { left: number; top: number } => {
+    const el = chain[idx];
+    if (el === scrollingEl) {
+      return { left: view.scrollX || el.scrollLeft || 0, top: view.scrollY || el.scrollTop || 0 };
+    }
+    return { left: el.scrollLeft || 0, top: el.scrollTop || 0 };
+  };
+
+  let stickyIdx = -1;
+  for (let i = 0; i <= fixedStopIdx; i++) {
+    if (
+      chainStyles[i].position === 'sticky' &&
+      !TABLE_INTERNAL_TAGS.has(chain[i].localName.toLowerCase())
+    ) {
+      for (let j = i + 1; j <= fixedStopIdx; j++) {
+        const s = scrollOf(j);
+        if (s.left !== 0 || s.top !== 0) {
+          stickyIdx = i;
+          break;
+        }
+      }
+      if (stickyIdx >= 0) {
+        break;
+      }
+    }
+  }
+
+  let totalScrollLeft = 0;
+  let totalScrollTop = 0;
+  let hasUncontain = false;
+
+  // Match the live layout viewport width when a classic root scrollbar narrows `<html>`.
+  const docClientW = doc.documentElement.clientWidth;
+  if (
+    stickyIdx === -1 &&
+    docClientW > 0 &&
+    docClientW < vw &&
+    cssWidth <= docClientW &&
+    chain[0] !== doc.documentElement
+  ) {
+    appendInlineStyle(
+      clonedHtml,
+      `width: ${docClientW}px !important; box-sizing: border-box !important;`,
+    );
+  }
+
+  if (stickyIdx >= 0) {
+    const stickyOrig = chain[stickyIdx];
+    const stickyClone = clonedByOrig.get(stickyOrig);
+    if (stickyClone) {
+      const kRect = stickyOrig.getBoundingClientRect();
+      appendInlineStyle(
+        stickyClone,
+        `position: fixed !important; left: ${kRect.left}px !important; top: ${kRect.top}px !important; right: auto !important; bottom: auto !important; width: ${kRect.width}px !important; height: ${kRect.height}px !important; margin: 0 !important; box-sizing: border-box !important;`,
+      );
+      for (let j = stickyIdx + 1; j < chain.length; j++) {
+        const ancClone = clonedByOrig.get(chain[j]);
+        if (ancClone) {
+          ancClone.setAttribute(ATTR_UNCONTAIN, '');
+          hasUncontain = true;
+        }
+      }
+    }
+
+    // Also handle any scrolled containers strictly below the pinned sticky ancestor (or the sticky
+    // element itself when capturing a descendant inside it).
+    let lowestScrolledBelow = -1;
+    for (let j = 1; j <= stickyIdx; j++) {
+      const s = scrollOf(j);
+      if (s.left !== 0 || s.top !== 0) {
+        totalScrollLeft += s.left;
+        totalScrollTop += s.top;
+        if (lowestScrolledBelow === -1) {
+          lowestScrolledBelow = j;
+        }
+        const clone = clonedByOrig.get(chain[j]);
+        if (clone) {
+          unclipPreservingGutter(chain[j], clone, chainStyles[j]);
+        }
+      } else if (lowestScrolledBelow !== -1 && isClippingOverflow(chainStyles[j])) {
+        const clone = clonedByOrig.get(chain[j]);
+        if (clone) {
+          unclipPreservingGutter(chain[j], clone, chainStyles[j]);
+        }
+      }
+    }
+
+    return {
+      cropX: rect.left + totalScrollLeft,
+      cropY: rect.top + totalScrollTop,
+      hasUncontain,
+    };
+  }
+
+  let lowestScrolledInner = -1;
+  for (let j = 1; j <= fixedStopIdx; j++) {
+    const s = scrollOf(j);
+    if (s.left !== 0 || s.top !== 0) {
+      totalScrollLeft += s.left;
+      totalScrollTop += s.top;
+      if (chain[j] !== scrollingEl) {
+        if (lowestScrolledInner === -1) {
+          lowestScrolledInner = j;
+        }
+        const clone = clonedByOrig.get(chain[j]);
+        if (clone) {
+          unclipPreservingGutter(chain[j], clone, chainStyles[j]);
+        }
+      }
+    }
+  }
+
+  if (lowestScrolledInner !== -1) {
+    for (let j = lowestScrolledInner + 1; j < chain.length; j++) {
+      if (!isClippingOverflow(chainStyles[j])) {
+        continue;
+      }
+      const clone = clonedByOrig.get(chain[j]);
+      if (!clone) {
+        continue;
+      }
+      if (chain[j] === doc.documentElement) {
+        appendInlineStyle(clone, 'overflow: visible !important;');
+      } else {
+        unclipPreservingGutter(chain[j], clone, chainStyles[j]);
+      }
+    }
+  }
+
+  return {
+    cropX: rect.left + totalScrollLeft,
+    cropY: rect.top + totalScrollTop,
+    hasUncontain,
+  };
+}
+
+function isClippingOverflow(style: CSSStyleDeclaration): boolean {
+  return (
+    (style.overflowX !== '' && style.overflowX !== 'visible') ||
+    (style.overflowY !== '' && style.overflowY !== 'visible')
+  );
+}
+
+function unclipPreservingGutter(orig: Element, cloned: Element, style: CSSStyleDeclaration): void {
+  const htmlEl = orig as HTMLElement;
+  const borderLeft = parseFloat(style.borderLeftWidth) || 0;
+  const borderRight = parseFloat(style.borderRightWidth) || 0;
+  const borderTop = parseFloat(style.borderTopWidth) || 0;
+  const borderBottom = parseFloat(style.borderBottomWidth) || 0;
+  const scrollbarW =
+    typeof htmlEl.offsetWidth === 'number' && typeof htmlEl.clientWidth === 'number'
+      ? Math.max(0, htmlEl.offsetWidth - htmlEl.clientWidth - borderLeft - borderRight)
+      : 0;
+  const scrollbarH =
+    typeof htmlEl.offsetHeight === 'number' && typeof htmlEl.clientHeight === 'number'
+      ? Math.max(0, htmlEl.offsetHeight - htmlEl.clientHeight - borderTop - borderBottom)
+      : 0;
+
+  let extra = 'overflow: visible !important;';
+  if (style.minWidth === 'auto') {
+    extra += ' min-width: 0 !important;';
+  }
+  if (style.minHeight === 'auto') {
+    extra += ' min-height: 0 !important;';
+  }
+  if (scrollbarW > 0.5) {
+    const isRtl = style.direction === 'rtl';
+    const padProp = isRtl ? 'padding-left' : 'padding-right';
+    const currentPad = parseFloat(isRtl ? style.paddingLeft : style.paddingRight) || 0;
+    extra += ` ${padProp}: ${currentPad + scrollbarW}px !important;`;
+  }
+  if (scrollbarH > 0.5) {
+    const currentPadBottom = parseFloat(style.paddingBottom) || 0;
+    extra += ` padding-bottom: ${currentPadBottom + scrollbarH}px !important;`;
+  }
+  appendInlineStyle(cloned, extra);
+}
+
+function establishesFixedContainingBlock(style: CSSStyleDeclaration): boolean {
+  if (
+    (style.transform && style.transform !== 'none') ||
+    (style.perspective && style.perspective !== 'none') ||
+    (style.filter && style.filter !== 'none')
+  ) {
+    return true;
+  }
+  const backdropFilter = style.getPropertyValue('backdrop-filter');
+  if (backdropFilter && backdropFilter !== 'none') {
+    return true;
+  }
+  for (const prop of ['translate', 'rotate', 'scale']) {
+    const v = style.getPropertyValue(prop);
+    if (v && v !== 'none') {
+      return true;
+    }
+  }
+  const contain = style.getPropertyValue('contain');
+  if (contain && /\b(?:paint|layout|strict|content)\b/.test(contain)) {
+    return true;
+  }
+  const willChange = style.getPropertyValue('will-change');
+  if (willChange && /\b(?:transform|perspective|filter|backdrop-filter)\b/.test(willChange)) {
+    return true;
+  }
+  return false;
+}
+
+function collectDocumentCss(doc: Document): string {
+  const sheets: CSSStyleSheet[] = [...Array.from(doc.styleSheets)];
+  const adopted = (doc as Document & { adoptedStyleSheets?: readonly CSSStyleSheet[] })
+    .adoptedStyleSheets;
+  if (adopted) {
+    sheets.push(...adopted);
+  }
+  const visited = new Set<CSSStyleSheet>();
+  const parts: string[] = [];
+  for (const sheet of sheets) {
+    if (sheet.disabled) {
+      continue;
+    }
+    const text = serializeStyleSheet(sheet, visited);
+    if (text) {
+      parts.push(text);
+    }
+  }
+  return parts.join('\n');
+}
+
+function serializeStyleSheet(sheet: CSSStyleSheet, visited: Set<CSSStyleSheet>): string {
+  if (visited.has(sheet)) {
+    return '';
+  }
+  visited.add(sheet);
+  let rules: CSSRuleList;
+  try {
+    rules = sheet.cssRules;
+  } catch {
+    return '';
+  }
+  const parts: string[] = [];
+  for (const rule of Array.from(rules)) {
+    if (rule.type === CSS_IMPORT_RULE) {
+      const importRule = rule as CSSImportRule & {
+        layerName?: string | null;
+        supportsText?: string | null;
+      };
+      const importedSheet = importRule.styleSheet;
+      if (!importedSheet || importedSheet.disabled) {
+        continue;
+      }
+      let imported = serializeStyleSheet(importedSheet, visited);
+      if (!imported) {
+        continue;
+      }
+      const ruleMedia = importRule.media?.mediaText?.trim();
+      const sheetMedia = importedSheet.media?.mediaText?.trim();
+      if (ruleMedia && ruleMedia !== 'all' && ruleMedia !== sheetMedia) {
+        imported = `@media ${ruleMedia} {\n${imported}\n}`;
+      }
+      if (importRule.supportsText) {
+        imported = `@supports ${importRule.supportsText} {\n${imported}\n}`;
+      }
+      if (importRule.layerName !== null && importRule.layerName !== undefined) {
+        imported = importRule.layerName
+          ? `@layer ${importRule.layerName} {\n${imported}\n}`
+          : `@layer {\n${imported}\n}`;
+      }
+      parts.push(imported);
+    } else {
+      parts.push(rule.cssText);
+    }
+  }
+  let css = parts.join('\n');
+  if (!css) {
+    return '';
+  }
+  const mediaText = sheet.media?.mediaText?.trim();
+  if (mediaText && mediaText !== 'all') {
+    css = `@media ${mediaText} {\n${css}\n}`;
+  }
+  return css;
+}
+
+function buildIsolationCss(isRootOrBody: boolean, hasUncontain: boolean): string {
+  const rules = [
+    'html, html *, html::before, html::after, html *::before, html *::after { visibility: hidden !important; }',
+  ];
+  if (!isRootOrBody) {
+    rules.push('html, body { background: transparent !important; }');
+  }
+  rules.push(
+    `[${ATTR_TARGET}], [${ATTR_TARGET}] *, [${ATTR_TARGET}]::before, [${ATTR_TARGET}]::after, [${ATTR_TARGET}] *::before, [${ATTR_TARGET}] *::after { visibility: visible !important; }`,
+    `[${ATTR_HIDDEN}], [${ATTR_HIDDEN}]::before, [${ATTR_HIDDEN}]::after { visibility: hidden !important; }`,
+    `[${ATTR_COLLAPSED}], [${ATTR_COLLAPSED}]::before, [${ATTR_COLLAPSED}]::after { visibility: collapse !important; }`,
+    `[${DATA_QITS_CAPTURE_REDACT}]::before, [${DATA_QITS_CAPTURE_REDACT}]::after { content: none !important; }`,
+  );
+  if (hasUncontain) {
+    rules.push(
+      `[${ATTR_UNCONTAIN}] { transform: none !important; translate: none !important; rotate: none !important; scale: none !important; filter: none !important; backdrop-filter: none !important; perspective: none !important; contain: none !important; will-change: auto !important; clip-path: none !important; mask: none !important; -webkit-mask: none !important; overflow: visible !important; }`,
+    );
+  }
+  return rules.join('\n');
+}
+
+function appendInlineStyle(el: Element, declaration: string): void {
+  const existing = el.getAttribute('style') ?? '';
+  const sep = existing && !existing.trimEnd().endsWith(';') ? '; ' : '';
+  el.setAttribute('style', `${existing}${sep}${declaration}`);
+}
+
+function sanitizeXmlText(text: string): string {
+  let out = '';
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (
+      code === 0x09 ||
+      code === 0x0a ||
+      code === 0x0d ||
+      (code >= 0x20 && code <= 0xd7ff) ||
+      (code >= 0xe000 && code <= 0xfffd)
+    ) {
+      out += text[i];
+    }
+  }
+  return out;
+}
+
 function collectBackdropColors(element: Element, view: Window): string[] {
   const layers: string[] = [];
-  let cur: Element | null = element;
+  let cur: Element | null = element.parentElement;
   while (cur) {
     const bg = view.getComputedStyle(cur).backgroundColor;
     const alpha = parseColorAlpha(bg);
     if (bg && alpha > 0) {
-      if (cur === element && alpha < 1) {
-        // Skip the element's own translucent background here so `drawImage` doesn't double-blend it.
-      } else {
-        layers.push(bg);
-        if (alpha >= 1) {
-          return layers.reverse();
-        }
+      layers.push(bg);
+      if (alpha >= 1) {
+        return layers.reverse();
       }
     }
     cur = cur.parentElement;
@@ -239,25 +1000,29 @@ function parseColorAlpha(color: string | null | undefined): number {
   if (normalized === 'transparent') {
     return 0;
   }
-  const match = /^(?:rgba?|hsla?)\((.+)\)$/.exec(normalized);
-  if (match) {
-    const inner = match[1];
-    if (inner.includes('/')) {
-      const raw = inner.split('/')[1].trim();
+  const fnMatch = /^([a-z-]+)\((.+)\)$/.exec(normalized);
+  if (fnMatch) {
+    const fnName = fnMatch[1];
+    const inner = fnMatch[2];
+    const slashIdx = inner.lastIndexOf('/');
+    if (slashIdx !== -1) {
+      const raw = inner.slice(slashIdx + 1).trim();
       const val = parseFloat(raw);
       if (Number.isFinite(val)) {
         return raw.endsWith('%') ? val / 100 : val;
       }
       return 0;
     }
-    const parts = inner.split(',');
-    if (parts.length === 4) {
-      const raw = parts[3].trim();
-      const val = parseFloat(raw);
-      if (Number.isFinite(val)) {
-        return raw.endsWith('%') ? val / 100 : val;
+    if (fnName === 'rgb' || fnName === 'rgba' || fnName === 'hsl' || fnName === 'hsla') {
+      const parts = inner.split(',');
+      if (parts.length === 4) {
+        const raw = parts[3].trim();
+        const val = parseFloat(raw);
+        if (Number.isFinite(val)) {
+          return raw.endsWith('%') ? val / 100 : val;
+        }
+        return 0;
       }
-      return 0;
     }
   }
   return 1;
