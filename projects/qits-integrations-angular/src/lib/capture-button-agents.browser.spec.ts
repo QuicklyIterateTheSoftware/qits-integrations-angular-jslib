@@ -371,11 +371,11 @@ describe('QitsCaptureButton Agents dock in Chromium (qits-6140, qits-6151)', () 
     ]);
   });
 
-  it('starts stopped UI Builder and creates a node-placed Ad Hoc agent in Chromium with glass status bubbles turning green', async () => {
-    let uiBuilderStarted = false;
+  it('starts stopped Refiner and creates a node-placed Ad Hoc agent in Chromium with glass status bubbles turning green', async () => {
+    let refinerStarted = false;
     let adhocCreated = false;
     let adhocCreateBody: unknown = null;
-    let uiStartUrl = '';
+    let refinerStartUrl = '';
 
     const offlineWorkstation: QitsListedVoiceAgent = {
       agentId: 'adhoc-offline',
@@ -390,10 +390,10 @@ describe('QitsCaptureButton Agents dock in Chromium (qits-6140, qits-6151)', () 
     };
 
     fetchHandler = async (url, init) => {
-      if (url.endsWith('/projects/api/projects/qits/agents/ui-builder/start')) {
-        uiStartUrl = url;
-        uiBuilderStarted = true;
-        return jsonResponse({ name: 'ui-builder' });
+      if (url.endsWith('/projects/api/projects/qits/agents/refiner/start')) {
+        refinerStartUrl = url;
+        refinerStarted = true;
+        return jsonResponse({ name: 'refiner' });
       }
       if (url.endsWith('/workspaces/api/adhoc/agents')) {
         adhocCreateBody = JSON.parse(String(init.body));
@@ -415,14 +415,14 @@ describe('QitsCaptureButton Agents dock in Chromium (qits-6140, qits-6151)', () 
           projectSlug: 'qits',
         });
       }
-      if (uiBuilderStarted) {
+      if (refinerStarted) {
         agents.push({
-          agentId: 'uib-desk',
+          agentId: 'refiner-desk',
           workspaceRowId: 92,
           runState: 'RUNNING',
           kind: 'PROJECT',
-          name: 'ui-builder',
-          surface: 'project.ui-builder',
+          name: 'refiner',
+          surface: 'project.refiner',
           harness: 'AGY',
           phase: 'READY',
           projectSlug: 'qits',
@@ -435,7 +435,7 @@ describe('QitsCaptureButton Agents dock in Chromium (qits-6140, qits-6151)', () 
     dockEl.querySelector<HTMLButtonElement>('button.qits-agents-button')!.click();
     await vi.waitFor(() => {
       dockRef!.changeDetectorRef.detectChanges();
-      expect(dockEl.querySelector('button.qits-agent-item-ui-builder')).not.toBeNull();
+      expect(dockEl.querySelector('button.qits-agent-item-refiner')).not.toBeNull();
     });
 
     // Offline Ad Hoc shows gray glass bubble + Offline, disabled.
@@ -464,25 +464,26 @@ describe('QitsCaptureButton Agents dock in Chromium (qits-6140, qits-6151)', () 
     expect(greenAdhoc.querySelector('.qits-status-bubble-green')).not.toBeNull();
     expect(greenAdhoc.textContent).toContain('Cluster AdHoc');
 
-    // Click red UI Builder -> POST projects.qits.example.org -> turns green -> click starts Voice Live.
-    const uiBtn = dockEl.querySelector<HTMLButtonElement>('button.qits-agent-item-ui-builder')!;
-    expect(uiBtn.querySelector('.qits-status-bubble-red')).not.toBeNull();
-    uiBtn.click();
+    // Click red Refiner -> POST projects.qits.example.org -> turns green -> click starts Voice Live.
+    const refinerBtn = dockEl.querySelector<HTMLButtonElement>('button.qits-agent-item-refiner')!;
+    expect(refinerBtn.textContent).toContain('Refiner');
+    expect(refinerBtn.querySelector('.qits-status-bubble-red')).not.toBeNull();
+    refinerBtn.click();
 
     await vi.waitFor(() => {
       dockRef!.changeDetectorRef.detectChanges();
-      expect(uiBtn.querySelector('.qits-status-bubble-green')).not.toBeNull();
+      expect(refinerBtn.querySelector('.qits-status-bubble-green')).not.toBeNull();
     });
-    expect(uiStartUrl).toBe(
-      'https://projects.qits.example.org/projects/api/projects/qits/agents/ui-builder/start',
+    expect(refinerStartUrl).toBe(
+      'https://projects.qits.example.org/projects/api/projects/qits/agents/refiner/start',
     );
-    expect(uiBtn.textContent).toContain('Voice');
+    expect(refinerBtn.textContent).toContain('Voice');
 
-    uiBtn.click();
+    refinerBtn.click();
     expect(engines[0].unlocked).toBe(true);
     await vi.waitFor(() => expect(audioSockets).toHaveLength(1));
     audioSockets[0].open();
     dockRef!.changeDetectorRef.detectChanges();
-    expect(TestBed.inject(QitsAgentVoiceService).activeAgentId()).toBe('uib-desk');
+    expect(TestBed.inject(QitsAgentVoiceService).activeAgentId()).toBe('refiner-desk');
   });
 });

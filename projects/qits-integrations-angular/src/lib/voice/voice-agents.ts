@@ -45,10 +45,10 @@ export interface QitsDockAdhocAgent {
   readonly raw: QitsListedVoiceAgent;
 }
 
-export type QitsUiBuilderStatus = 'running' | 'starting' | 'stopped';
+export type QitsRefinerStatus = 'running' | 'starting' | 'stopped';
 
-export interface QitsDockUiBuilder {
-  readonly status: QitsUiBuilderStatus;
+export interface QitsDockRefiner {
+  readonly status: QitsRefinerStatus;
   readonly title: string;
   readonly detail?: string;
   readonly agentId: string | null;
@@ -59,7 +59,7 @@ export interface QitsDockUiBuilder {
 export interface QitsDockAgentsPartition {
   readonly adhocAgents: readonly QitsDockAdhocAgent[];
   readonly hasAvailableAdhoc: boolean;
-  readonly uiBuilder: QitsDockUiBuilder;
+  readonly refiner: QitsDockRefiner;
   readonly allActiveAgents: readonly QitsVoiceAgent[];
 }
 
@@ -103,7 +103,7 @@ export function filterVoiceLiveAgents(
  * 1. `adhocAgents`: active Ad Hoc agents (`kind === 'ADHOC' || adhoc === true`), classified as
  *    `available` (green bubble + Voice) or `offline` (gray bubble + Offline), sorted available
  *    first while preserving API order within each group.
- * 2. `uiBuilder`: always-present singular UI Builder entry (`running`, `starting`, or `stopped`).
+ * 2. `refiner`: always-present singular Refiner entry (`running`, `starting`, or `stopped`).
  * 3. `allActiveAgents`: full active running voice-capable list (`filterVoiceLiveAgents`) for the
  *    `All agents` submenu.
  */
@@ -113,7 +113,7 @@ export function partitionDockAgents(
   const rows = Array.isArray(rawAgents) ? rawAgents : [];
   const availableAdhoc: QitsDockAdhocAgent[] = [];
   const offlineAdhoc: QitsDockAdhocAgent[] = [];
-  const uiBuilderCandidates: QitsListedVoiceAgent[] = [];
+  const refinerCandidates: QitsListedVoiceAgent[] = [];
 
   for (const agent of rows) {
     if (!agent || typeof agent !== 'object') continue;
@@ -146,15 +146,15 @@ export function partitionDockAgents(
       continue;
     }
 
-    if (isUiBuilderRow(agent)) {
-      uiBuilderCandidates.push(agent);
+    if (isRefinerRow(agent)) {
+      refinerCandidates.push(agent);
     }
   }
 
   return {
     adhocAgents: [...availableAdhoc, ...offlineAdhoc],
     hasAvailableAdhoc: availableAdhoc.length > 0,
-    uiBuilder: resolveUiBuilder(uiBuilderCandidates),
+    refiner: resolveRefiner(refinerCandidates),
     allActiveAgents: filterVoiceLiveAgents(rows),
   };
 }
@@ -163,10 +163,10 @@ function isAdhocRow(agent: QitsListedVoiceAgent): boolean {
   return agent.kind === 'ADHOC' || agent.adhoc === true;
 }
 
-function isUiBuilderRow(agent: QitsListedVoiceAgent): boolean {
+function isRefinerRow(agent: QitsListedVoiceAgent): boolean {
   const kindMatches = agent.kind === 'PROJECT' || agent.kind == null;
   if (!kindMatches) return false;
-  return agent.name === 'ui-builder' || agent.surface === 'project.ui-builder';
+  return agent.name === 'refiner' || agent.surface === 'project.refiner';
 }
 
 function isAvailableVoiceAgent(agent: QitsListedVoiceAgent): boolean {
@@ -186,12 +186,11 @@ function isStartingAgent(agent: QitsListedVoiceAgent): boolean {
   return startingRunState && typeof agent.phase === 'string' && STARTING_PHASES.has(agent.phase);
 }
 
-function resolveUiBuilder(candidates: readonly QitsListedVoiceAgent[]): QitsDockUiBuilder {
-  let best: { rank: number; status: QitsUiBuilderStatus; agent: QitsListedVoiceAgent } | null =
-    null;
+function resolveRefiner(candidates: readonly QitsListedVoiceAgent[]): QitsDockRefiner {
+  let best: { rank: number; status: QitsRefinerStatus; agent: QitsListedVoiceAgent } | null = null;
 
   for (const agent of candidates) {
-    let status: QitsUiBuilderStatus = 'stopped';
+    let status: QitsRefinerStatus = 'stopped';
     let rank = 1;
     if (isAvailableVoiceAgent(agent) && nonEmptyString(agent.agentId)) {
       status = 'running';
@@ -208,7 +207,7 @@ function resolveUiBuilder(candidates: readonly QitsListedVoiceAgent[]): QitsDock
   if (!best) {
     return {
       status: 'stopped',
-      title: 'UI Builder',
+      title: 'Refiner',
       detail: 'Desk workspace',
       agentId: null,
       voiceAgent: null,
@@ -218,7 +217,7 @@ function resolveUiBuilder(candidates: readonly QitsListedVoiceAgent[]): QitsDock
 
   const { status, agent } = best;
   const agentId = nonEmptyString(agent.agentId);
-  const title = 'UI Builder';
+  const title = 'Refiner';
 
   if (status === 'running' && agentId && isSupportedVoiceHarness(agent.harness)) {
     const voiceAgent = buildVoiceAgent(agent, agentId, agent.harness, title);

@@ -18,7 +18,7 @@ import {
   partitionDockAgents,
   type QitsDockAgentsPartition,
   type QitsListedVoiceAgent,
-  type QitsUiBuilderStatus,
+  type QitsRefinerStatus,
   type QitsVoiceAgent,
 } from './voice-agents';
 import { QITS_AGENTS_POLL_INTERVAL_MS } from './voice-tokens';
@@ -223,57 +223,57 @@ type AdhocCreatePhase = 'idle' | 'creating' | 'starting';
                 </button>
               </li>
             }
-            @let ui = partition().uiBuilder;
-            @let uiStatus = uiBuilderEffectiveStatus();
+            @let refiner = partition().refiner;
+            @let refinerStatus = refinerEffectiveStatus();
             <li>
               <button
                 type="button"
-                class="qits-agent-item qits-agent-item-ui-builder"
+                class="qits-agent-item qits-agent-item-refiner"
                 [class.qits-agent-item-active]="
-                  uiStatus === 'running' &&
-                  ui.agentId !== null &&
-                  voice.activeAgentId() === ui.agentId
+                  refinerStatus === 'running' &&
+                  refiner.agentId !== null &&
+                  voice.activeAgentId() === refiner.agentId
                 "
-                [disabled]="uiStatus === 'starting'"
-                [attr.aria-busy]="uiStatus === 'starting' ? 'true' : null"
+                [disabled]="refinerStatus === 'starting'"
+                [attr.aria-busy]="refinerStatus === 'starting' ? 'true' : null"
                 [attr.aria-current]="
-                  uiStatus === 'running' &&
-                  ui.agentId !== null &&
-                  voice.activeAgentId() === ui.agentId
+                  refinerStatus === 'running' &&
+                  refiner.agentId !== null &&
+                  voice.activeAgentId() === refiner.agentId
                     ? 'true'
                     : null
                 "
-                [attr.aria-label]="uiBuilderAriaLabel()"
-                (click)="onUiBuilderClick()"
+                [attr.aria-label]="refinerAriaLabel()"
+                (click)="onRefinerClick()"
               >
                 <span class="qits-agent-item-leading">
                   <span
                     class="qits-status-bubble"
-                    [class.qits-status-bubble-green]="uiStatus === 'running'"
-                    [class.qits-status-bubble-red]="uiStatus === 'stopped'"
-                    [class.qits-status-bubble-starting]="uiStatus === 'starting'"
+                    [class.qits-status-bubble-green]="refinerStatus === 'running'"
+                    [class.qits-status-bubble-red]="refinerStatus === 'stopped'"
+                    [class.qits-status-bubble-starting]="refinerStatus === 'starting'"
                     [attr.data-status]="
-                      uiStatus === 'running'
+                      refinerStatus === 'running'
                         ? 'green'
-                        : uiStatus === 'starting'
+                        : refinerStatus === 'starting'
                           ? 'starting'
                           : 'red'
                     "
                     aria-hidden="true"
                   ></span>
                   <span class="qits-agent-item-main">
-                    <span class="qits-agent-title">{{ ui.title }}</span>
-                    @if (ui.detail) {
-                      <span class="qits-agent-detail">{{ ui.detail }}</span>
+                    <span class="qits-agent-title">{{ refiner.title }}</span>
+                    @if (refiner.detail) {
+                      <span class="qits-agent-detail">{{ refiner.detail }}</span>
                     }
                   </span>
                 </span>
                 <span
                   class="qits-agent-action"
-                  [class.qits-agent-action-start]="uiStatus === 'stopped'"
-                  [class.qits-agent-action-starting]="uiStatus === 'starting'"
+                  [class.qits-agent-action-start]="refinerStatus === 'stopped'"
+                  [class.qits-agent-action-starting]="refinerStatus === 'starting'"
                 >
-                  {{ uiBuilderActionLabel() }}
+                  {{ refinerActionLabel() }}
                 </span>
               </button>
             </li>
@@ -833,7 +833,7 @@ export class QitsAgentsVoicePopover implements OnInit {
   protected readonly actionError = signal<string | null>(null);
   protected readonly rawAgents = signal<readonly QitsListedVoiceAgent[]>([]);
   protected readonly adhocCreatePhase = signal<AdhocCreatePhase>('idle');
-  protected readonly uiBuilderStarting = signal(false);
+  protected readonly refinerStarting = signal(false);
   protected readonly allAgentsOpen = signal(false);
 
   private readonly pendingAdhocAgentId = signal<string | null>(null);
@@ -850,12 +850,12 @@ export class QitsAgentsVoicePopover implements OnInit {
     );
   });
 
-  protected readonly uiBuilderEffectiveStatus = computed<QitsUiBuilderStatus>(() => {
-    const current = this.partition().uiBuilder.status;
+  protected readonly refinerEffectiveStatus = computed<QitsRefinerStatus>(() => {
+    const current = this.partition().refiner.status;
     if (current === 'running') {
       return 'running';
     }
-    if (this.uiBuilderStarting() || current === 'starting') {
+    if (this.refinerStarting() || current === 'starting') {
       return 'starting';
     }
     return 'stopped';
@@ -894,11 +894,11 @@ export class QitsAgentsVoicePopover implements OnInit {
     }
   });
 
-  protected readonly uiBuilderActionLabel = computed(() => {
-    const ui = this.partition().uiBuilder;
-    switch (this.uiBuilderEffectiveStatus()) {
+  protected readonly refinerActionLabel = computed(() => {
+    const refiner = this.partition().refiner;
+    switch (this.refinerEffectiveStatus()) {
       case 'running':
-        return ui.agentId !== null && this.voice.activeAgentId() === ui.agentId
+        return refiner.agentId !== null && this.voice.activeAgentId() === refiner.agentId
           ? this.voiceStatusLabel()
           : 'Voice';
       case 'starting':
@@ -908,14 +908,14 @@ export class QitsAgentsVoicePopover implements OnInit {
     }
   });
 
-  protected readonly uiBuilderAriaLabel = computed(() => {
-    switch (this.uiBuilderEffectiveStatus()) {
+  protected readonly refinerAriaLabel = computed(() => {
+    switch (this.refinerEffectiveStatus()) {
       case 'running':
-        return 'UI Builder — running';
+        return 'Refiner — running';
       case 'starting':
-        return 'UI Builder — starting';
+        return 'Refiner — starting';
       default:
-        return 'Start UI Builder';
+        return 'Start Refiner';
     }
   });
 
@@ -938,8 +938,8 @@ export class QitsAgentsVoicePopover implements OnInit {
   private submenuOpenedByClick = false;
   private lastTouchTimestamp = 0;
   private adhocStartRequestedAt = 0;
-  private uiBuilderStartRequestedAt = 0;
-  private uiBuilderSawStarting = false;
+  private refinerStartRequestedAt = 0;
+  private refinerSawStarting = false;
   private destroyed = false;
 
   constructor() {
@@ -1069,39 +1069,39 @@ export class QitsAgentsVoicePopover implements OnInit {
     }
   }
 
-  protected onUiBuilderClick(): void {
-    const status = this.uiBuilderEffectiveStatus();
+  protected onRefinerClick(): void {
+    const status = this.refinerEffectiveStatus();
     if (status === 'starting') {
       return;
     }
     if (status === 'running') {
-      const voiceAgent = this.partition().uiBuilder.voiceAgent;
+      const voiceAgent = this.partition().refiner.voiceAgent;
       if (voiceAgent) {
         this.startVoiceForAgent(voiceAgent);
       }
       return;
     }
-    void this.startUiBuilder();
+    void this.startRefiner();
   }
 
-  protected async startUiBuilder(): Promise<void> {
-    if (this.uiBuilderStarting()) {
+  protected async startRefiner(): Promise<void> {
+    if (this.refinerStarting()) {
       return;
     }
     const projectsOrigin = this.projectsOrigin();
     if (!projectsOrigin || !this.bearerFetch) {
-      this.actionError.set('Cannot start UI Builder: projects origin is unavailable.');
+      this.actionError.set('Cannot start Refiner: projects origin is unavailable.');
       return;
     }
 
     this.actionError.set(null);
-    this.uiBuilderStarting.set(true);
-    this.uiBuilderSawStarting = false;
-    this.uiBuilderStartRequestedAt = Date.now();
+    this.refinerStarting.set(true);
+    this.refinerSawStarting = false;
+    this.refinerStartRequestedAt = Date.now();
 
     try {
       const response = await this.bearerFetch.fetch(
-        `${projectsOrigin}/projects/api/projects/qits/agents/ui-builder/start`,
+        `${projectsOrigin}/projects/api/projects/qits/agents/refiner/start`,
         {
           method: 'POST',
           credentials: 'omit',
@@ -1112,11 +1112,11 @@ export class QitsAgentsVoicePopover implements OnInit {
         return;
       }
       if (!response.ok) {
-        const message = await readResponseError(response, 'Could not start UI Builder');
+        const message = await readResponseError(response, 'Could not start Refiner');
         if (this.destroyed) {
           return;
         }
-        this.uiBuilderStarting.set(false);
+        this.refinerStarting.set(false);
         this.actionError.set(message);
         return;
       }
@@ -1125,8 +1125,8 @@ export class QitsAgentsVoicePopover implements OnInit {
       if (this.destroyed) {
         return;
       }
-      this.uiBuilderStarting.set(false);
-      this.actionError.set(formatError(err, 'Could not start UI Builder.'));
+      this.refinerStarting.set(false);
+      this.actionError.set(formatError(err, 'Could not start Refiner.'));
     }
   }
 
@@ -1307,31 +1307,31 @@ export class QitsAgentsVoicePopover implements OnInit {
       }
     }
 
-    if (this.uiBuilderStarting()) {
-      const ui = partition.uiBuilder;
-      if (ui.status === 'running') {
-        this.uiBuilderStarting.set(false);
-        this.uiBuilderSawStarting = false;
-      } else if (ui.status === 'starting') {
-        this.uiBuilderSawStarting = true;
+    if (this.refinerStarting()) {
+      const refiner = partition.refiner;
+      if (refiner.status === 'running') {
+        this.refinerStarting.set(false);
+        this.refinerSawStarting = false;
+      } else if (refiner.status === 'starting') {
+        this.refinerSawStarting = true;
       } else {
-        const refusal = ui.raw?.startRefusal?.trim();
+        const refusal = refiner.raw?.startRefusal?.trim();
         const stoppedAfterStart =
-          this.uiBuilderSawStarting &&
-          ui.raw !== null &&
-          (ui.raw.runState === 'STOPPED' ||
-            ui.raw.runState === 'FAILED' ||
-            isNodeAwayDetail(ui.raw.phaseDetail));
+          this.refinerSawStarting &&
+          refiner.raw !== null &&
+          (refiner.raw.runState === 'STOPPED' ||
+            refiner.raw.runState === 'FAILED' ||
+            isNodeAwayDetail(refiner.raw.phaseDetail));
         if (refusal || stoppedAfterStart) {
-          this.uiBuilderStarting.set(false);
-          this.uiBuilderSawStarting = false;
+          this.refinerStarting.set(false);
+          this.refinerSawStarting = false;
           this.actionError.set(
-            refusal || ui.raw?.phaseDetail?.trim() || 'UI Builder stopped before becoming ready.',
+            refusal || refiner.raw?.phaseDetail?.trim() || 'Refiner stopped before becoming ready.',
           );
-        } else if (Date.now() - this.uiBuilderStartRequestedAt > POLL_TIMEOUT_MS) {
-          this.uiBuilderStarting.set(false);
-          this.uiBuilderSawStarting = false;
-          this.actionError.set('Timed out waiting for UI Builder to start.');
+        } else if (Date.now() - this.refinerStartRequestedAt > POLL_TIMEOUT_MS) {
+          this.refinerStarting.set(false);
+          this.refinerSawStarting = false;
+          this.actionError.set('Timed out waiting for Refiner to start.');
         }
       }
     }
@@ -1340,8 +1340,8 @@ export class QitsAgentsVoicePopover implements OnInit {
   private needsPolling(): boolean {
     return (
       this.adhocCreatePhase() === 'starting' ||
-      this.uiBuilderStarting() ||
-      this.partition().uiBuilder.status === 'starting'
+      this.refinerStarting() ||
+      this.partition().refiner.status === 'starting'
     );
   }
 
