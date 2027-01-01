@@ -61,7 +61,10 @@ export function resolveSignInSettings(options: QitsBearerSignInOptions): QitsSig
   if (!options.clientId) throw new Error('provideQitsBearerSignIn needs a clientId.');
   const browser = isPlatformBrowser(inject(PLATFORM_ID));
   const hostname = browser ? inject(DOCUMENT).location.hostname : '';
-  const platformDomain = options.platformDomain || (hostname ? platformDomainOf(hostname) : '');
+  const platformDomain =
+    options.platformDomain ||
+    platformDomainFromIdpOrigin(options.idpOrigin) ||
+    (hostname ? platformDomainOf(hostname) : '');
   const idpOrigin = (
     options.idpOrigin || (platformDomain ? `https://idp.${platformDomain}` : '')
   ).replace(/\/+$/, '');
@@ -136,6 +139,7 @@ export function isPlatformUrl(url: string, base: string, platformDomain: string)
   }
   if (isPublicUrl(url, base, platformDomain) || isBelowNodes(target, platformDomain)) return false;
   if (target.origin === page.origin) return true;
+  if (isLoopbackTargetPair(page, target)) return true;
   if (!platformDomain || target.protocol !== 'https:') return false;
   const host = target.hostname;
   return (
@@ -147,5 +151,197 @@ export function isPlatformUrl(url: string, base: string, platformDomain: string)
 
 /** {@link isPlatformUrl} for a WebSocket: `wss` counts as `https`, and `ws` as `http`. */
 export function isPlatformSocketUrl(url: string, base: string, platformDomain: string): boolean {
-  return isPlatformUrl(url.replace(/^ws(s?:)/i, 'http$1'), base, platformDomain);
+  const httpUrl = url.replace(/^ws(s?):/i, 'http$1:');
+  if (httpUrl === url) return false;
+  return isPlatformUrl(httpUrl, base, platformDomain);
+}
+
+const ASCII_HOST_LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+const DISALLOWED_PRIVATE_SUBDOMAIN_LABELS = new Set(['public', 'nodes', 'node', 'qits']);
+
+interface ParsedStrictOrigin {
+  readonly protocol: 'http:' | 'https:';
+  readonly host: string;
+  readonly port: string;
+  readonly origin: string;
+}
+
+function hasWhitespaceOrControl(text: string): boolean {
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code <= 0x20 || code === 0x7f) return true;
+  }
+  return false;
+}
+
+function parseStrictOrigin(rawUrl: string): ParsedStrictOrigin | null {
+  if (!rawUrl || hasWhitespaceOrControl(rawUrl)) return null;
+  let protocol: 'http:' | 'https:';
+  let rest: string;
+  if (/^https:\/\//i.test(rawUrl)) {
+    protocol = 'https:';
+    rest = rawUrl.slice('https://'.length);
+  } else if (/^http:\/\//i.test(rawUrl)) {
+    protocol = 'http:';
+    rest = rawUrl.slice('http://'.length);
+  } else {
+    return null;
+  }
+
+  const slashIdx = rest.search(/[/?#]/);
+  const authority = slashIdx === -1 ? rest : rest.slice(0, slashIdx);
+  if (!authority || !/^[a-zA-Z0-9.:-]+$/.test(authority)) return null;
+
+  let rawHost = authority;
+  let port = '';
+  const colonIdx = authority.indexOf(':');
+  if (colonIdx !== -1) {
+    if (authority.indexOf(':', colonIdx + 1) !== -1) return null;
+    rawHost = authority.slice(0, colonIdx);
+    port = authority.slice(colonIdx + 1);
+    if (!/^\d{1,5}$/.test(port)) return null;
+    const portNum = Number(port);
+    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) return null;
+  }
+
+  const host = rawHost.toLowerCase();
+  if (!host || host.startsWith('.') || host.endsWith('.') || host.includes('..')) return null;
+  for (const label of host.split('.')) {
+    if (!ASCII_HOST_LABEL.test(label)) return null;
+  }
+
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== protocol || parsed.username || parsed.password) return null;
+    if (parsed.hostname.toLowerCase() !== host) return null;
+  } catch {
+    return null;
+  }
+
+  const defaultPort =
+    (protocol === 'http:' && port === '80') || (protocol === 'https:' && port === '443');
+  const origin = port && !defaultPort ? `${protocol}//${host}:${port}` : `${protocol}//${host}`;
+  return { protocol, host, port, origin };
+}
+
+function isStrictLoopbackOrigin(parsed: ParsedStrictOrigin): boolean {
+  return (
+    parsed.protocol === 'http:' && (parsed.host === 'localhost' || parsed.host === '127.0.0.1')
+  );
+}
+
+function isStrictHttpsHost(parsed: ParsedStrictOrigin): boolean {
+  return parsed.protocol === 'https:' && parsed.port === '';
+}
+
+function isLoopbackTargetPair(page: URL, target: URL): boolean {
+  if (page.protocol !== 'http:' || target.protocol !== 'http:') return false;
+  if (page.username || page.password || target.username || target.password) return false;
+  const pageHost = page.hostname.toLowerCase();
+  const targetHost = target.hostname.toLowerCase();
+  return (
+    (pageHost === 'localhost' || pageHost === '127.0.0.1') &&
+    (targetHost === 'localhost' || targetHost === '127.0.0.1')
+  );
+}
+
+function platformDomainFromIdpOrigin(idpOrigin: string | null | undefined): string {
+  if (!idpOrigin) return '';
+  const parsed = parseStrictOrigin(idpOrigin.replace(/\/+$/, ''));
+  if (!parsed || !isStrictHttpsHost(parsed)) return '';
+  if (!parsed.host.startsWith('idp.qits.')) return '';
+  const platformDomain = parsed.host.slice('idp.'.length);
+  const rootDomain = domainOf(platformDomain);
+  if (!rootDomain || !rootDomain.includes('.')) return '';
+  return platformDomain;
+}
+
+function isPrivateHostUnderRoot(host: string, rootDomain: string): boolean {
+  const suffix = `.${rootDomain}`;
+  if (!host.endsWith(suffix)) return false;
+  const prefix = host.slice(0, -suffix.length);
+  if (!prefix) return false;
+  const labels = prefix.split('.');
+  if (labels.length === 1) {
+    const label = labels[0];
+    return label === 'qits' || !DISALLOWED_PRIVATE_SUBDOMAIN_LABELS.has(label);
+  }
+  if (labels.length === 2) {
+    const [app, second] = labels;
+    if (second === 'qits') return app !== 'public';
+    return !DISALLOWED_PRIVATE_SUBDOMAIN_LABELS.has(second);
+  }
+  return false;
+}
+
+function settingsBelongsToRootDomain(settings: QitsSignInSettings, rootDomain: string): boolean {
+  const expectedPlatformDomain = `qits.${rootDomain}`;
+  const rawPlatformDomain = settings.platformDomain?.trim() ?? '';
+  const rawIdpOrigin = settings.idpOrigin?.trim() ?? '';
+  if (!rawPlatformDomain && !rawIdpOrigin) return false;
+
+  if (rawPlatformDomain && bareHost(rawPlatformDomain) !== expectedPlatformDomain) {
+    return false;
+  }
+  if (rawIdpOrigin) {
+    const parsedIdp = parseStrictOrigin(rawIdpOrigin.replace(/\/+$/, ''));
+    if (!parsedIdp || !isStrictHttpsHost(parsedIdp)) return false;
+    const isIdpOnRoot =
+      parsedIdp.host === expectedPlatformDomain ||
+      (parsedIdp.host.endsWith(`.${expectedPlatformDomain}`) &&
+        parsedIdp.host !== `public.${expectedPlatformDomain}` &&
+        !parsedIdp.host.endsWith(`.public.${expectedPlatformDomain}`));
+    if (!isIdpOnRoot) return false;
+  }
+  return true;
+}
+
+/**
+ * Resolves a trusted `qits-workspaces` origin from `capture.ingestUrl` for the current page
+ * (qits-6140), or `null` if either the ingest URL, the page origin, or the sign-in settings do not
+ * satisfy strict same-root private subdomain / loopback rules.
+ *
+ * Admitted pairs:
+ * - `ingestUrl` origin `https://workspaces.qits.<rootDomain>` (no port, no userinfo, ASCII host,
+ *   `<rootDomain>` containing at least one dot) with a page on `qits.<rootDomain>`,
+ *   `<app>.qits.<rootDomain>` (`<app> !== 'public'`), `<project>.<rootDomain>`,
+ *   `<app>.<project>.<rootDomain>`, or loopback `http://localhost[:port]` / `http://127.0.0.1[:port]`.
+ * - Loopback `ingestUrl` (`http://localhost[:port]` / `http://127.0.0.1[:port]`) when the page is
+ *   also loopback.
+ *
+ * Strictly refuses `public.<rootDomain>`, `*.public.<rootDomain>`, `public.qits.<rootDomain>`,
+ * `*.public.qits.<rootDomain>`, `nodes.<rootDomain>`, `*.nodes.<rootDomain>`, `node.<rootDomain>`,
+ * `*.node.<rootDomain>`, apex `<rootDomain>`, non-HTTPS non-loopback, custom ports on HTTPS,
+ * userinfo, non-ASCII hosts, and foreign domains.
+ */
+export function resolveTrustedWorkspacesOrigin(
+  ingestUrl: string | null | undefined,
+  pageHref: string | null | undefined,
+  settings?: QitsSignInSettings | null,
+): string | null {
+  if (!ingestUrl || !pageHref) return null;
+  const ingest = parseStrictOrigin(ingestUrl);
+  const page = parseStrictOrigin(pageHref);
+  if (!ingest || !page) return null;
+
+  if (isStrictLoopbackOrigin(ingest)) {
+    return isStrictLoopbackOrigin(page) ? ingest.origin : null;
+  }
+
+  if (!isStrictHttpsHost(ingest) || !ingest.host.startsWith('workspaces.qits.')) {
+    return null;
+  }
+  const rootDomain = ingest.host.slice('workspaces.qits.'.length);
+  if (!rootDomain || !rootDomain.includes('.')) return null;
+
+  const pageTrusted =
+    isStrictLoopbackOrigin(page) ||
+    (isStrictHttpsHost(page) && isPrivateHostUnderRoot(page.host, rootDomain));
+  if (!pageTrusted) return null;
+
+  if (settings && !settingsBelongsToRootDomain(settings, rootDomain)) {
+    return null;
+  }
+
+  return ingest.origin;
 }

@@ -3,12 +3,14 @@ import {
   Component,
   computed,
   DestroyRef,
-  type ElementRef,
+  DOCUMENT,
+  ElementRef,
   inject,
   InjectionToken,
   signal,
   viewChild,
 } from '@angular/core';
+import { captureRelay } from './capture-config';
 import { type CaptureSnapshot, prepareCaptureSnapshot, submitCaptureSnapshot } from './capture-now';
 import { pickElement } from './element-picker';
 import {
@@ -18,6 +20,14 @@ import {
 } from './element-share';
 import { captureElementScreenshot } from './screenshot-capture';
 import { QitsBearerFetch } from './sign-in/bearer-fetch';
+import { QitsTokens } from './sign-in/qits-tokens';
+import { QITS_SIGN_IN, resolveTrustedWorkspacesOrigin } from './sign-in/sign-in-settings';
+import { QitsAgentVoiceService } from './voice/agent-voice.service';
+import {
+  filterVoiceLiveAgents,
+  type QitsListedVoiceAgent,
+  type QitsVoiceAgent,
+} from './voice/voice-agents';
 
 export const CAPTURE_TOAST_AUTO_DISMISS_MS = 5_000;
 
@@ -68,6 +78,7 @@ type CaptureButtonState =
   host: {
     'data-qits-pick-overlay': '',
     '(document:keydown.escape)': 'onEscape($event)',
+    '(document:pointerdown)': 'onDocumentPointerDown($event)',
   },
   template: `
     @if (state() === 'annotating') {
@@ -216,71 +227,226 @@ type CaptureButtonState =
         </form>
       </div>
     }
-    @if (toast(); as currentToast) {
-      <div
-        class="qits-capture-toast"
-        [class.qits-capture-filed]="currentToast.kind === 'success'"
-        [attr.role]="currentToast.kind === 'success' ? 'status' : 'alert'"
-      >
-        <span class="qits-capture-toast-message">{{ currentToast.message }}</span>
+    @if (hasAgentsVoice) {
+      <div class="qits-agents-dock" data-qits-pick-overlay="">
+        @if (agentsOpen()) {
+          <div
+            class="qits-agents-popover"
+            data-qits-pick-overlay=""
+            role="region"
+            aria-label="Voice Live agents"
+          >
+            <div class="qits-agents-popover-header">
+              <span class="qits-agents-popover-title">Agents</span>
+              <div class="qits-agents-popover-actions">
+                <button
+                  type="button"
+                  class="qits-agents-icon-action qits-agents-refresh"
+                  aria-label="Refresh agents"
+                  title="Refresh agents"
+                  [disabled]="agentsLoading()"
+                  (click)="loadVoiceAgents()"
+                >
+                  &#x21bb;
+                </button>
+                <button
+                  type="button"
+                  class="qits-agents-icon-action qits-agents-close"
+                  aria-label="Close agents menu"
+                  title="Close"
+                  (click)="closeAgentsMenu()"
+                >
+                  &times;
+                </button>
+              </div>
+            </div>
+            @if (voice.active()) {
+              <div class="qits-agents-active" role="status">
+                <div class="qits-agents-active-info">
+                  <span
+                    class="qits-agents-status-dot"
+                    [class.qits-agents-status-dot-live]="voice.live() && !voice.muted()"
+                    [class.qits-agents-status-dot-muted]="voice.muted()"
+                    aria-hidden="true"
+                  ></span>
+                  <div class="qits-agents-active-text">
+                    <span class="qits-agents-active-name">{{ voice.activeAgentLabel() }}</span>
+                    <span class="qits-agents-active-meta">
+                      {{ voiceStatusLabel() }}
+                      @if (voice.activeHarness(); as harness) {
+                        &middot; {{ harness }}
+                      }
+                    </span>
+                  </div>
+                </div>
+                <div class="qits-agents-active-controls">
+                  <button
+                    type="button"
+                    class="qits-agents-control qits-agents-mute"
+                    [class.qits-agents-control-muted]="voice.muted()"
+                    [attr.aria-pressed]="voice.muted()"
+                    (click)="toggleVoiceMute()"
+                  >
+                    {{ voice.muted() ? 'Unmute' : 'Mute' }}
+                  </button>
+                  <button
+                    type="button"
+                    class="qits-agents-control qits-agents-stop"
+                    (click)="stopVoice()"
+                  >
+                    Stop
+                  </button>
+                </div>
+              </div>
+            }
+            @if (voice.error(); as voiceErr) {
+              <div class="qits-agents-voice-error" role="alert">{{ voiceErr }}</div>
+            }
+            @if (voice.hint(); as voiceHint) {
+              <div class="qits-agents-voice-hint" role="status">{{ voiceHint }}</div>
+            }
+            <div class="qits-agents-popover-body">
+              @if (agentsLoading() && voiceAgents().length === 0) {
+                <p class="qits-agents-status" role="status">Loading agents…</p>
+              } @else if (agentsError(); as loadError) {
+                <div class="qits-agents-error" role="alert">
+                  <span>{{ loadError }}</span>
+                  <button type="button" class="qits-agents-retry" (click)="loadVoiceAgents()">
+                    Retry
+                  </button>
+                </div>
+              } @else if (voiceAgents().length === 0) {
+                <p class="qits-agents-empty" role="status">No running AGY or CLAUDE agents</p>
+              } @else {
+                <ul class="qits-agents-list">
+                  @for (agent of voiceAgents(); track agent.agentId) {
+                    <li>
+                      <button
+                        type="button"
+                        class="qits-agent-item"
+                        [class.qits-agent-item-active]="voice.activeAgentId() === agent.agentId"
+                        [attr.aria-current]="
+                          voice.activeAgentId() === agent.agentId ? 'true' : null
+                        "
+                        (click)="startVoiceForAgent(agent)"
+                      >
+                        <span class="qits-agent-item-main">
+                          <span class="qits-agent-title">{{ agent.title }}</span>
+                          @if (agent.detail) {
+                            <span class="qits-agent-detail">{{ agent.detail }}</span>
+                          }
+                        </span>
+                        <span class="qits-agent-action">
+                          @if (voice.activeAgentId() === agent.agentId) {
+                            {{ voiceStatusLabel() }}
+                          } @else {
+                            Voice
+                          }
+                        </span>
+                      </button>
+                    </li>
+                  }
+                </ul>
+              }
+            </div>
+          </div>
+        }
         <button
           type="button"
-          class="qits-capture-toast-close"
-          aria-label="Dismiss notification"
-          title="Dismiss"
-          (click)="dismissToast()"
+          class="qits-agents-button"
+          [class.qits-agents-open]="agentsOpen()"
+          [class.qits-agents-live]="voice.active()"
+          [class.qits-agents-muted]="voice.active() && voice.muted()"
+          [disabled]="isFlowActive()"
+          [attr.aria-expanded]="agentsOpen()"
+          aria-haspopup="true"
+          [attr.aria-label]="agentsButtonLabel()"
+          [attr.title]="agentsButtonLabel()"
+          (click)="toggleAgentsMenu()"
         >
-          &times;
+          <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
+            <path
+              fill="currentColor"
+              d="M12 3a7 7 0 0 0-7 7v4a3 3 0 0 0 3 3h1v-6H7v-1a5 5 0 0 1 10 0v1h-2v6h1a3 3 0 0 0 3-3v-4a7 7 0 0 0-7-7zm-1 15h2v2h-2v-2z"
+            />
+          </svg>
+          @if (voice.active()) {
+            <span
+              class="qits-agents-badge"
+              [class.qits-agents-badge-muted]="voice.muted()"
+              aria-hidden="true"
+            ></span>
+          }
         </button>
       </div>
     }
-    <button
-      type="button"
-      class="qits-capture-button"
-      [class.qits-capture-busy]="state() === 'busy' || state() === 'capturing'"
-      [class.qits-capture-picking]="state() === 'picking'"
-      [disabled]="isFlowActive()"
-      (click)="capture()"
-      aria-label="Capture this page into qits"
-      title="Capture this page into qits"
-    >
-      @if (state() === 'busy' || state() === 'capturing') {
-        <span class="qits-capture-spinner" aria-hidden="true"></span>
-      } @else {
-        <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
-          <path
-            fill="currentColor"
-            d="M9.4 4l-1.8 2H4a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V8a2 2 0
-               0 0-2-2h-3.6l-1.8-2H9.4zM12 9a4.5 4.5 0 1 1 0 9 4.5 4.5 0 0 1 0-9zm0 2a2.5
-               2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5z"
-          />
-        </svg>
+    <div class="qits-capture-row">
+      @if (toast(); as currentToast) {
+        <div
+          class="qits-capture-toast"
+          [class.qits-capture-filed]="currentToast.kind === 'success'"
+          [attr.role]="currentToast.kind === 'success' ? 'status' : 'alert'"
+        >
+          <span class="qits-capture-toast-message">{{ currentToast.message }}</span>
+          <button
+            type="button"
+            class="qits-capture-toast-close"
+            aria-label="Dismiss notification"
+            title="Dismiss"
+            (click)="dismissToast()"
+          >
+            &times;
+          </button>
+        </div>
       }
-    </button>
-    @if (hasElementShare) {
       <button
         type="button"
-        class="qits-capture-button qits-element-share-button"
-        [class.qits-capture-busy]="state() === 'share-capturing' || state() === 'share-sending'"
-        [class.qits-capture-picking]="state() === 'share-picking'"
+        class="qits-capture-button"
+        [class.qits-capture-busy]="state() === 'busy' || state() === 'capturing'"
+        [class.qits-capture-picking]="state() === 'picking'"
         [disabled]="isFlowActive()"
-        (click)="shareElement()"
-        aria-label="Send element screenshot to an agent"
-        title="Send element screenshot to an agent"
+        (click)="capture()"
+        aria-label="Capture this page into qits"
+        title="Capture this page into qits"
       >
-        @if (state() === 'share-capturing' || state() === 'share-sending') {
+        @if (state() === 'busy' || state() === 'capturing') {
           <span class="qits-capture-spinner" aria-hidden="true"></span>
         } @else {
           <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
             <path
               fill="currentColor"
-              d="M4 4h5v2H6v3H4V4zm11 0h5v5h-2V6h-3V4zM4 15h2v3h3v2H4v-5zm7.5-3.5L21 15l-4.2
-                 1.4L15.4 21l-3.9-9.5z"
+              d="M9.4 4l-1.8 2H4a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V8a2 2 0
+                 0 0-2-2h-3.6l-1.8-2H9.4zM12 9a4.5 4.5 0 1 1 0 9 4.5 4.5 0 0 1 0-9zm0 2a2.5
+                 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5z"
             />
           </svg>
         }
       </button>
-    }
+      @if (hasElementShare) {
+        <button
+          type="button"
+          class="qits-capture-button qits-element-share-button"
+          [class.qits-capture-busy]="state() === 'share-capturing' || state() === 'share-sending'"
+          [class.qits-capture-picking]="state() === 'share-picking'"
+          [disabled]="isFlowActive()"
+          (click)="shareElement()"
+          aria-label="Send element screenshot to an agent"
+          title="Send element screenshot to an agent"
+        >
+          @if (state() === 'share-capturing' || state() === 'share-sending') {
+            <span class="qits-capture-spinner" aria-hidden="true"></span>
+          } @else {
+            <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
+              <path
+                fill="currentColor"
+                d="M4 4h5v2H6v3H4V4zm11 0h5v5h-2V6h-3V4zM4 15h2v3h3v2H4v-5zm7.5-3.5L21 15l-4.2
+                   1.4L15.4 21l-3.9-9.5z"
+              />
+            </svg>
+          }
+        </button>
+      }
+    </div>
   `,
   styles: `
     :host {
@@ -289,9 +455,320 @@ type CaptureButtonState =
       left: 16px;
       z-index: 2147483000;
       display: flex;
-      align-items: center;
+      flex-direction: column;
+      align-items: flex-start;
       gap: 8px;
       font-family: system-ui, sans-serif;
+    }
+    .qits-capture-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .qits-agents-dock {
+      position: relative;
+      display: flex;
+      align-items: center;
+    }
+    .qits-agents-button {
+      position: relative;
+      width: 44px;
+      height: 44px;
+      border: none;
+      border-radius: 50%;
+      background: #1f2937;
+      color: #f9fafb;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+    }
+    .qits-agents-button:hover:not(:disabled) {
+      background: #374151;
+    }
+    .qits-agents-button:disabled {
+      opacity: 0.7;
+    }
+    .qits-agents-button.qits-agents-open {
+      background: #374151;
+    }
+    .qits-agents-button.qits-agents-live {
+      background: #991b1b;
+    }
+    .qits-agents-button.qits-agents-live:hover:not(:disabled) {
+      background: #b91c1c;
+    }
+    .qits-agents-button.qits-agents-muted {
+      background: #92400e;
+    }
+    .qits-agents-button.qits-agents-muted:hover:not(:disabled) {
+      background: #b45309;
+    }
+    .qits-agents-badge {
+      position: absolute;
+      top: 2px;
+      right: 2px;
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: #ef4444;
+      border: 2px solid #f9fafb;
+      box-sizing: border-box;
+    }
+    .qits-agents-badge-muted {
+      background: #f59e0b;
+    }
+    .qits-agents-popover {
+      position: absolute;
+      bottom: calc(100% + 8px);
+      left: 0;
+      width: min(320px, calc(100vw - 32px));
+      max-height: min(420px, calc(100vh - 140px));
+      background: #1f2937;
+      color: #f9fafb;
+      border: 1px solid #374151;
+      border-radius: 10px;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      box-sizing: border-box;
+    }
+    .qits-agents-popover-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 10px 12px;
+      border-bottom: 1px solid #374151;
+    }
+    .qits-agents-popover-title {
+      font-size: 14px;
+      font-weight: 600;
+    }
+    .qits-agents-popover-actions {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+    }
+    .qits-agents-icon-action {
+      width: 24px;
+      height: 24px;
+      border: none;
+      border-radius: 5px;
+      background: transparent;
+      color: #d1d5db;
+      font:
+        15px/1 system-ui,
+        sans-serif;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .qits-agents-icon-action:hover:not(:disabled) {
+      background: #374151;
+      color: #f9fafb;
+    }
+    .qits-agents-icon-action:disabled {
+      opacity: 0.5;
+      cursor: default;
+    }
+    .qits-agents-active {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 10px 12px;
+      background: #111827;
+      border-bottom: 1px solid #374151;
+    }
+    .qits-agents-active-info {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+    .qits-agents-status-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      flex-shrink: 0;
+      background: #9ca3af;
+    }
+    .qits-agents-status-dot-live {
+      background: #ef4444;
+    }
+    .qits-agents-status-dot-muted {
+      background: #f59e0b;
+    }
+    .qits-agents-active-text {
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+    }
+    .qits-agents-active-name {
+      font-size: 13px;
+      font-weight: 600;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .qits-agents-active-meta {
+      font-size: 11px;
+      color: #9ca3af;
+    }
+    .qits-agents-active-controls {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+    .qits-agents-control {
+      border: 1px solid #4b5563;
+      border-radius: 6px;
+      background: #1f2937;
+      color: #f9fafb;
+      padding: 4px 9px;
+      font:
+        12px/1.2 system-ui,
+        sans-serif;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    .qits-agents-control:hover {
+      background: #374151;
+    }
+    .qits-agents-control-muted {
+      border-color: #d97706;
+      background: #78350f;
+      color: #fef3c7;
+    }
+    .qits-agents-control-muted:hover {
+      background: #92400e;
+    }
+    .qits-agents-stop {
+      border-color: #dc2626;
+      background: #991b1b;
+      color: #fef2f2;
+    }
+    .qits-agents-stop:hover {
+      background: #b91c1c;
+    }
+    .qits-agents-voice-error {
+      padding: 8px 12px;
+      background: #7f1d1d;
+      color: #fef2f2;
+      font-size: 12px;
+      line-height: 1.35;
+      border-bottom: 1px solid #991b1b;
+    }
+    .qits-agents-voice-hint {
+      padding: 8px 12px;
+      background: #111827;
+      color: #fde68a;
+      font-size: 12px;
+      line-height: 1.35;
+      border-bottom: 1px solid #374151;
+    }
+    .qits-agents-popover-body {
+      overflow-y: auto;
+      padding: 6px;
+    }
+    .qits-agents-status,
+    .qits-agents-empty {
+      margin: 0;
+      padding: 12px 8px;
+      font-size: 13px;
+      color: #d1d5db;
+      text-align: center;
+    }
+    .qits-agents-error {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 8px 10px;
+      border-radius: 6px;
+      background: #7f1d1d;
+      color: #fef2f2;
+      font-size: 12px;
+    }
+    .qits-agents-retry {
+      border: 1px solid rgba(254, 242, 242, 0.35);
+      border-radius: 5px;
+      background: transparent;
+      color: inherit;
+      padding: 3px 8px;
+      font:
+        12px/1.2 system-ui,
+        sans-serif;
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+    .qits-agents-retry:hover {
+      background: rgba(255, 255, 255, 0.12);
+    }
+    .qits-agents-list {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .qits-agent-item {
+      width: 100%;
+      border: 1px solid transparent;
+      border-radius: 7px;
+      background: transparent;
+      color: #f9fafb;
+      padding: 8px 10px;
+      text-align: left;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      box-sizing: border-box;
+      font:
+        13px/1.3 system-ui,
+        sans-serif;
+    }
+    .qits-agent-item:hover {
+      background: #374151;
+    }
+    .qits-agent-item-active {
+      background: rgba(153, 27, 27, 0.25);
+      border-color: rgba(239, 68, 68, 0.5);
+    }
+    .qits-agent-item-main {
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+    }
+    .qits-agent-title {
+      font-weight: 500;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .qits-agent-detail {
+      font-size: 11px;
+      color: #9ca3af;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .qits-agent-action {
+      font-size: 11px;
+      font-weight: 600;
+      color: #bfdbfe;
+      flex-shrink: 0;
+    }
+    .qits-agent-item-active .qits-agent-action {
+      color: #fca5a5;
     }
     .qits-capture-button {
       width: 44px;
@@ -599,18 +1076,31 @@ type CaptureButtonState =
 })
 export class QitsCaptureButton {
   private readonly bearerFetch = inject(QitsBearerFetch, { optional: true });
+  private readonly tokens = inject(QitsTokens, { optional: true });
+  private readonly signInSettings = inject(QITS_SIGN_IN, { optional: true });
+  private readonly document = inject(DOCUMENT);
+  private readonly hostRef = inject(ElementRef<HTMLElement>);
   private readonly elementShare = inject(QITS_ELEMENT_SHARE, { optional: true });
   private readonly toastAutoDismissMs = inject(CAPTURE_TOAST_TIMEOUT_MS);
   private readonly destroyRef = inject(DestroyRef);
+  protected readonly voice = inject(QitsAgentVoiceService);
   private readonly noteInput = viewChild<ElementRef<HTMLTextAreaElement>>('noteInput');
   private pendingSnapshot: CaptureSnapshot | undefined;
   private toastTimer: ReturnType<typeof setTimeout> | null = null;
+  private agentsFetchSeq = 0;
   private clearedInDialog = false;
   private destroyed = false;
 
+  protected readonly workspacesOrigin = this.resolveWorkspacesOrigin();
+  protected readonly hasAgentsVoice = this.workspacesOrigin !== null;
   protected readonly hasElementShare = this.elementShare !== null;
   protected readonly canPersistTarget =
     typeof this.elementShare?.setPersistedTargetId === 'function';
+
+  protected readonly agentsOpen = signal(false);
+  protected readonly agentsLoading = signal(false);
+  protected readonly agentsError = signal<string | null>(null);
+  protected readonly voiceAgents = signal<readonly QitsVoiceAgent[]>([]);
 
   protected readonly state = signal<CaptureButtonState>('idle');
   protected readonly filed = signal('');
@@ -676,6 +1166,26 @@ export class QitsCaptureButton {
       this.selectedTargetId().length > 0,
   );
 
+  protected readonly voiceStatusLabel = computed(() => {
+    switch (this.voice.state()) {
+      case 'requesting-mic':
+        return 'Starting mic…';
+      case 'connecting':
+        return 'Connecting…';
+      case 'live':
+        return this.voice.muted() ? 'Muted' : 'Live';
+      default:
+        return '';
+    }
+  });
+
+  protected readonly agentsButtonLabel = computed(() => {
+    if (!this.voice.active()) {
+      return 'Agents';
+    }
+    return this.voice.muted() ? 'Agents — Voice Live muted' : 'Agents — Voice Live active';
+  });
+
   constructor() {
     this.destroyRef.onDestroy(() => {
       this.destroyed = true;
@@ -705,6 +1215,7 @@ export class QitsCaptureButton {
     if (this.isFlowActive()) {
       return;
     }
+    this.closeAgentsMenu();
     this.clearToastTimer();
     this.filed.set('');
     this.note.set('');
@@ -743,6 +1254,7 @@ export class QitsCaptureButton {
     if (!this.elementShare || this.isFlowActive()) {
       return;
     }
+    this.closeAgentsMenu();
     this.clearToastTimer();
     this.filed.set('');
     this.shareSummary.set('');
@@ -862,6 +1374,96 @@ export class QitsCaptureButton {
     }
   }
 
+  protected toggleAgentsMenu(): void {
+    if (!this.hasAgentsVoice || this.isFlowActive()) {
+      return;
+    }
+    if (this.agentsOpen()) {
+      this.closeAgentsMenu();
+      return;
+    }
+    this.agentsOpen.set(true);
+    void this.loadVoiceAgents();
+  }
+
+  protected closeAgentsMenu(): void {
+    this.agentsOpen.set(false);
+  }
+
+  protected onDocumentPointerDown(event: Event): void {
+    if (!this.agentsOpen()) {
+      return;
+    }
+    const target = event.target;
+    if (target instanceof Node && this.hostRef.nativeElement.contains(target)) {
+      return;
+    }
+    this.closeAgentsMenu();
+  }
+
+  protected async loadVoiceAgents(): Promise<void> {
+    if (!this.workspacesOrigin || !this.bearerFetch) {
+      return;
+    }
+    const seq = ++this.agentsFetchSeq;
+    this.agentsLoading.set(true);
+    this.agentsError.set(null);
+    try {
+      const response = await this.bearerFetch.fetch(
+        `${this.workspacesOrigin}/workspaces/api/agents?state=ACTIVE`,
+        {
+          credentials: 'omit',
+          headers: { accept: 'application/json' },
+        },
+      );
+      if (this.destroyed || seq !== this.agentsFetchSeq) {
+        return;
+      }
+      if (!response.ok) {
+        throw new Error(`Could not load agents (HTTP ${response.status}).`);
+      }
+      const body = (await response.json()) as { agents?: readonly QitsListedVoiceAgent[] } | null;
+      if (this.destroyed || seq !== this.agentsFetchSeq) {
+        return;
+      }
+      this.voiceAgents.set(filterVoiceLiveAgents(body?.agents));
+    } catch (err) {
+      if (this.destroyed || seq !== this.agentsFetchSeq) {
+        return;
+      }
+      this.agentsError.set(formatError(err, 'Could not load active agents.'));
+    } finally {
+      if (!this.destroyed && seq === this.agentsFetchSeq) {
+        this.agentsLoading.set(false);
+      }
+    }
+  }
+
+  protected startVoiceForAgent(agent: QitsVoiceAgent): void {
+    if (!this.workspacesOrigin) {
+      return;
+    }
+    if (this.voice.active() && this.voice.activeAgentId() === agent.agentId) {
+      return;
+    }
+    // Start synchronously from the click gesture so AudioContext unlocks immediately.
+    void this.voice.start({
+      workspacesOrigin: this.workspacesOrigin,
+      agentId: agent.agentId,
+      agentLabel: agent.title,
+      harness: agent.harness,
+      sessionOrigin: 'dock',
+    });
+  }
+
+  protected toggleVoiceMute(): void {
+    this.voice.toggleMute();
+  }
+
+  protected stopVoice(): void {
+    this.voice.stop({ sendStopCommand: true });
+  }
+
   protected onEscape(event: Event): void {
     if (this.state() === 'annotating') {
       event.preventDefault();
@@ -871,6 +1473,11 @@ export class QitsCaptureButton {
     if (this.state() === 'share-preview') {
       event.preventDefault();
       this.cancelElementShare();
+      return;
+    }
+    if (this.agentsOpen()) {
+      event.preventDefault();
+      this.closeAgentsMenu();
     }
   }
 
@@ -1004,6 +1611,15 @@ export class QitsCaptureButton {
     }
     const trimmed = id.trim();
     return trimmed.length > 0 ? trimmed : null;
+  }
+
+  private resolveWorkspacesOrigin(): string | null {
+    if (!this.bearerFetch || !this.tokens) {
+      return null;
+    }
+    const ingestUrl = captureRelay()?.ingestUrl;
+    const pageHref = this.document.location?.href ?? '';
+    return resolveTrustedWorkspacesOrigin(ingestUrl, pageHref, this.signInSettings);
   }
 
   private clearSharePreviewState(): void {

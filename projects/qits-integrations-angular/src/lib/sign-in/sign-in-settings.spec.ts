@@ -6,7 +6,13 @@ import { QITS_WEB_SOCKET } from './bearer-web-socket';
 import { QITS_EVENT_SOURCE } from './fetch-event-source';
 import { provideQitsBearerSignIn } from './provide-qits-bearer-sign-in';
 import { QitsTokens } from './qits-tokens';
-import { isPlatformUrl, platformDomainOf, QITS_SIGN_IN } from './sign-in-settings';
+import {
+  isPlatformSocketUrl,
+  isPlatformUrl,
+  platformDomainOf,
+  QITS_SIGN_IN,
+  resolveTrustedWorkspacesOrigin,
+} from './sign-in-settings';
 import type { QitsBearerSignInOptions } from './sign-in-settings';
 
 describe('platformDomainOf', () => {
@@ -206,6 +212,30 @@ describe('provideQitsBearerSignIn', () => {
     );
   });
 
+  it('derives platformDomain qits.<domain> from idpOrigin on private sibling subdomains (qits-6140)', () => {
+    expect(
+      settings(
+        { clientId: 'qits-spa', idpOrigin: 'https://idp.qits.example.org/' },
+        'app.myproj.example.org',
+      ),
+    ).toEqual({
+      clientId: 'qits-spa',
+      platformDomain: 'qits.example.org',
+      idpOrigin: 'https://idp.qits.example.org',
+    });
+    TestBed.resetTestingModule();
+    expect(
+      settings(
+        { clientId: 'qits-spa', idpOrigin: 'https://idp.qits.example.org' },
+        'myproj.example.org',
+      ),
+    ).toEqual({
+      clientId: 'qits-spa',
+      platformDomain: 'qits.example.org',
+      idpOrigin: 'https://idp.qits.example.org',
+    });
+  });
+
   it('refuses a missing client id', () => {
     expect(() => settings({ clientId: '' })).toThrow(/clientId/);
   });
@@ -349,5 +379,162 @@ describe('provideQitsBearerSignIn', () => {
     expect(routes([{ path: 'auth/callback', redirectTo: '' }]).length).toBe(1);
     TestBed.resetTestingModule();
     expect(routes([{ path: '**', redirectTo: '' }], false).map((r) => r.path)).toEqual(['**']);
+  });
+});
+
+describe('resolveTrustedWorkspacesOrigin (qits-6140)', () => {
+  const INGEST = 'https://workspaces.qits.example.org/workspaces/api/capture';
+  const SETTINGS = {
+    clientId: 'qits-spa',
+    platformDomain: 'qits.example.org',
+    idpOrigin: 'https://idp.qits.example.org',
+  };
+
+  it('admits platform hosts, private sibling subdomains, and loopback against workspaces.qits.<domain>', () => {
+    for (const page of [
+      'https://qits.example.org/',
+      'https://ci.qits.example.org/runs',
+      'https://workspaces.qits.example.org/agents',
+      'https://myproj.example.org/',
+      'https://app.myproj.example.org/dashboard',
+      'http://localhost:4200/',
+      'http://localhost/app',
+      'http://127.0.0.1:4200/app',
+    ]) {
+      expect(resolveTrustedWorkspacesOrigin(INGEST, page, SETTINGS), page).toBe(
+        'https://workspaces.qits.example.org',
+      );
+    }
+  });
+
+  it('admits loopback ingestUrl only when the page is also loopback', () => {
+    expect(
+      resolveTrustedWorkspacesOrigin(
+        'http://localhost:8080/workspaces/api/capture',
+        'http://localhost:4200/app',
+        SETTINGS,
+      ),
+    ).toBe('http://localhost:8080');
+    expect(
+      resolveTrustedWorkspacesOrigin(
+        'http://127.0.0.1:8080/workspaces/api/capture',
+        'http://localhost:4200/app',
+      ),
+    ).toBe('http://127.0.0.1:8080');
+    expect(
+      resolveTrustedWorkspacesOrigin(
+        'http://localhost:8080/workspaces/api/capture',
+        'https://app.myproj.example.org/',
+        SETTINGS,
+      ),
+    ).toBeNull();
+  });
+
+  it('rejects public, nodes, node, multi-label, apex, non-HTTPS, ports, userinfo, non-ASCII, and foreign pages', () => {
+    for (const page of [
+      'https://public.example.org/',
+      'https://app.public.example.org/',
+      'https://a.b.public.example.org/',
+      'https://public.qits.example.org/',
+      'https://a.public.qits.example.org/',
+      'https://nodes.example.org/',
+      'https://web1.nodes.example.org/',
+      'https://public.web1.nodes.example.org/',
+      'https://node.example.org/',
+      'https://a.node.example.org/',
+      'https://a.b.qits.example.org/',
+      'https://a.b.c.example.org/',
+      'https://example.org/',
+      'http://app.myproj.example.org/',
+      'https://app.myproj.example.org:8443/',
+      'https://app.myproj.example.org:443/',
+      'https://app.myproj.example.org./',
+      'https://user:pw@app.myproj.example.org/',
+      'https://\uff50ublic.example.org/',
+      'https://evil.example/',
+      'https://app.myproj.example.org.evil/',
+      'null',
+      '',
+    ]) {
+      expect(resolveTrustedWorkspacesOrigin(INGEST, page, SETTINGS), page).toBeNull();
+    }
+  });
+
+  it('rejects untrusted ingest URLs and mismatched sign-in settings', () => {
+    const page = 'https://app.myproj.example.org/';
+    for (const badIngest of [
+      '',
+      'http://workspaces.qits.example.org/workspaces/api/capture',
+      'https://workspaces.qits.example.org:8443/workspaces/api/capture',
+      'https://workspaces.qits.example.org:443/workspaces/api/capture',
+      'https://workspaces.qits.example.org./workspaces/api/capture',
+      'https://user:pw@workspaces.qits.example.org/workspaces/api/capture',
+      'https://other.qits.example.org/workspaces/api/capture',
+      'https://workspaces.qits.dev/workspaces/api/capture',
+      'https://workspaces.qits.evil.org/workspaces/api/capture',
+      'http://qits:8080/api/capture',
+    ]) {
+      expect(resolveTrustedWorkspacesOrigin(badIngest, page, SETTINGS), badIngest).toBeNull();
+    }
+
+    expect(
+      resolveTrustedWorkspacesOrigin(INGEST, page, {
+        clientId: 'qits-spa',
+        platformDomain: 'qits.other.org',
+        idpOrigin: 'https://idp.qits.other.org',
+      }),
+    ).toBeNull();
+    expect(
+      resolveTrustedWorkspacesOrigin(INGEST, page, {
+        clientId: 'qits-spa',
+        platformDomain: 'myproj.example.org',
+        idpOrigin: 'https://idp.myproj.example.org',
+      }),
+    ).toBeNull();
+    expect(
+      resolveTrustedWorkspacesOrigin(INGEST, page, {
+        clientId: 'qits-spa',
+        platformDomain: 'qits.example.org',
+        idpOrigin: 'https://idp.qits.other.org',
+      }),
+    ).toBeNull();
+    expect(
+      resolveTrustedWorkspacesOrigin(INGEST, page, {
+        clientId: 'qits-spa',
+        platformDomain: '',
+        idpOrigin: '',
+      }),
+    ).toBeNull();
+  });
+
+  it('rejects non-ws schemes in isPlatformSocketUrl and admits sibling-derived platformDomain sockets', () => {
+    expect(
+      isPlatformSocketUrl(
+        'https://workspaces.qits.example.org/workspaces/agent/a1/audio',
+        'https://app.myproj.example.org/',
+        'qits.example.org',
+      ),
+    ).toBe(false);
+    expect(
+      isPlatformSocketUrl(
+        'wss://workspaces.qits.example.org/workspaces/agent/a1/audio',
+        'https://app.myproj.example.org/',
+        'qits.example.org',
+      ),
+    ).toBe(true);
+    expect(
+      isPlatformSocketUrl(
+        'ws://localhost:8080/workspaces/agent/a1/audio',
+        'http://localhost:4200/',
+        'qits.example.org',
+      ),
+    ).toBe(true);
+    expect(
+      isPlatformSocketUrl(
+        'ws://localhost:8080/workspaces/agent/a1/audio',
+        'https://app.myproj.example.org/',
+        'qits.example.org',
+      ),
+    ).toBe(false);
   });
 });
