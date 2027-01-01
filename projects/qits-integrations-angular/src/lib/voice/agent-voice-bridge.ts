@@ -48,6 +48,7 @@ export const MIC_CLASSIFICATION_DELAY_MS = 150;
 export const NO_OPEN_HINT_DELAY_MS = 5_000;
 
 export const SUPERSEDED_ERROR = 'Voice audio was taken over by another session.';
+export const MIC_DISCONNECTED_ERROR = 'Microphone disconnected unexpectedly.';
 export const NO_OPEN_HINT =
   'Waiting for Antigravity audio… If a menu or compose box is open, close it or run /voice live.';
 export const CLAUDE_NO_OPEN_HINT =
@@ -180,7 +181,10 @@ export class AgentVoiceBridge {
 
     this._state.set('requesting-mic');
     try {
-      await engine.startCapture((pcmChunk) => this.handleMicChunk(gen, pcmChunk));
+      await engine.startCapture(
+        (pcmChunk) => this.handleMicChunk(gen, pcmChunk),
+        () => this.handleMicEnded(gen),
+      );
     } catch (error) {
       if (gen !== this.sessionGen) {
         engine.dispose();
@@ -207,7 +211,7 @@ export class AgentVoiceBridge {
     } catch (error) {
       const message = errorMessage(error, 'Could not open voice audio connection.');
       recordVoiceError({ stage: 'ws-open', errorKind: 'ws-failed', message, error });
-      this.cleanupResources();
+      this.cleanupResources(true);
       this.fail(gen, message);
       return;
     }
@@ -259,7 +263,7 @@ export class AgentVoiceBridge {
       const previousState = this._state();
       const hadError = this.sawSocketError;
       this.sessionGen++;
-      this.cleanupResources();
+      this.cleanupResources(true);
 
       if (event.code === 1000 && event.reason === 'superseded') {
         this._error.set(SUPERSEDED_ERROR);
@@ -327,6 +331,22 @@ export class AgentVoiceBridge {
     this._error.set(null);
     this._hint.set(null);
     this._state.set('idle');
+  }
+
+  private handleMicEnded(gen: number): void {
+    if (gen !== this.sessionGen) return;
+    const state = this._state();
+    if (state !== 'connecting' && state !== 'live') return;
+    this.sessionGen++;
+    recordVoiceError({
+      stage: 'capture',
+      errorKind: 'mic-failed',
+      message: MIC_DISCONNECTED_ERROR,
+    });
+    this.cleanupResources(true);
+    this._error.set(MIC_DISCONNECTED_ERROR);
+    this._hint.set(null);
+    this._state.set('error');
   }
 
   private handleMicChunk(gen: number, pcmChunk: Uint8Array): void {
@@ -524,7 +544,7 @@ export class AgentVoiceBridge {
     this._state.set('error');
   }
 
-  private cleanupResources(): void {
+  private cleanupResources(playDisconnectCue = false): void {
     this.clearNoOpenTimer();
     for (const entry of this.streams.values()) {
       if (entry.timer !== null) {
@@ -554,6 +574,13 @@ export class AgentVoiceBridge {
     if (this.engine) {
       const engine = this.engine;
       this.engine = null;
+      if (playDisconnectCue) {
+        try {
+          engine.playDisconnectCue?.();
+        } catch {
+          // Disconnect cue must never interfere with teardown.
+        }
+      }
       engine.dispose();
     }
   }

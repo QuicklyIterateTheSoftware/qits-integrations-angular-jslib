@@ -62,6 +62,23 @@ const JITTER_MIN_HEADROOM_S = 0.01;
 const JITTER_PRIME_CUSHION_S = 0.05;
 const MAX_QUEUED_LOOKAHEAD_S = 2.0;
 
+/**
+ * Descending two-tone sine chime played when Voice Live drops unexpectedly (qits-6167):
+ * 440 Hz for 130 ms, 20 ms gap, 330 Hz for 170 ms (320 ms total) with click-free gain envelopes.
+ */
+const DISCONNECT_CUE_TONES: readonly {
+  readonly frequencyHz: number;
+  readonly startOffsetS: number;
+  readonly durationS: number;
+}[] = [
+  { frequencyHz: 440, startOffsetS: 0, durationS: 0.13 },
+  { frequencyHz: 330, startOffsetS: 0.15, durationS: 0.17 },
+];
+const DISCONNECT_CUE_PEAK_GAIN = 0.18;
+const DISCONNECT_CUE_ATTACK_S = 0.012;
+const DISCONNECT_CUE_RELEASE_S = 0.04;
+const DISCONNECT_CUE_FALLBACK_CLOSE_MS = 440;
+
 type AudioContextConstructor = typeof AudioContext;
 
 function resolveAudioContextCtor(): AudioContextConstructor | null {
@@ -193,6 +210,7 @@ export class BrowserAgentAudioEngine implements AgentAudioEngine {
   private workletNode: AudioWorkletNode | null = null;
   private silentGain: GainNode | null = null;
   private readonly activeSources = new Set<AudioBufferSourceNode>();
+  private readonly trackEndCleanups: (() => void)[] = [];
   private nextPlayTime = 0;
   private muted = false;
   private disposed = false;
@@ -223,7 +241,10 @@ export class BrowserAgentAudioEngine implements AgentAudioEngine {
     }
   }
 
-  async startCapture(onChunk: (pcm16kS16Le: Uint8Array) => void): Promise<void> {
+  async startCapture(
+    onChunk: (pcm16kS16Le: Uint8Array) => void,
+    onEnded?: () => void,
+  ): Promise<void> {
     if (this.disposed) return;
     if (
       typeof navigator === 'undefined' ||
@@ -331,6 +352,32 @@ export class BrowserAgentAudioEngine implements AgentAudioEngine {
         cause: error,
       });
     }
+
+    if (onEnded) {
+      let captureActive = true;
+      const handleTrackEnded = (): void => {
+        if (!captureActive || this.disposed) return;
+        captureActive = false;
+        onEnded();
+      };
+      this.trackEndCleanups.push(() => {
+        captureActive = false;
+      });
+      for (const track of stream.getAudioTracks()) {
+        if (typeof track.addEventListener === 'function') {
+          track.addEventListener('ended', handleTrackEnded);
+          this.trackEndCleanups.push(() => {
+            if (typeof track.removeEventListener === 'function') {
+              try {
+                track.removeEventListener('ended', handleTrackEnded);
+              } catch {
+                // Ignore listener cleanup errors.
+              }
+            }
+          });
+        }
+      }
+    }
   }
 
   playPcm(samples: Float32Array, sampleRate: number): void {
@@ -397,10 +444,132 @@ export class BrowserAgentAudioEngine implements AgentAudioEngine {
     this.nextPlayTime = 0;
   }
 
+  playDisconnectCue(): void {
+    if (this.disposed) return;
+
+    this.clearPlayback();
+    this.releaseCapture();
+
+    const ctx = this.context;
+    if (!ctx || ctx.state === 'closed') return;
+    this.context = null;
+
+    if (ctx.state === 'suspended') {
+      try {
+        void Promise.resolve(ctx.resume()).catch(() => undefined);
+      } catch {
+        // Best-effort resume.
+      }
+    }
+
+    const cueNodes: AudioNode[] = [];
+    const oscillators: OscillatorNode[] = [];
+    let closed = false;
+    let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
+    let finalOscillator: OscillatorNode | null = null;
+
+    const finalize = (): void => {
+      if (closed) return;
+      closed = true;
+      if (fallbackTimer !== null) {
+        clearTimeout(fallbackTimer);
+        fallbackTimer = null;
+      }
+      if (finalOscillator) {
+        finalOscillator.onended = null;
+      }
+      for (const node of cueNodes) {
+        try {
+          node.disconnect();
+        } catch {
+          // Ignore disconnect errors during cue teardown.
+        }
+      }
+      cueNodes.length = 0;
+      oscillators.length = 0;
+      if (ctx.state !== 'closed') {
+        try {
+          void Promise.resolve(ctx.close()).catch(() => undefined);
+        } catch {
+          // Ignore close errors during cue teardown.
+        }
+      }
+    };
+
+    try {
+      const baseTime = ctx.currentTime;
+      for (const tone of DISCONNECT_CUE_TONES) {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        oscillators.push(osc);
+        cueNodes.push(osc, gain);
+
+        const start = baseTime + tone.startOffsetS;
+        const end = start + tone.durationS;
+        const releaseStart = Math.max(
+          start + DISCONNECT_CUE_ATTACK_S,
+          end - DISCONNECT_CUE_RELEASE_S,
+        );
+
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(tone.frequencyHz, start);
+
+        gain.gain.setValueAtTime(0, start);
+        gain.gain.linearRampToValueAtTime(
+          DISCONNECT_CUE_PEAK_GAIN,
+          start + DISCONNECT_CUE_ATTACK_S,
+        );
+        gain.gain.setValueAtTime(DISCONNECT_CUE_PEAK_GAIN, releaseStart);
+        gain.gain.linearRampToValueAtTime(0, end);
+
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(start);
+        osc.stop(end);
+        finalOscillator = osc;
+      }
+
+      if (finalOscillator) {
+        finalOscillator.onended = finalize;
+      }
+      if (!closed) {
+        fallbackTimer = setTimeout(finalize, DISCONNECT_CUE_FALLBACK_CLOSE_MS);
+      }
+    } catch {
+      for (const osc of oscillators) {
+        try {
+          osc.stop();
+        } catch {
+          // Oscillator may not have started.
+        }
+      }
+      finalize();
+    }
+  }
+
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
     this.clearPlayback();
+    this.releaseCapture();
+    if (this.context) {
+      const ctx = this.context;
+      this.context = null;
+      if (ctx.state !== 'closed') {
+        try {
+          void Promise.resolve(ctx.close()).catch(() => undefined);
+        } catch {
+          // Ignore close errors during teardown.
+        }
+      }
+    }
+  }
+
+  private releaseCapture(): void {
+    for (const cleanup of this.trackEndCleanups) {
+      cleanup();
+    }
+    this.trackEndCleanups.length = 0;
 
     if (this.workletNode) {
       this.workletNode.port.onmessage = null;
@@ -430,13 +599,6 @@ export class BrowserAgentAudioEngine implements AgentAudioEngine {
     if (this.stream) {
       stopMediaStream(this.stream);
       this.stream = null;
-    }
-    if (this.context) {
-      const ctx = this.context;
-      this.context = null;
-      if (ctx.state !== 'closed') {
-        void ctx.close().catch(() => undefined);
-      }
     }
   }
 }

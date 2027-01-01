@@ -32,14 +32,23 @@ export interface AgentAudioEngine {
    * so autoplay policies allow immediate speaker playback.
    */
   unlock(): void;
-  /** Acquires the browser microphone and starts streaming 16 kHz mono s16le PCM chunks. */
-  startCapture(onChunk: (pcm16kS16Le: Uint8Array) => void): Promise<void>;
+  /**
+   * Acquires the browser microphone and starts streaming 16 kHz mono s16le PCM chunks.
+   * When provided, `onEnded` is invoked at most once if a captured microphone track ends
+   * unexpectedly while capture is active (never on deliberate `dispose()`).
+   */
+  startCapture(onChunk: (pcm16kS16Le: Uint8Array) => void, onEnded?: () => void): Promise<void>;
   /** Toggles microphone capture mute without tearing down `AudioContext` or speaker playback. */
   setMuted?(muted: boolean): void;
   /** Schedules mono Float32 PCM samples at `sampleRate` Hz for gapless Web Audio playback. */
   playPcm(samples: Float32Array, sampleRate: number): void;
   /** Immediately stops and disconnects all queued/playing speaker audio (barge-in clear). */
   clearPlayback(): void;
+  /**
+   * Immediately stops speaker playback and microphone capture, then plays a short synthesized
+   * disconnect audio cue on the unlocked `AudioContext` before closing it.
+   */
+  playDisconnectCue?(): void;
   /** Releases microphone tracks, disconnects audio graph nodes, and closes the `AudioContext`. */
   dispose(): void;
 }

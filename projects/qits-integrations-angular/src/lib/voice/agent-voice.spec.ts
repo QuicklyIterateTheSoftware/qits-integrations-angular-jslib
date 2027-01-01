@@ -20,6 +20,7 @@ import {
   CLAUDE_NO_OPEN_HINT,
   isVoiceLiveHarness,
   MIC_CLASSIFICATION_DELAY_MS,
+  MIC_DISCONNECTED_ERROR,
   NO_OPEN_HINT,
   NO_OPEN_HINT_DELAY_MS,
   SUPERSEDED_ERROR,
@@ -127,15 +128,27 @@ class FakeAudioEngine implements AgentAudioEngine {
   muted = false;
   readonly muteCalls: boolean[] = [];
   clearCount = 0;
+  disconnectCueCount = 0;
+  readonly lifecycleCalls: string[] = [];
   readonly played: { readonly samples: Float32Array; readonly sampleRate: number }[] = [];
   onChunk: ((pcm: Uint8Array) => void) | null = null;
+  onEnded: (() => void) | null = null;
+  unlockError: Error | null = null;
+  captureError: Error | null = null;
+  disconnectCueError: Error | null = null;
 
   unlock(): void {
+    if (this.unlockError) throw this.unlockError;
     this.unlocked = true;
   }
 
-  async startCapture(onChunk: (pcm16kS16Le: Uint8Array) => void): Promise<void> {
+  async startCapture(
+    onChunk: (pcm16kS16Le: Uint8Array) => void,
+    onEnded?: () => void,
+  ): Promise<void> {
+    if (this.captureError) throw this.captureError;
     this.onChunk = onChunk;
+    this.onEnded = onEnded ?? null;
   }
 
   setMuted(muted: boolean): void {
@@ -151,8 +164,15 @@ class FakeAudioEngine implements AgentAudioEngine {
     this.clearCount++;
   }
 
+  playDisconnectCue(): void {
+    this.disconnectCueCount++;
+    this.lifecycleCalls.push('playDisconnectCue');
+    if (this.disconnectCueError) throw this.disconnectCueError;
+  }
+
   dispose(): void {
     this.disposed = true;
+    this.lifecycleCalls.push('dispose');
   }
 }
 
@@ -338,6 +358,675 @@ describe('AgentVoiceBridge mute/unmute and harness commands', () => {
     sockets[0].serverClose(1000, 'superseded');
     expect(bridge.state()).toBe('error');
     expect(bridge.error()).toBe(SUPERSEDED_ERROR);
+    expect(engines[0].disconnectCueCount).toBe(1);
+    expect(engines[0].lifecycleCalls).toEqual(['playDisconnectCue', 'dispose']);
+  });
+});
+
+describe('AgentVoiceBridge disconnect audio cue matrix', () => {
+  let sockets: FakeAudioSocket[];
+  let engines: FakeAudioEngine[];
+  let nextEngine: FakeAudioEngine | null;
+  let openSocketError: Error | null;
+  let bridge: AgentVoiceBridge;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    sockets = [];
+    engines = [];
+    nextEngine = null;
+    openSocketError = null;
+    bridge = new AgentVoiceBridge(
+      (url) => {
+        if (openSocketError) throw openSocketError;
+        const ws = new FakeAudioSocket(url);
+        sockets.push(ws);
+        return ws;
+      },
+      () => {
+        const engine = nextEngine ?? new FakeAudioEngine();
+        nextEngine = null;
+        engines.push(engine);
+        return engine;
+      },
+    );
+  });
+
+  afterEach(() => {
+    bridge.stop();
+    vi.useRealTimers();
+  });
+
+  const startOptions = () => ({
+    workspacesOrigin: 'https://workspaces.qits.example.org',
+    agentId: 'agent-1',
+    harness: 'AGY' as const,
+    sendTerminalInput: vi.fn(),
+  });
+
+  it('plays the disconnect cue once before dispose on abnormal live WebSocket drop', async () => {
+    await bridge.start(startOptions());
+    sockets[0].open();
+    expect(bridge.live()).toBe(true);
+
+    sockets[0].serverClose(1006, '');
+    expect(bridge.state()).toBe('error');
+    expect(bridge.error()).toBe('Voice audio connection closed unexpectedly.');
+    expect(engines[0].disconnectCueCount).toBe(1);
+    expect(engines[0].lifecycleCalls).toEqual(['playDisconnectCue', 'dispose']);
+  });
+
+  it('deduplicates WebSocket onerror followed by onclose and ignores repeated close callbacks', async () => {
+    await bridge.start(startOptions());
+    sockets[0].open();
+    const capturedClose = sockets[0].onclose;
+
+    sockets[0].serverClose(1006, '', true);
+    capturedClose?.(new CloseEvent('close', { code: 1006, wasClean: false }));
+
+    expect(bridge.state()).toBe('error');
+    expect(engines[0].disconnectCueCount).toBe(1);
+  });
+
+  it('plays the disconnect cue once on remote clean close (1000 without error) while live', async () => {
+    await bridge.start(startOptions());
+    sockets[0].open();
+
+    sockets[0].serverClose(1000, '', false);
+    expect(bridge.state()).toBe('idle');
+    expect(bridge.error()).toBeNull();
+    expect(engines[0].disconnectCueCount).toBe(1);
+    expect(engines[0].lifecycleCalls).toEqual(['playDisconnectCue', 'dispose']);
+  });
+
+  it('plays the disconnect cue once on unexpected close while connecting', async () => {
+    await bridge.start(startOptions());
+    expect(bridge.state()).toBe('connecting');
+
+    sockets[0].serverClose(4001, 'unauthorized', true);
+    expect(bridge.state()).toBe('error');
+    expect(bridge.error()).toBe('Could not connect voice audio for this agent.');
+    expect(engines[0].disconnectCueCount).toBe(1);
+    expect(engines[0].lifecycleCalls).toEqual(['playDisconnectCue', 'dispose']);
+  });
+
+  it('plays the disconnect cue once when openAudioSocket throws synchronously', async () => {
+    openSocketError = new Error('socket constructor failed');
+    await bridge.start(startOptions());
+
+    expect(bridge.state()).toBe('error');
+    expect(bridge.error()).toBe('socket constructor failed');
+    expect(engines[0].disconnectCueCount).toBe(1);
+    expect(engines[0].lifecycleCalls).toEqual(['playDisconnectCue', 'dispose']);
+  });
+
+  it('ends active session in error and plays the disconnect cue once when microphone track ends unexpectedly', async () => {
+    await bridge.start(startOptions());
+    sockets[0].open();
+    vi.advanceTimersByTime(NO_OPEN_HINT_DELAY_MS);
+    expect(bridge.hint()).toBe(NO_OPEN_HINT);
+
+    // Even if closing the socket tries to fire onclose synchronously, onclose is detached first.
+    const originalClose = sockets[0].close.bind(sockets[0]);
+    sockets[0].close = () => {
+      originalClose();
+      sockets[0].onclose?.(new CloseEvent('close', { code: 1000, wasClean: true }));
+    };
+
+    engines[0].onEnded?.();
+    engines[0].onEnded?.();
+
+    expect(bridge.state()).toBe('error');
+    expect(bridge.error()).toBe(MIC_DISCONNECTED_ERROR);
+    expect(bridge.hint()).toBeNull();
+    expect(sockets[0].closed).toBe(true);
+    expect(engines[0].disconnectCueCount).toBe(1);
+    expect(engines[0].lifecycleCalls).toEqual(['playDisconnectCue', 'dispose']);
+  });
+
+  it('never plays the disconnect cue on deliberate stop, pre-connection failures, or single-stream speaker errors', async () => {
+    // 1. Deliberate stop while live.
+    await bridge.start(startOptions());
+    sockets[0].open();
+    bridge.stop({ sendStopCommand: true });
+    expect(engines[0].disconnectCueCount).toBe(0);
+    expect(engines[0].disposed).toBe(true);
+
+    // 2. Pre-connection unlock failure.
+    const unlockFailEngine = new FakeAudioEngine();
+    unlockFailEngine.unlockError = new Error('Web Audio unsupported');
+    nextEngine = unlockFailEngine;
+    await bridge.start(startOptions());
+    expect(bridge.state()).toBe('error');
+    expect(unlockFailEngine.disconnectCueCount).toBe(0);
+    expect(unlockFailEngine.disposed).toBe(true);
+
+    // 3. Pre-connection startCapture (mic-denied) failure.
+    const captureFailEngine = new FakeAudioEngine();
+    captureFailEngine.captureError = new Error('Microphone access was denied.');
+    nextEngine = captureFailEngine;
+    await bridge.start(startOptions());
+    expect(bridge.state()).toBe('error');
+    expect(captureFailEngine.disconnectCueCount).toBe(0);
+    expect(captureFailEngine.disposed).toBe(true);
+
+    // 4. Single-stream speaker protocol error leaves session live without cue.
+    await bridge.start(startOptions());
+    const liveSocket = sockets[sockets.length - 1];
+    const liveEngine = engines[engines.length - 1];
+    liveSocket.open();
+    liveSocket.deliver(encodeOuterFrame(AUDIO_FRAME_OPEN, 7));
+    liveSocket.deliver(encodeOuterFrame(AUDIO_FRAME_DATA, 7, enc.encode('NOT-MICWIRE\n')));
+    expect(bridge.live()).toBe(true);
+    expect(liveEngine.disconnectCueCount).toBe(0);
+  });
+
+  it('tolerates engines without playDisconnectCue and engines whose playDisconnectCue throws', async () => {
+    // 1. Optional playDisconnectCue omitted.
+    let minimalDisposed = false;
+    const minimalBridge = new AgentVoiceBridge(
+      (url) => {
+        const ws = new FakeAudioSocket(url);
+        sockets.push(ws);
+        return ws;
+      },
+      () => ({
+        unlock: () => undefined,
+        startCapture: async () => undefined,
+        playPcm: () => undefined,
+        clearPlayback: () => undefined,
+        dispose: () => {
+          minimalDisposed = true;
+        },
+      }),
+    );
+    await minimalBridge.start(startOptions());
+    sockets[sockets.length - 1].open();
+    sockets[sockets.length - 1].serverClose(1006, '');
+    expect(minimalBridge.state()).toBe('error');
+    expect(minimalDisposed).toBe(true);
+
+    // 2. Throwing playDisconnectCue does not interrupt dispose or error transition.
+    const throwingEngine = new FakeAudioEngine();
+    throwingEngine.disconnectCueError = new Error('audio context fault');
+    nextEngine = throwingEngine;
+    await bridge.start(startOptions());
+    sockets[sockets.length - 1].open();
+    sockets[sockets.length - 1].serverClose(1006, '');
+    expect(bridge.state()).toBe('error');
+    expect(throwingEngine.disconnectCueCount).toBe(1);
+    expect(throwingEngine.disposed).toBe(true);
+  });
+});
+
+interface MockOscillatorRecord {
+  type: OscillatorType;
+  readonly frequencyCalls: readonly { value: number; time: number }[];
+  readonly connectedTo: unknown[];
+  readonly startTimes: number[];
+  readonly stopTimes: number[];
+  disconnected: boolean;
+  onended: (() => void) | null;
+}
+
+interface MockGainRecord {
+  readonly setValueCalls: readonly { value: number; time: number }[];
+  readonly linearRampCalls: readonly { value: number; time: number }[];
+  readonly connectedTo: unknown[];
+  disconnected: boolean;
+}
+
+interface MockBufferSourceRecord {
+  stopped: boolean;
+  disconnected: boolean;
+  onended: (() => void) | null;
+}
+
+interface MockAudioContextRecord {
+  readonly context: AudioContext;
+  state: AudioContextState;
+  currentTime: number;
+  readonly oscillators: MockOscillatorRecord[];
+  readonly gains: MockGainRecord[];
+  readonly bufferSources: MockBufferSourceRecord[];
+  readonly resume: ReturnType<typeof vi.fn>;
+  readonly close: ReturnType<typeof vi.fn>;
+  readonly addModule: ReturnType<typeof vi.fn>;
+  createOscillatorHook?: (index: number) => void;
+}
+
+function createMockAudioContext(options?: {
+  state?: AudioContextState;
+  currentTime?: number;
+  resumeResult?: Promise<void>;
+  createOscillatorHook?: (index: number) => void;
+}): MockAudioContextRecord {
+  const destination = { kind: 'destination' };
+  const oscillators: MockOscillatorRecord[] = [];
+  const gains: MockGainRecord[] = [];
+  const bufferSources: MockBufferSourceRecord[] = [];
+
+  let state: AudioContextState = options?.state ?? 'running';
+  let currentTime = options?.currentTime ?? 1.25;
+  let createOscillatorHook = options?.createOscillatorHook;
+
+  const resume = vi.fn(() => {
+    if (options?.resumeResult) return options.resumeResult;
+    if (state === 'suspended') state = 'running';
+    return Promise.resolve();
+  });
+  const close = vi.fn(() => {
+    state = 'closed';
+    return Promise.resolve();
+  });
+  const addModule = vi.fn(() => Promise.resolve());
+
+  const context = {
+    get state() {
+      return state;
+    },
+    get currentTime() {
+      return currentTime;
+    },
+    destination,
+    audioWorklet: { addModule },
+    resume,
+    close,
+    createMediaStreamSource: vi.fn(() => ({
+      connect: vi.fn(),
+      disconnect: vi.fn(),
+    })),
+    createBuffer: vi.fn((_channels: number, length: number, sampleRate: number) => ({
+      duration: length / sampleRate,
+      copyToChannel: vi.fn(),
+    })),
+    createBufferSource: vi.fn(() => {
+      const srcRecord: MockBufferSourceRecord = {
+        stopped: false,
+        disconnected: false,
+        onended: null,
+      };
+      bufferSources.push(srcRecord);
+      return {
+        buffer: null,
+        connect: vi.fn(),
+        start: vi.fn(),
+        stop: vi.fn(() => {
+          srcRecord.stopped = true;
+        }),
+        disconnect: vi.fn(() => {
+          srcRecord.disconnected = true;
+        }),
+        get onended() {
+          return srcRecord.onended;
+        },
+        set onended(fn: (() => void) | null) {
+          srcRecord.onended = fn;
+        },
+      };
+    }),
+    createOscillator: vi.fn(() => {
+      const index = oscillators.length;
+      createOscillatorHook?.(index);
+      const frequencyCalls: { value: number; time: number }[] = [];
+      const oscRecord: MockOscillatorRecord = {
+        type: 'sine',
+        frequencyCalls,
+        connectedTo: [],
+        startTimes: [],
+        stopTimes: [],
+        disconnected: false,
+        onended: null,
+      };
+      oscillators.push(oscRecord);
+      return {
+        get type() {
+          return oscRecord.type;
+        },
+        set type(value: OscillatorType) {
+          oscRecord.type = value;
+        },
+        frequency: {
+          setValueAtTime: vi.fn((value: number, time: number) => {
+            frequencyCalls.push({ value, time });
+          }),
+        },
+        connect: vi.fn((target: unknown) => {
+          oscRecord.connectedTo.push(target);
+        }),
+        disconnect: vi.fn(() => {
+          oscRecord.disconnected = true;
+        }),
+        start: vi.fn((time = 0) => {
+          oscRecord.startTimes.push(time);
+        }),
+        stop: vi.fn((time = 0) => {
+          oscRecord.stopTimes.push(time);
+        }),
+        get onended() {
+          return oscRecord.onended;
+        },
+        set onended(fn: (() => void) | null) {
+          oscRecord.onended = fn;
+        },
+      };
+    }),
+    createGain: vi.fn(() => {
+      const setValueCalls: { value: number; time: number }[] = [];
+      const linearRampCalls: { value: number; time: number }[] = [];
+      const gainRecord: MockGainRecord = {
+        setValueCalls,
+        linearRampCalls,
+        connectedTo: [],
+        disconnected: false,
+      };
+      gains.push(gainRecord);
+      return {
+        gain: {
+          value: 1,
+          setValueAtTime: vi.fn((value: number, time: number) => {
+            setValueCalls.push({ value, time });
+          }),
+          linearRampToValueAtTime: vi.fn((value: number, time: number) => {
+            linearRampCalls.push({ value, time });
+          }),
+        },
+        connect: vi.fn((target: unknown) => {
+          gainRecord.connectedTo.push(target);
+        }),
+        disconnect: vi.fn(() => {
+          gainRecord.disconnected = true;
+        }),
+      };
+    }),
+  } as unknown as AudioContext;
+
+  return {
+    context,
+    get state() {
+      return state;
+    },
+    set state(value: AudioContextState) {
+      state = value;
+    },
+    get currentTime() {
+      return currentTime;
+    },
+    set currentTime(value: number) {
+      currentTime = value;
+    },
+    oscillators,
+    gains,
+    bufferSources,
+    resume,
+    close,
+    addModule,
+    get createOscillatorHook() {
+      return createOscillatorHook;
+    },
+    set createOscillatorHook(value: ((index: number) => void) | undefined) {
+      createOscillatorHook = value;
+    },
+  };
+}
+
+describe('BrowserAgentAudioEngine disconnect cue and track lifecycle', () => {
+  let contexts: MockAudioContextRecord[];
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    contexts = [];
+    vi.stubGlobal(
+      'AudioContext',
+      class {
+        constructor() {
+          const rec = createMockAudioContext();
+          contexts.push(rec);
+          return rec.context;
+        }
+      },
+    );
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
+  it('synthesizes a descending two-tone sine chime with click-free envelopes, releases mic & speaker immediately, and closes detached AudioContext on onended', () => {
+    const engine = new BrowserAgentAudioEngine();
+    engine.unlock();
+    const ctx = contexts[0];
+
+    // Queue speaker playback and attach a mock mic track.
+    engine.playPcm(new Float32Array([0.1, -0.1, 0.2, -0.2]), 24_000);
+    expect(ctx.bufferSources).toHaveLength(1);
+    const track = { enabled: true, stop: vi.fn() };
+    (engine as unknown as { stream: MediaStream }).stream = {
+      getAudioTracks: () => [track],
+      getTracks: () => [track],
+    } as unknown as MediaStream;
+
+    engine.playDisconnectCue();
+
+    // Mic and speaker playback are released immediately.
+    expect(track.stop).toHaveBeenCalledTimes(1);
+    expect(ctx.bufferSources[0].stopped).toBe(true);
+    expect(ctx.bufferSources[0].disconnected).toBe(true);
+
+    // Two descending sine tones: 440 Hz -> 330 Hz with smooth fade-in / fade-out envelopes.
+    expect(ctx.oscillators).toHaveLength(2);
+    expect(ctx.gains).toHaveLength(2);
+    const [osc1, osc2] = ctx.oscillators;
+    const [gain1, gain2] = ctx.gains;
+
+    expect(osc1.type).toBe('sine');
+    expect(osc2.type).toBe('sine');
+    expect(osc1.frequencyCalls[0].value).toBe(440);
+    expect(osc2.frequencyCalls[0].value).toBe(330);
+    expect(osc2.frequencyCalls[0].value).toBeLessThan(osc1.frequencyCalls[0].value);
+    expect(osc1.startTimes[0]).toBeCloseTo(1.25, 5);
+    expect(osc1.stopTimes[0]).toBeCloseTo(1.38, 5);
+    expect(osc2.startTimes[0]).toBeCloseTo(1.4, 5);
+    expect(osc2.stopTimes[0]).toBeCloseTo(1.57, 5);
+
+    for (const g of [gain1, gain2]) {
+      expect(g.setValueCalls[0].value).toBe(0);
+      expect(g.linearRampCalls[0].value).toBeCloseTo(0.18, 5);
+      expect(g.linearRampCalls[1].value).toBe(0);
+      expect(g.connectedTo).toEqual([ctx.context.destination]);
+    }
+
+    // AudioContext is detached so synchronous dispose() and repeat cues do not cut off playback.
+    expect(ctx.close).not.toHaveBeenCalled();
+    engine.playDisconnectCue();
+    expect(ctx.oscillators).toHaveLength(2);
+    engine.dispose();
+    expect(ctx.close).not.toHaveBeenCalled();
+
+    // Final oscillator onended disconnects cue nodes, closes context once, and clears fallback timer.
+    expect(osc2.onended).not.toBeNull();
+    osc2.onended?.();
+    expect(ctx.close).toHaveBeenCalledTimes(1);
+    expect(osc1.disconnected).toBe(true);
+    expect(osc2.disconnected).toBe(true);
+    expect(gain1.disconnected).toBe(true);
+    expect(gain2.disconnected).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+
+    vi.advanceTimersByTime(1_000);
+    expect(ctx.close).toHaveBeenCalledTimes(1);
+  });
+
+  it('closes the detached AudioContext via fallback timer when onended never fires', () => {
+    const engine = new BrowserAgentAudioEngine();
+    engine.unlock();
+    const ctx = contexts[0];
+
+    engine.playDisconnectCue();
+    engine.dispose();
+
+    vi.advanceTimersByTime(400);
+    expect(ctx.close).not.toHaveBeenCalled();
+
+    vi.advanceTimersByTime(50);
+    expect(ctx.close).toHaveBeenCalledTimes(1);
+    expect(ctx.oscillators[1].disconnected).toBe(true);
+
+    // Late onended does not double-close.
+    ctx.oscillators[1].onended?.();
+    expect(ctx.close).toHaveBeenCalledTimes(1);
+  });
+
+  it('closes AudioContext immediately with zero oscillators and zero timers on deliberate dispose', () => {
+    const engine = new BrowserAgentAudioEngine();
+    engine.unlock();
+    const ctx = contexts[0];
+
+    engine.dispose();
+    expect(ctx.oscillators).toHaveLength(0);
+    expect(ctx.close).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('fails silently and cleans up for null, closed, suspended, or throwing AudioContexts', () => {
+    // 1. Null context (never unlocked).
+    const uninitialized = new BrowserAgentAudioEngine();
+    expect(() => uninitialized.playDisconnectCue()).not.toThrow();
+    expect(vi.getTimerCount()).toBe(0);
+    uninitialized.dispose();
+
+    // 2. Already closed context.
+    const closedEngine = new BrowserAgentAudioEngine();
+    closedEngine.unlock();
+    const closedCtx = contexts[contexts.length - 1];
+    closedCtx.state = 'closed';
+    expect(() => closedEngine.playDisconnectCue()).not.toThrow();
+    expect(closedCtx.oscillators).toHaveLength(0);
+    expect(vi.getTimerCount()).toBe(0);
+    closedEngine.dispose();
+
+    // 3. Suspended context: best-effort resume, still synthesizes and closes cleanly.
+    const suspendedEngine = new BrowserAgentAudioEngine();
+    suspendedEngine.unlock();
+    const suspendedCtx = contexts[contexts.length - 1];
+    suspendedCtx.state = 'suspended';
+    suspendedCtx.resume.mockImplementationOnce(() => Promise.reject(new Error('autoplay blocked')));
+    expect(() => suspendedEngine.playDisconnectCue()).not.toThrow();
+    expect(suspendedCtx.resume).toHaveBeenCalledTimes(1);
+    expect(suspendedCtx.oscillators).toHaveLength(2);
+    vi.advanceTimersByTime(500);
+    expect(suspendedCtx.close).toHaveBeenCalledTimes(1);
+    suspendedEngine.dispose();
+
+    // 4. Throwing oscillator creation on second tone: stops partial nodes, closes quietly, leaks zero timers.
+    const throwingEngine = new BrowserAgentAudioEngine();
+    throwingEngine.unlock();
+    const throwingCtx = contexts[contexts.length - 1];
+    throwingCtx.createOscillatorHook = (index) => {
+      if (index === 1) throw new Error('AudioContext node limit');
+    };
+    expect(() => throwingEngine.playDisconnectCue()).not.toThrow();
+    expect(throwingCtx.oscillators).toHaveLength(1);
+    expect(throwingCtx.oscillators[0].disconnected).toBe(true);
+    expect(throwingCtx.gains[0].disconnected).toBe(true);
+    expect(throwingCtx.close).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+    throwingEngine.dispose();
+  });
+
+  it('invokes startCapture onEnded once on external track end, never on deliberate dispose, and allows immediate restart on a fresh AudioContext', async () => {
+    const createObjectURL = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:mock-worklet');
+    const revokeObjectURL = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => undefined);
+    const originalMediaDevices = navigator.mediaDevices;
+
+    class MockWorkletNode {
+      readonly port = { onmessage: null as ((event: MessageEvent<ArrayBuffer>) => void) | null };
+      connect = vi.fn();
+      disconnect = vi.fn();
+    }
+    vi.stubGlobal('AudioWorkletNode', MockWorkletNode);
+
+    const makeTrack = () => {
+      const listeners = new Set<() => void>();
+      return {
+        enabled: true,
+        addEventListener: vi.fn((type: string, fn: () => void) => {
+          if (type === 'ended') listeners.add(fn);
+        }),
+        removeEventListener: vi.fn((type: string, fn: () => void) => {
+          if (type === 'ended') listeners.delete(fn);
+        }),
+        dispatchEnded: () => {
+          for (const fn of [...listeners]) fn();
+        },
+        stop: vi.fn(() => {
+          // Simulate a track that dispatches ended when stopped if listeners weren't detached.
+          for (const fn of [...listeners]) fn();
+        }),
+      };
+    };
+
+    const tracks = [makeTrack(), makeTrack()];
+    let streamIdx = 0;
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      value: {
+        getUserMedia: vi.fn(async () => {
+          const track = tracks[streamIdx++];
+          return {
+            getAudioTracks: () => [track],
+            getTracks: () => [track],
+          } as unknown as MediaStream;
+        }),
+      },
+    });
+
+    try {
+      // 1. External track 'ended' fires onEnded once, then playDisconnectCue + dispose detaches ctx1.
+      const onEnded1 = vi.fn();
+      const engine1 = new BrowserAgentAudioEngine();
+      engine1.unlock();
+      await engine1.startCapture(() => undefined, onEnded1);
+      const ctx1 = contexts[0];
+
+      tracks[0].dispatchEnded();
+      tracks[0].dispatchEnded();
+      expect(onEnded1).toHaveBeenCalledTimes(1);
+
+      engine1.playDisconnectCue();
+      engine1.dispose();
+      expect(ctx1.close).not.toHaveBeenCalled();
+
+      // 2. Immediate restart creates a fresh AudioContext cleanly while ctx1 is still finishing its cue.
+      const onEnded2 = vi.fn();
+      const engine2 = new BrowserAgentAudioEngine();
+      engine2.unlock();
+      await engine2.startCapture(() => undefined, onEnded2);
+      const ctx2 = contexts[1];
+      expect(ctx2.context).not.toBe(ctx1.context);
+      expect(ctx2.state).toBe('running');
+
+      // When ctx1 finishes its cue, only ctx1 closes; ctx2 stays running.
+      ctx1.oscillators[1].onended?.();
+      expect(ctx1.close).toHaveBeenCalledTimes(1);
+      expect(ctx2.close).not.toHaveBeenCalled();
+      expect(ctx2.state).toBe('running');
+
+      // 3. Deliberate dispose removes 'ended' listener before stopping track, so onEnded2 never fires.
+      engine2.dispose();
+      expect(tracks[1].removeEventListener).toHaveBeenCalledWith('ended', expect.any(Function));
+      expect(tracks[1].stop).toHaveBeenCalledTimes(1);
+      expect(onEnded2).not.toHaveBeenCalled();
+      expect(ctx2.close).toHaveBeenCalledTimes(1);
+    } finally {
+      createObjectURL.mockRestore();
+      revokeObjectURL.mockRestore();
+      Object.defineProperty(navigator, 'mediaDevices', {
+        configurable: true,
+        value: originalMediaDevices,
+      });
+    }
   });
 });
 
@@ -575,6 +1264,7 @@ describe('QitsAgentVoiceService', () => {
       JSON.stringify({ type: 'data', data: '/voice stop\r' }),
     ]);
     expect(engines[0].disposed).toBe(true);
+    expect(engines[0].disconnectCueCount).toBe(0);
     expect(engines[1].unlocked).toBe(true);
     await startB;
 
@@ -586,6 +1276,7 @@ describe('QitsAgentVoiceService', () => {
     // If terminal sender is later detached, stop falls back to no-resize terminal command socket.
     attached = false;
     service.stop({ sendStopCommand: true });
+    expect(engines[1].disconnectCueCount).toBe(0);
     expect(service.active()).toBe(false);
     expect(service.activeAgentId()).toBeNull();
     expect(terminalInputs).toEqual(['/voice call\r']);
@@ -598,6 +1289,23 @@ describe('QitsAgentVoiceService', () => {
       JSON.stringify({ type: 'data', data: '/voice hangup\r' }),
     ]);
     expect(loader).toHaveBeenCalledTimes(1);
+  });
+
+  it('never plays the disconnect cue when QitsAgentVoiceService is destroyed while live', async () => {
+    await service.ensureLoaded();
+    const startPromise = service.start({
+      workspacesOrigin: 'https://workspaces.qits.example.org',
+      agentId: 'agent-destroy',
+      harness: 'AGY',
+      sessionOrigin: 'dock',
+    });
+    await startPromise;
+    audioSockets[0].open();
+    expect(service.live()).toBe(true);
+
+    TestBed.resetTestingModule();
+    expect(engines[0].disposed).toBe(true);
+    expect(engines[0].disconnectCueCount).toBe(0);
   });
 
   it('supports cold lazy start, cancels cleanly if stop runs during chunk load, and retries after chunk failure', async () => {
