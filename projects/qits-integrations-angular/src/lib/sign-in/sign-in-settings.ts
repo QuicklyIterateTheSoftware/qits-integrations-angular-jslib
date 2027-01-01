@@ -345,3 +345,73 @@ export function resolveTrustedWorkspacesOrigin(
 
   return ingest.origin;
 }
+
+/**
+ * Derives the trusted `qits-projects` origin from an already-validated `qits-workspaces` origin
+ * (qits-6151): maps `https://workspaces.qits.<rootDomain>` to `https://projects.qits.<rootDomain>`,
+ * passes loopback (`http://localhost[:port]` / `http://127.0.0.1[:port]`) through, and returns
+ * `null` for any other input.
+ */
+export function resolveTrustedProjectsOrigin(
+  workspacesOrigin: string | null | undefined,
+): string | null {
+  if (!workspacesOrigin) return null;
+  const parsed = parseStrictOrigin(workspacesOrigin);
+  if (!parsed) return null;
+
+  if (isStrictLoopbackOrigin(parsed)) {
+    return parsed.origin;
+  }
+
+  if (!isStrictHttpsHost(parsed) || !parsed.host.startsWith('workspaces.qits.')) {
+    return null;
+  }
+  const rootDomain = parsed.host.slice('workspaces.qits.'.length);
+  if (!rootDomain || !rootDomain.includes('.')) return null;
+
+  return `https://projects.qits.${rootDomain}`;
+}
+
+/**
+ * Resolves the current project slug for browser-initiated Ad Hoc agent creation (qits-6151):
+ * prefers `resourceAttributes['qits.project.slug']`, then `resourceAttributes['qits.project.id']`,
+ * then derives `<project>` from a trusted `<project>.<rootDomain>` or `<app>.<project>.<rootDomain>`
+ * page host (or `'qits'` for `qits.<rootDomain>` / `<app>.qits.<rootDomain>`), falling back to
+ * `'qits'`.
+ */
+export function resolveCurrentProjectSlug(
+  ingestUrl: string | null | undefined,
+  pageHref: string | null | undefined,
+  resourceAttributes?: Readonly<Record<string, string | null | undefined>> | null,
+): string {
+  const fromSlug = resourceAttributes?.['qits.project.slug']?.trim();
+  if (fromSlug) return fromSlug;
+  const fromId = resourceAttributes?.['qits.project.id']?.trim();
+  if (fromId) return fromId;
+
+  if (ingestUrl && pageHref) {
+    const ingest = parseStrictOrigin(ingestUrl);
+    const page = parseStrictOrigin(pageHref);
+    if (
+      ingest &&
+      page &&
+      isStrictHttpsHost(ingest) &&
+      ingest.host.startsWith('workspaces.qits.') &&
+      isStrictHttpsHost(page)
+    ) {
+      const rootDomain = ingest.host.slice('workspaces.qits.'.length);
+      if (rootDomain && rootDomain.includes('.') && isPrivateHostUnderRoot(page.host, rootDomain)) {
+        const prefix = page.host.slice(0, -(rootDomain.length + 1));
+        const labels = prefix.split('.');
+        if (labels.length === 1 && labels[0]) {
+          return labels[0];
+        }
+        if (labels.length === 2 && labels[1]) {
+          return labels[1];
+        }
+      }
+    }
+  }
+
+  return 'qits';
+}

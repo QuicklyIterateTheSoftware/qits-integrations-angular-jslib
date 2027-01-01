@@ -21,8 +21,10 @@ import {
   resetVoiceRuntimeLoaderForTesting,
   setVoiceRuntimeLoaderForTesting,
 } from './voice/agent-voice.service';
+import { partitionDockAgents, type QitsListedVoiceAgent } from './voice/voice-agents';
 import {
   QITS_AGENT_AUDIO_ENGINE_FACTORY,
+  QITS_AGENTS_POLL_INTERVAL_MS,
   QITS_AUDIO_WEB_SOCKET,
   type AgentAudioEngine,
   type AudioWebSocketLike,
@@ -108,6 +110,144 @@ class MockAudioEngine implements AgentAudioEngine {
   }
 }
 
+describe('partitionDockAgents (qits-6151)', () => {
+  it('partitions Ad Hoc available/offline, singular UI Builder, and allActiveAgents', () => {
+    const raw: QitsListedVoiceAgent[] = [
+      {
+        agentId: 'adhoc-offline-away',
+        workspaceRowId: 10,
+        runState: 'RUNNING',
+        kind: 'ADHOC',
+        adhoc: true,
+        harness: 'AGY',
+        phase: 'PROVISIONING',
+        phaseDetail: 'node away: workstation',
+        displayName: 'Workstation AdHoc',
+      },
+      {
+        agentId: 'adhoc-ready-1',
+        workspaceRowId: 11,
+        runState: 'RUNNING',
+        kind: 'ADHOC',
+        adhoc: true,
+        harness: 'AGY',
+        phase: 'READY',
+        sessionName: 'Cluster AdHoc 1',
+        host: 'ws-proof',
+        projectSlug: 'shop',
+        activity: 'IDLE',
+      },
+      {
+        agentId: 'adhoc-stopped',
+        workspaceRowId: 12,
+        runState: 'STOPPED',
+        kind: 'ADHOC',
+        adhoc: true,
+        harness: 'CLAUDE',
+        displayName: 'Stopped AdHoc',
+      },
+      {
+        agentId: 'adhoc-ready-2',
+        workspaceRowId: 13,
+        runState: 'RUNNING',
+        adhoc: true,
+        harness: 'CLAUDE',
+        displayName: 'Cluster AdHoc 2',
+      },
+      {
+        agentId: 'adhoc-removed',
+        workspaceRowId: 14,
+        state: 'REMOVED',
+        runState: 'STOPPED',
+        kind: 'ADHOC',
+        adhoc: true,
+        harness: 'AGY',
+        displayName: 'Removed AdHoc',
+      },
+      {
+        agentId: 'worker-1',
+        workspaceRowId: 20,
+        runState: 'RUNNING',
+        kind: 'WORK',
+        harness: 'AGY',
+        entityId: 'qits-6151',
+        projectSlug: 'qits',
+        activity: 'WORKING',
+      },
+      {
+        agentId: 'ui-builder-1',
+        workspaceRowId: 30,
+        runState: 'RUNNING',
+        kind: 'PROJECT',
+        name: 'ui-builder',
+        surface: 'project.ui-builder',
+        harness: 'AGY',
+        phase: 'READY',
+        projectSlug: 'qits',
+        activity: 'IDLE',
+      },
+    ];
+
+    const part = partitionDockAgents(raw);
+    expect(part.hasAvailableAdhoc).toBe(true);
+    expect(part.adhocAgents.map((a) => [a.agentId, a.status])).toEqual([
+      ['adhoc-ready-1', 'available'],
+      ['adhoc-ready-2', 'available'],
+      ['adhoc-offline-away', 'offline'],
+      ['adhoc-stopped', 'offline'],
+    ]);
+    expect(part.adhocAgents[0].detail).toContain('ws-proof');
+    expect(part.adhocAgents[2].detail).toContain('node away: workstation');
+
+    expect(part.uiBuilder.status).toBe('running');
+    expect(part.uiBuilder.agentId).toBe('ui-builder-1');
+    expect(part.uiBuilder.voiceAgent?.agentId).toBe('ui-builder-1');
+
+    expect(part.allActiveAgents.map((a) => a.agentId)).toEqual([
+      'adhoc-ready-1',
+      'adhoc-ready-2',
+      'worker-1',
+      'ui-builder-1',
+    ]);
+  });
+
+  it('always returns a stopped UI Builder when missing or node-away, and starting while provisioning', () => {
+    const empty = partitionDockAgents([]);
+    expect(empty.hasAvailableAdhoc).toBe(false);
+    expect(empty.adhocAgents).toEqual([]);
+    expect(empty.uiBuilder.status).toBe('stopped');
+    expect(empty.uiBuilder.title).toBe('UI Builder');
+    expect(empty.allActiveAgents).toEqual([]);
+
+    const starting = partitionDockAgents([
+      {
+        agentId: 'uib-start',
+        workspaceRowId: 31,
+        runState: 'RUNNING',
+        kind: 'PROJECT',
+        surface: 'project.ui-builder',
+        harness: 'AGY',
+        phase: 'PROVISIONING',
+      },
+    ]);
+    expect(starting.uiBuilder.status).toBe('starting');
+
+    const away = partitionDockAgents([
+      {
+        agentId: 'uib-away',
+        workspaceRowId: 31,
+        runState: 'RUNNING',
+        kind: 'PROJECT',
+        name: 'ui-builder',
+        harness: 'AGY',
+        phase: 'PROVISIONING',
+        phaseDetail: 'node away: desk-node',
+      },
+    ]);
+    expect(away.uiBuilder.status).toBe('stopped');
+  });
+});
+
 describe('QitsCaptureButton Agents Voice Live dock', () => {
   const INGEST = 'https://workspaces.qits.example.org/workspaces/api/capture';
   let fixture: ComponentFixture<QitsCaptureButton> | null = null;
@@ -117,45 +257,53 @@ describe('QitsCaptureButton Agents Voice Live dock', () => {
   let fetchCalls: { url: string; init: RequestInit }[];
   let fetchHandler: (url: string, init: RequestInit) => Promise<Response>;
 
+  function jsonResponse(body: unknown, status = 200): Response {
+    return new Response(JSON.stringify(body), {
+      status,
+      headers: { 'content-type': 'application/json' },
+    });
+  }
+
   beforeEach(() => {
     audioSockets = [];
     terminalSockets = [];
     engines = [];
     fetchCalls = [];
     fetchHandler = async () =>
-      new Response(
-        JSON.stringify({
-          agents: [
-            {
-              agentId: 'agy-1',
-              workspaceRowId: 1,
-              runState: 'RUNNING',
-              harness: 'AGY',
-              sessionName: 'Alpha Session',
-              projectSlug: 'qits',
-              activity: 'IDLE',
-            },
-            {
-              agentId: 'claude-1',
-              workspaceRowId: 2,
-              runState: 'RUNNING',
-              harness: 'CLAUDE',
-              entityId: 'qits-6140',
-              projectSlug: 'qits',
-              activity: 'WORKING',
-            },
-            {
-              agentId: 'asleep-1',
-              workspaceRowId: 3,
-              runState: 'RUNNING',
-              harness: 'AGY',
-              adhoc: true,
-              phase: 'QUEUED',
-            },
-          ],
-        }),
-        { status: 200, headers: { 'content-type': 'application/json' } },
-      );
+      jsonResponse({
+        agents: [
+          {
+            agentId: 'agy-1',
+            workspaceRowId: 1,
+            runState: 'RUNNING',
+            kind: 'WORK',
+            harness: 'AGY',
+            sessionName: 'Alpha Session',
+            projectSlug: 'qits',
+            activity: 'IDLE',
+          },
+          {
+            agentId: 'claude-1',
+            workspaceRowId: 2,
+            runState: 'RUNNING',
+            kind: 'WORK',
+            harness: 'CLAUDE',
+            entityId: 'qits-6140',
+            projectSlug: 'qits',
+            activity: 'WORKING',
+          },
+          {
+            agentId: 'asleep-1',
+            workspaceRowId: 3,
+            runState: 'RUNNING',
+            kind: 'ADHOC',
+            harness: 'AGY',
+            adhoc: true,
+            phase: 'QUEUED',
+            displayName: 'Asleep AdHoc',
+          },
+        ],
+      });
   });
 
   afterEach(() => {
@@ -170,14 +318,19 @@ describe('QitsCaptureButton Agents Voice Live dock', () => {
   function mount(options: {
     pageHref?: string;
     ingestUrl?: string | null;
+    resourceAttributes?: Record<string, string>;
     withBearer?: boolean;
+    pollIntervalMs?: number;
   }): ComponentFixture<QitsCaptureButton> {
     const pageHref = options.pageHref ?? 'https://app.myproj.example.org/dashboard';
     const parsedPage = new URL(pageHref);
     setCaptureRelay(
       options.ingestUrl === null
         ? null
-        : { ingestUrl: options.ingestUrl ?? INGEST, resourceAttributes: {} },
+        : {
+            ingestUrl: options.ingestUrl ?? INGEST,
+            resourceAttributes: options.resourceAttributes ?? {},
+          },
     );
     const docProxy = new Proxy(document, {
       get(target, prop, receiver) {
@@ -197,6 +350,7 @@ describe('QitsCaptureButton Agents Voice Live dock', () => {
     const providers: (Provider | EnvironmentProviders)[] = [
       { provide: PLATFORM_ID, useValue: 'browser' },
       { provide: DOCUMENT, useValue: docProxy },
+      { provide: QITS_AGENTS_POLL_INTERVAL_MS, useValue: options.pollIntervalMs ?? 20 },
     ];
 
     if (options.withBearer !== false) {
@@ -257,6 +411,15 @@ describe('QitsCaptureButton Agents Voice Live dock', () => {
     return fixture!.nativeElement as HTMLElement;
   }
 
+  async function openPopover(): Promise<void> {
+    rootEl().querySelector<HTMLButtonElement>('button.qits-agents-button')!.click();
+    fixture!.detectChanges();
+    await vi.waitFor(() => {
+      fixture!.detectChanges();
+      expect(rootEl().querySelector('button.qits-agent-item-ui-builder')).not.toBeNull();
+    });
+  }
+
   it('hides the Agents button without bearer auth or on untrusted/public/nodes/foreign origins', () => {
     mount({ withBearer: false });
     expect(rootEl().querySelector('button.qits-agents-button')).toBeNull();
@@ -277,7 +440,7 @@ describe('QitsCaptureButton Agents Voice Live dock', () => {
     }
   });
 
-  it('lazy-loads popover and voice runtime on first click, unlocks synchronously, and reopens synchronously with 0 extra loader calls', async () => {
+  it('keeps top-level focused on Ad Hoc + always-visible UI Builder, moves workers to All agents submenu, lazy-loads once, and preserves Voice Live', async () => {
     const popoverLoader = vi.fn(() => import('./voice/agents-voice-popover.component'));
     const runtimeLoader = vi.fn(() => import('./voice/voice-runtime'));
     setAgentsVoicePopoverLoaderForTesting(popoverLoader);
@@ -302,7 +465,7 @@ describe('QitsCaptureButton Agents Voice Live dock', () => {
 
     await vi.waitFor(() => {
       fixture!.detectChanges();
-      expect(rootEl().querySelectorAll('button.qits-agent-item')).toHaveLength(2);
+      expect(rootEl().querySelector('button.qits-agent-item-ui-builder')).not.toBeNull();
     });
 
     expect(fetchCalls).toHaveLength(1);
@@ -312,14 +475,54 @@ describe('QitsCaptureButton Agents Voice Live dock', () => {
     expect(fetchCalls[0].init.credentials).toBe('omit');
     expect(new Headers(fetchCalls[0].init.headers).get('authorization')).toBe('Bearer tok-1');
 
-    const items = rootEl().querySelectorAll<HTMLButtonElement>('button.qits-agent-item');
-    expect(items[0].textContent).toContain('Alpha Session');
-    expect(items[0].textContent).toContain('AGY · qits · Idle');
-    expect(items[1].textContent).toContain('qits-6140');
-    expect(items[1].textContent).toContain('CLAUDE · qits · Working');
+    // Top-level shows offline Ad Hoc (gray + Offline), red Ad Hoc creation entry, and red UI Builder;
+    // workers (Alpha Session, qits-6140) are NOT at the top level.
+    const primaryList = rootEl().querySelector('.qits-agents-primary-list')!;
+    expect(primaryList.textContent).not.toContain('Alpha Session');
+    expect(primaryList.textContent).not.toContain('qits-6140');
 
-    // Start Voice Live synchronously on AGY agent (warm path: engine.unlock runs inside click gesture).
-    items[0].click();
+    const offlineAdhoc = primaryList.querySelector<HTMLButtonElement>(
+      'button.qits-agent-item-offline',
+    )!;
+    expect(offlineAdhoc).not.toBeNull();
+    expect(offlineAdhoc.disabled).toBe(true);
+    expect(offlineAdhoc.textContent).toContain('Asleep AdHoc');
+    expect(offlineAdhoc.textContent).toContain('Offline');
+    expect(offlineAdhoc.querySelector('.qits-status-bubble-gray')).not.toBeNull();
+
+    const createAdhocBtn = primaryList.querySelector<HTMLButtonElement>(
+      'button.qits-agent-item-adhoc-create',
+    )!;
+    expect(createAdhocBtn).not.toBeNull();
+    expect(createAdhocBtn.querySelector('.qits-status-bubble-red')).not.toBeNull();
+
+    const uiBuilderBtn = primaryList.querySelector<HTMLButtonElement>(
+      'button.qits-agent-item-ui-builder',
+    )!;
+    expect(uiBuilderBtn).not.toBeNull();
+    expect(uiBuilderBtn.textContent).toContain('UI Builder');
+    expect(uiBuilderBtn.textContent).toContain('Start');
+    expect(uiBuilderBtn.querySelector('.qits-status-bubble-red')).not.toBeNull();
+
+    // All agents trigger shows count 2 and opens the submenu containing Alpha Session and qits-6140.
+    const trigger = rootEl().querySelector<HTMLButtonElement>('button.qits-all-agents-trigger')!;
+    expect(trigger.getAttribute('aria-haspopup')).toBe('true');
+    expect(trigger.getAttribute('aria-expanded')).toBe('false');
+    expect(trigger.querySelector('.qits-all-agents-count')?.textContent?.trim()).toBe('2');
+
+    trigger.click();
+    fixture!.detectChanges();
+    expect(trigger.getAttribute('aria-expanded')).toBe('true');
+
+    const submenuItems = rootEl().querySelectorAll<HTMLButtonElement>('button.qits-all-agent-item');
+    expect(submenuItems).toHaveLength(2);
+    expect(submenuItems[0].textContent).toContain('Alpha Session');
+    expect(submenuItems[0].textContent).toContain('AGY · qits · Idle');
+    expect(submenuItems[1].textContent).toContain('qits-6140');
+    expect(submenuItems[1].textContent).toContain('CLAUDE · qits · Working');
+
+    // Start Voice Live synchronously on AGY agent from submenu (warm path: engine.unlock runs inside click gesture).
+    submenuItems[0].click();
     expect(engines[0].unlocked).toBe(true);
     await vi.waitFor(() => expect(audioSockets).toHaveLength(1));
     audioSockets[0].open();
@@ -347,7 +550,14 @@ describe('QitsCaptureButton Agents Voice Live dock', () => {
     expect(muteBtn.getAttribute('aria-pressed')).toBe('true');
     expect(muteBtn.textContent?.trim()).toBe('Unmute');
 
-    // Close popover via Escape — live muted badge remains reactive on Agents button.
+    // First Escape closes the submenu while keeping the popover open.
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }));
+    fixture!.detectChanges();
+    expect(rootEl().querySelector('#qits-all-agents-submenu')).toBeNull();
+    expect(rootEl().querySelector('.qits-agents-popover')).not.toBeNull();
+    expect(trigger.getAttribute('aria-expanded')).toBe('false');
+
+    // Second Escape closes the popover; live muted badge remains reactive on Agents button.
     document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }));
     fixture!.detectChanges();
     expect(rootEl().querySelector('.qits-agents-popover')).toBeNull();
@@ -371,6 +581,326 @@ describe('QitsCaptureButton Agents Voice Live dock', () => {
     expect(terminalSockets[1].sent).toEqual([
       JSON.stringify({ type: 'data', data: '/voice stop\r' }),
     ]);
+  });
+
+  it('starts stopped UI Builder via sibling projectsOrigin, shows starting feedback, prevents double-clicks, polls until green, then starts Voice Live', async () => {
+    let pollCount = 0;
+    let resolveStartPost!: (res: Response) => void;
+    fetchHandler = async (url, init) => {
+      if (url.endsWith('/projects/api/projects/qits/agents/ui-builder/start')) {
+        expect(init.method).toBe('POST');
+        expect(init.credentials).toBe('omit');
+        expect(new Headers(init.headers).get('authorization')).toBe('Bearer tok-1');
+        return new Promise<Response>((resolve) => {
+          resolveStartPost = resolve;
+        });
+      }
+      pollCount++;
+      if (pollCount === 1) {
+        return jsonResponse({ agents: [] });
+      }
+      if (pollCount === 2) {
+        return jsonResponse({
+          agents: [
+            {
+              agentId: 'uib-1',
+              workspaceRowId: 77,
+              runState: 'RUNNING',
+              kind: 'PROJECT',
+              name: 'ui-builder',
+              surface: 'project.ui-builder',
+              harness: 'AGY',
+              phase: 'PROVISIONING',
+              projectSlug: 'qits',
+            },
+          ],
+        });
+      }
+      return jsonResponse({
+        agents: [
+          {
+            agentId: 'uib-1',
+            workspaceRowId: 77,
+            runState: 'RUNNING',
+            kind: 'PROJECT',
+            name: 'ui-builder',
+            surface: 'project.ui-builder',
+            harness: 'AGY',
+            phase: 'READY',
+            projectSlug: 'qits',
+            activity: 'IDLE',
+          },
+        ],
+      });
+    };
+
+    mount({ pageHref: 'https://shop.example.org/orders', pollIntervalMs: 15 });
+    await openPopover();
+
+    const uiBtn = rootEl().querySelector<HTMLButtonElement>('button.qits-agent-item-ui-builder')!;
+    expect(uiBtn.querySelector('.qits-status-bubble-red')).not.toBeNull();
+    expect(uiBtn.textContent).toContain('Start');
+
+    // Click twice rapidly — only one POST is sent.
+    uiBtn.click();
+    fixture!.detectChanges();
+    expect(uiBtn.disabled).toBe(true);
+    expect(uiBtn.textContent).toContain('Starting…');
+    expect(uiBtn.querySelector('.qits-status-bubble-starting')).not.toBeNull();
+    uiBtn.click();
+
+    await vi.waitFor(() => {
+      expect(fetchCalls.filter((c) => c.url.includes('/ui-builder/start'))).toHaveLength(1);
+    });
+    const startCalls = fetchCalls.filter((c) => c.url.includes('/ui-builder/start'));
+    expect(startCalls[0].url).toBe(
+      'https://projects.qits.example.org/projects/api/projects/qits/agents/ui-builder/start',
+    );
+
+    resolveStartPost(jsonResponse({ name: 'ui-builder', state: 'RUNNING' }));
+
+    await vi.waitFor(() => {
+      fixture!.detectChanges();
+      expect(uiBtn.querySelector('.qits-status-bubble-green')).not.toBeNull();
+    });
+    expect(uiBtn.disabled).toBe(false);
+    expect(uiBtn.textContent).toContain('Voice');
+
+    // Clicking green UI Builder starts Voice Live synchronously.
+    uiBtn.click();
+    expect(engines[0].unlocked).toBe(true);
+    await vi.waitFor(() => expect(audioSockets).toHaveLength(1));
+    audioSockets[0].open();
+    fixture!.detectChanges();
+    const voice = TestBed.inject(QitsAgentVoiceService);
+    expect(voice.activeAgentId()).toBe('uib-1');
+    expect(voice.activeAgentLabel()).toBe('UI Builder');
+  });
+
+  it('creates a non-admin node-placed Ad Hoc agent when zero are available (including when existing ones are offline), polls until green, and hides creation row', async () => {
+    let listCalls = 0;
+    let createPayload: unknown = null;
+    let resolveCreate!: (res: Response) => void;
+    fetchHandler = async (url, init) => {
+      if (url.endsWith('/workspaces/api/adhoc/agents')) {
+        expect(init.method).toBe('POST');
+        expect(init.credentials).toBe('omit');
+        expect(new Headers(init.headers).get('authorization')).toBe('Bearer tok-1');
+        createPayload = JSON.parse(String(init.body));
+        return new Promise<Response>((resolve) => {
+          resolveCreate = resolve;
+        });
+      }
+      listCalls++;
+      const offlineWorkstation: QitsListedVoiceAgent = {
+        agentId: 'adhoc-workstation',
+        workspaceRowId: 5,
+        runState: 'RUNNING',
+        kind: 'ADHOC',
+        adhoc: true,
+        harness: 'AGY',
+        phase: 'PROVISIONING',
+        phaseDetail: 'node away: workstation',
+        displayName: 'Workstation',
+      };
+      if (listCalls === 1) {
+        return jsonResponse({ agents: [offlineWorkstation] });
+      }
+      if (listCalls === 2) {
+        return jsonResponse({
+          agents: [
+            offlineWorkstation,
+            {
+              agentId: 'adhoc-node-new',
+              workspaceRowId: 88,
+              runState: 'RUNNING',
+              kind: 'ADHOC',
+              adhoc: true,
+              harness: 'AGY',
+              phase: 'PROVISIONING',
+              projectSlug: 'shop',
+              displayName: 'Shop AdHoc',
+            },
+          ],
+        });
+      }
+      return jsonResponse({
+        agents: [
+          offlineWorkstation,
+          {
+            agentId: 'adhoc-node-new',
+            workspaceRowId: 88,
+            runState: 'RUNNING',
+            kind: 'ADHOC',
+            adhoc: true,
+            harness: 'AGY',
+            phase: 'READY',
+            host: 'ws-proof',
+            projectSlug: 'shop',
+            displayName: 'Shop AdHoc',
+            activity: 'IDLE',
+          },
+        ],
+      });
+    };
+
+    mount({ pageHref: 'https://shop.example.org/checkout', pollIntervalMs: 15 });
+    await openPopover();
+
+    // Existing offline Ad Hoc agent is shown with gray bubble + Offline, AND red creation entry is shown.
+    expect(rootEl().querySelector('button.qits-agent-item-offline')?.textContent).toContain(
+      'Workstation',
+    );
+    const createBtn = rootEl().querySelector<HTMLButtonElement>(
+      'button.qits-agent-item-adhoc-create',
+    )!;
+    expect(createBtn).not.toBeNull();
+    expect(createBtn.querySelector('.qits-status-bubble-red')).not.toBeNull();
+
+    // Double-click guard while request is in flight.
+    createBtn.click();
+    fixture!.detectChanges();
+    expect(createBtn.disabled).toBe(true);
+    expect(createBtn.textContent).toContain('Creating…');
+    expect(createBtn.querySelector('.qits-status-bubble-starting')).not.toBeNull();
+    createBtn.click();
+
+    await vi.waitFor(() => {
+      expect(createPayload).not.toBeNull();
+    });
+    expect(createPayload).toEqual({
+      projectId: 'shop',
+      home: 'nodes',
+      admin: false,
+    });
+    expect(fetchCalls.filter((c) => c.url.endsWith('/workspaces/api/adhoc/agents'))).toHaveLength(
+      1,
+    );
+
+    resolveCreate(jsonResponse({ agentId: 'adhoc-node-new' }));
+
+    await vi.waitFor(() => {
+      fixture!.detectChanges();
+      expect(rootEl().querySelector('button.qits-agent-item-adhoc-create')).toBeNull();
+    });
+
+    const availableAdhoc = rootEl().querySelector<HTMLButtonElement>(
+      'button.qits-agent-item-adhoc:not(.qits-agent-item-offline)',
+    )!;
+    expect(availableAdhoc).not.toBeNull();
+    expect(availableAdhoc.querySelector('.qits-status-bubble-green')).not.toBeNull();
+    expect(availableAdhoc.textContent).toContain('Shop AdHoc');
+    expect(availableAdhoc.textContent).toContain('ws-proof');
+    expect(availableAdhoc.textContent).toContain('Voice');
+  });
+
+  it('supports All agents submenu via hover (with leave delay) and keyboard ArrowRight / ArrowLeft / Escape', async () => {
+    mount({ pageHref: 'https://qits.example.org/' });
+    await openPopover();
+
+    const group = rootEl().querySelector<HTMLElement>('.qits-all-agents-group')!;
+    const trigger = rootEl().querySelector<HTMLButtonElement>('button.qits-all-agents-trigger')!;
+
+    // Hover opens submenu on desktop, mouseleave closes after short delay.
+    group.dispatchEvent(new MouseEvent('mouseenter'));
+    fixture!.detectChanges();
+    expect(rootEl().querySelector('#qits-all-agents-submenu')).not.toBeNull();
+    expect(trigger.getAttribute('aria-expanded')).toBe('true');
+
+    group.dispatchEvent(new MouseEvent('mouseleave'));
+    fixture!.detectChanges();
+    // Still open immediately (diagonal movement delay), then closes.
+    expect(rootEl().querySelector('#qits-all-agents-submenu')).not.toBeNull();
+    await vi.waitFor(() => {
+      fixture!.detectChanges();
+      expect(rootEl().querySelector('#qits-all-agents-submenu')).toBeNull();
+    });
+
+    // ArrowRight opens submenu and moves focus into submenu; ArrowLeft closes and returns focus.
+    trigger.focus();
+    trigger.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+    fixture!.detectChanges();
+    expect(rootEl().querySelector('#qits-all-agents-submenu')).not.toBeNull();
+
+    const submenu = rootEl().querySelector<HTMLElement>('#qits-all-agents-submenu')!;
+    submenu.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true }));
+    fixture!.detectChanges();
+    expect(rootEl().querySelector('#qits-all-agents-submenu')).toBeNull();
+    expect(trigger.getAttribute('aria-expanded')).toBe('false');
+  });
+
+  it('surfaces inline error alerts on UI Builder / Ad Hoc start failures, re-enables buttons, and stops polling on close', async () => {
+    fetchHandler = async (url) => {
+      if (url.endsWith('/ui-builder/start')) {
+        return jsonResponse({ message: 'Desk workspace quota exceeded' }, 409);
+      }
+      if (url.endsWith('/workspaces/api/adhoc/agents')) {
+        return jsonResponse({ message: 'No placement nodes online' }, 503);
+      }
+      return jsonResponse({ agents: [] });
+    };
+
+    mount({ pageHref: 'https://qits.example.org/', pollIntervalMs: 15 });
+    await openPopover();
+
+    const uiBtn = rootEl().querySelector<HTMLButtonElement>('button.qits-agent-item-ui-builder')!;
+    uiBtn.click();
+    await vi.waitFor(() => {
+      fixture!.detectChanges();
+      expect(rootEl().querySelector('.qits-agents-action-error')?.textContent).toContain(
+        'Desk workspace quota exceeded',
+      );
+    });
+    expect(uiBtn.disabled).toBe(false);
+    expect(uiBtn.querySelector('.qits-status-bubble-red')).not.toBeNull();
+
+    const createBtn = rootEl().querySelector<HTMLButtonElement>(
+      'button.qits-agent-item-adhoc-create',
+    )!;
+    createBtn.click();
+    await vi.waitFor(() => {
+      fixture!.detectChanges();
+      expect(rootEl().querySelector('.qits-agents-action-error')?.textContent).toContain(
+        'No placement nodes online',
+      );
+    });
+    expect(createBtn.disabled).toBe(false);
+    expect(createBtn.querySelector('.qits-status-bubble-red')).not.toBeNull();
+
+    // Now start polling for a starting UI Builder, then close the popover and verify polling stops.
+    fetchHandler = async (url) => {
+      if (url.endsWith('/ui-builder/start')) {
+        return jsonResponse({ name: 'ui-builder' });
+      }
+      return jsonResponse({
+        agents: [
+          {
+            agentId: 'uib-slow',
+            workspaceRowId: 99,
+            runState: 'RUNNING',
+            kind: 'PROJECT',
+            name: 'ui-builder',
+            harness: 'AGY',
+            phase: 'PROVISIONING',
+          },
+        ],
+      });
+    };
+
+    uiBtn.click();
+    await vi.waitFor(() => {
+      fixture!.detectChanges();
+      expect(uiBtn.textContent).toContain('Starting…');
+    });
+
+    // Close popover — polling timer must be cleared immediately.
+    rootEl().querySelector<HTMLButtonElement>('button.qits-agents-close')!.click();
+    fixture!.detectChanges();
+    expect(rootEl().querySelector('.qits-agents-popover')).toBeNull();
+
+    const callsAtClose = fetchCalls.length;
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(fetchCalls.length).toBe(callsAtClose);
   });
 
   it('shows loading shell and retryable error state when a lazy voice chunk fails to load', async () => {
@@ -408,17 +938,17 @@ describe('QitsCaptureButton Agents Voice Live dock', () => {
       );
     });
 
-    // Retry succeeds and loads the real popover + agent list.
+    // Retry succeeds and loads the real popover + top-level UI Builder + All agents submenu.
     rootEl().querySelector<HTMLButtonElement>('button.qits-agents-retry')!.click();
     await vi.waitFor(() => {
       fixture!.detectChanges();
-      expect(rootEl().querySelectorAll('button.qits-agent-item')).toHaveLength(2);
+      expect(rootEl().querySelector('button.qits-agent-item-ui-builder')).not.toBeNull();
     });
     expect(popoverLoader).toHaveBeenCalledTimes(2);
     expect(runtimeLoader).toHaveBeenCalledTimes(1);
   });
 
-  it('shows retryable error state when active agents fetch fails', async () => {
+  it('shows retryable error state when active agents fetch fails and shows Ad Hoc + UI Builder even when empty', async () => {
     fetchHandler = async () => new Response('boom', { status: 503 });
     mount({});
     const bearerFetch = TestBed.inject(QitsBearerFetch);
@@ -430,17 +960,13 @@ describe('QitsCaptureButton Agents Voice Live dock', () => {
       expect(rootEl().querySelector('.qits-agents-error')?.textContent).toContain('HTTP 503');
     });
 
-    fetchHandler = async () =>
-      new Response(JSON.stringify({ agents: [] }), {
-        status: 200,
-        headers: { 'content-type': 'application/json' },
-      });
+    fetchHandler = async () => jsonResponse({ agents: [] });
     rootEl().querySelector<HTMLButtonElement>('button.qits-agents-retry')!.click();
     await vi.waitFor(() => {
       fixture!.detectChanges();
-      expect(rootEl().querySelector('.qits-agents-empty')?.textContent).toContain(
-        'No running AGY or CLAUDE agents',
-      );
+      expect(rootEl().querySelector('button.qits-agent-item-adhoc-create')).not.toBeNull();
+      expect(rootEl().querySelector('button.qits-agent-item-ui-builder')).not.toBeNull();
     });
+    expect(rootEl().querySelector('.qits-all-agents-count')?.textContent?.trim()).toBe('0');
   });
 });

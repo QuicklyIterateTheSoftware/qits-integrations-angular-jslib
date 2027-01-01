@@ -100,6 +100,8 @@ export {
   isPlatformUrl,
   platformDomainOf,
   QITS_SIGN_IN,
+  resolveCurrentProjectSlug,
+  resolveTrustedProjectsOrigin,
   resolveTrustedWorkspacesOrigin,
 } from './lib/sign-in/sign-in-settings';
 export type { QitsBearerSignInOptions, QitsSignInSettings } from './lib/sign-in/sign-in-settings';
@@ -182,6 +184,7 @@ export { QitsField } from './lib/data-marks/qits-field.directive';
 export {
   AGENT_AUDIO_ENGINE_FACTORY,
   QITS_AGENT_AUDIO_ENGINE_FACTORY,
+  QITS_AGENTS_POLL_INTERVAL_MS,
   QITS_AUDIO_WEB_SOCKET,
 } from './lib/voice/voice-tokens';
 export type {

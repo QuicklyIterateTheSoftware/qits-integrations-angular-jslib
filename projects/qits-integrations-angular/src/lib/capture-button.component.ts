@@ -23,7 +23,12 @@ import {
 import { captureElementScreenshot } from './screenshot-capture';
 import { QitsBearerFetch } from './sign-in/bearer-fetch';
 import { QitsTokens } from './sign-in/qits-tokens';
-import { QITS_SIGN_IN, resolveTrustedWorkspacesOrigin } from './sign-in/sign-in-settings';
+import {
+  QITS_SIGN_IN,
+  resolveCurrentProjectSlug,
+  resolveTrustedProjectsOrigin,
+  resolveTrustedWorkspacesOrigin,
+} from './sign-in/sign-in-settings';
 import { QitsAgentVoiceService } from './voice/agent-voice.service';
 import type { QitsAgentsVoicePopover } from './voice/agents-voice-popover.component';
 
@@ -868,10 +873,13 @@ export class QitsCaptureButton {
   private cachedPopoverClass: Type<QitsAgentsVoicePopover> | null = null;
   private popoverLoadPromise: Promise<void> | null = null;
   private popoverLoadSeq = 0;
+  private popoverEscapeHandler: (() => boolean) | null = null;
   private clearedInDialog = false;
   private destroyed = false;
 
   protected readonly workspacesOrigin = this.resolveWorkspacesOrigin();
+  protected readonly projectsOrigin = resolveTrustedProjectsOrigin(this.workspacesOrigin);
+  protected readonly projectSlug = this.resolveProjectSlug();
   protected readonly hasAgentsVoice = this.workspacesOrigin !== null;
   protected readonly hasElementShare = this.elementShare !== null;
   protected readonly canPersistTarget =
@@ -882,7 +890,12 @@ export class QitsCaptureButton {
   protected readonly popoverLoadError = signal<string | null>(null);
   protected readonly popoverInputs: Record<string, unknown> = {
     workspacesOrigin: this.workspacesOrigin ?? '',
+    projectsOrigin: this.projectsOrigin,
+    projectSlug: this.projectSlug,
     closePopover: () => this.closeAgentsMenu(),
+    registerEscapeHandler: (handler: (() => boolean) | null) => {
+      this.popoverEscapeHandler = handler;
+    },
   };
 
   protected readonly state = signal<CaptureButtonState>('idle');
@@ -1224,6 +1237,9 @@ export class QitsCaptureButton {
     }
     if (this.agentsOpen()) {
       event.preventDefault();
+      if (this.popoverEscapeHandler?.()) {
+        return;
+      }
       this.closeAgentsMenu();
     }
   }
@@ -1367,6 +1383,12 @@ export class QitsCaptureButton {
     const ingestUrl = captureRelay()?.ingestUrl;
     const pageHref = this.document.location?.href ?? '';
     return resolveTrustedWorkspacesOrigin(ingestUrl, pageHref, this.signInSettings);
+  }
+
+  private resolveProjectSlug(): string {
+    const relay = captureRelay();
+    const pageHref = this.document.location?.href ?? '';
+    return resolveCurrentProjectSlug(relay?.ingestUrl, pageHref, relay?.resourceAttributes);
   }
 
   private clearSharePreviewState(): void {

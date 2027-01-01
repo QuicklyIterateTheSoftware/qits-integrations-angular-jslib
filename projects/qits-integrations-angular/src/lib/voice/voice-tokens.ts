@@ -93,3 +93,14 @@ export const AGENT_AUDIO_ENGINE_FACTORY = QITS_AGENT_AUDIO_ENGINE_FACTORY;
 export const QITS_AUDIO_WEB_SOCKET = new InjectionToken<AudioWebSocketFactory>(
   'QITS_AUDIO_WEB_SOCKET',
 );
+
+/**
+ * Optional override token for the Agents popover start/create status poll interval in milliseconds
+ * (qits-6151). Defaults to `2000` inside the lazy popover when not provided.
+ *
+ * Intentionally factory-less so importing it from `@qits/angular` never pulls popover code into
+ * the eager main bundle.
+ */
+export const QITS_AGENTS_POLL_INTERVAL_MS = new InjectionToken<number>(
+  'QITS_AGENTS_POLL_INTERVAL_MS',
+);

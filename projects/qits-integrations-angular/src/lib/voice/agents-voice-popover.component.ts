@@ -3,24 +3,38 @@ import {
   Component,
   computed,
   DestroyRef,
+  DOCUMENT,
+  ElementRef,
   inject,
   input,
   signal,
+  viewChild,
   type OnInit,
 } from '@angular/core';
 import { QitsBearerFetch } from '../sign-in/bearer-fetch';
 import { QitsAgentVoiceService } from './agent-voice.service';
 import {
-  filterVoiceLiveAgents,
+  isNodeAwayDetail,
+  partitionDockAgents,
+  type QitsDockAgentsPartition,
   type QitsListedVoiceAgent,
+  type QitsUiBuilderStatus,
   type QitsVoiceAgent,
 } from './voice-agents';
+import { QITS_AGENTS_POLL_INTERVAL_MS } from './voice-tokens';
+
+const DEFAULT_POLL_INTERVAL_MS = 2_000;
+const POLL_TIMEOUT_MS = 120_000;
+const SUBMENU_HOVER_CLOSE_DELAY_MS = 180;
+const DESKTOP_SUBMENU_MIN_WIDTH_PX = 640;
+
+type AdhocCreatePhase = 'idle' | 'creating' | 'starting';
 
 /**
- * Lazy-loaded Agents Voice Live popover (qits-6144). Loaded via dynamic `import()` by
+ * Lazy-loaded Agents Voice Live popover (qits-6144, qits-6151). Loaded via dynamic `import()` by
  * `<qits-capture-button>` on first click of the Agents icon, in parallel with
- * `QitsAgentVoiceService.ensureLoaded()`, so the popover UI and agent-list filtering never land in
- * the host app's initial bundle.
+ * `QitsAgentVoiceService.ensureLoaded()`, so the popover UI, agent-list partitioning, and
+ * start/create flows never land in the host app's initial bundle.
  */
 @Component({
   selector: 'qits-agents-voice-popover',
@@ -101,11 +115,14 @@ import {
       @if (voice.error(); as voiceErr) {
         <div class="qits-agents-voice-error" role="alert">{{ voiceErr }}</div>
       }
+      @if (actionError(); as err) {
+        <div class="qits-agents-action-error" role="alert">{{ err }}</div>
+      }
       @if (voice.hint(); as voiceHint) {
         <div class="qits-agents-voice-hint" role="status">{{ voiceHint }}</div>
       }
       <div class="qits-agents-popover-body">
-        @if (agentsLoading() && voiceAgents().length === 0) {
+        @if (agentsLoading() && !agentsLoaded()) {
           <p class="qits-agents-status" role="status">Loading agents…</p>
         } @else if (agentsError(); as loadError) {
           <div class="qits-agents-error" role="alert">
@@ -114,38 +131,227 @@ import {
               Retry
             </button>
           </div>
-        } @else if (voiceAgents().length === 0) {
-          <p class="qits-agents-empty" role="status">No running AGY or CLAUDE agents</p>
         } @else {
-          <ul class="qits-agents-list">
-            @for (agent of voiceAgents(); track agent.agentId) {
+          <ul class="qits-agents-list qits-agents-primary-list">
+            @for (adhoc of visibleAdhocAgents(); track adhoc.agentId) {
+              <li>
+                @if (adhoc.status === 'available' && adhoc.voiceAgent) {
+                  <button
+                    type="button"
+                    class="qits-agent-item qits-agent-item-adhoc"
+                    [class.qits-agent-item-active]="voice.activeAgentId() === adhoc.agentId"
+                    [attr.aria-current]="voice.activeAgentId() === adhoc.agentId ? 'true' : null"
+                    [attr.aria-label]="adhoc.title + ' — available'"
+                    (click)="startVoiceForAgent(adhoc.voiceAgent)"
+                  >
+                    <span class="qits-agent-item-leading">
+                      <span
+                        class="qits-status-bubble qits-status-bubble-green"
+                        data-status="green"
+                        aria-hidden="true"
+                      ></span>
+                      <span class="qits-agent-item-main">
+                        <span class="qits-agent-title">{{ adhoc.title }}</span>
+                        @if (adhoc.detail) {
+                          <span class="qits-agent-detail">{{ adhoc.detail }}</span>
+                        }
+                      </span>
+                    </span>
+                    <span class="qits-agent-action">
+                      @if (voice.activeAgentId() === adhoc.agentId) {
+                        {{ voiceStatusLabel() }}
+                      } @else {
+                        Voice
+                      }
+                    </span>
+                  </button>
+                } @else {
+                  <button
+                    type="button"
+                    class="qits-agent-item qits-agent-item-adhoc qits-agent-item-offline"
+                    disabled
+                    [attr.aria-label]="adhoc.title + ' — offline'"
+                  >
+                    <span class="qits-agent-item-leading">
+                      <span
+                        class="qits-status-bubble qits-status-bubble-gray"
+                        data-status="gray"
+                        aria-hidden="true"
+                      ></span>
+                      <span class="qits-agent-item-main">
+                        <span class="qits-agent-title">{{ adhoc.title }}</span>
+                        @if (adhoc.detail) {
+                          <span class="qits-agent-detail">{{ adhoc.detail }}</span>
+                        }
+                      </span>
+                    </span>
+                    <span class="qits-agent-action qits-agent-action-offline">Offline</span>
+                  </button>
+                }
+              </li>
+            }
+            @if (!partition().hasAvailableAdhoc) {
               <li>
                 <button
                   type="button"
-                  class="qits-agent-item"
-                  [class.qits-agent-item-active]="voice.activeAgentId() === agent.agentId"
-                  [attr.aria-current]="voice.activeAgentId() === agent.agentId ? 'true' : null"
-                  (click)="startVoiceForAgent(agent)"
+                  class="qits-agent-item qits-agent-item-adhoc-create"
+                  [disabled]="adhocCreatePhase() !== 'idle'"
+                  [attr.aria-busy]="adhocCreatePhase() !== 'idle' ? 'true' : null"
+                  [attr.aria-label]="adhocCreateAriaLabel()"
+                  (click)="createAdhocAgent()"
                 >
-                  <span class="qits-agent-item-main">
-                    <span class="qits-agent-title">{{ agent.title }}</span>
-                    @if (agent.detail) {
-                      <span class="qits-agent-detail">{{ agent.detail }}</span>
-                    }
+                  <span class="qits-agent-item-leading">
+                    <span
+                      class="qits-status-bubble"
+                      [class.qits-status-bubble-red]="adhocCreatePhase() === 'idle'"
+                      [class.qits-status-bubble-starting]="adhocCreatePhase() !== 'idle'"
+                      [attr.data-status]="adhocCreatePhase() === 'idle' ? 'red' : 'starting'"
+                      aria-hidden="true"
+                    ></span>
+                    <span class="qits-agent-item-main">
+                      <span class="qits-agent-title">Ad Hoc agent</span>
+                      <span class="qits-agent-detail">{{ adhocCreateDetail() }}</span>
+                    </span>
                   </span>
-                  <span class="qits-agent-action">
-                    @if (voice.activeAgentId() === agent.agentId) {
-                      {{ voiceStatusLabel() }}
-                    } @else {
-                      Voice
-                    }
+                  <span
+                    class="qits-agent-action"
+                    [class.qits-agent-action-start]="adhocCreatePhase() === 'idle'"
+                    [class.qits-agent-action-starting]="adhocCreatePhase() !== 'idle'"
+                  >
+                    {{ adhocCreateActionLabel() }}
                   </span>
                 </button>
               </li>
             }
+            @let ui = partition().uiBuilder;
+            @let uiStatus = uiBuilderEffectiveStatus();
+            <li>
+              <button
+                type="button"
+                class="qits-agent-item qits-agent-item-ui-builder"
+                [class.qits-agent-item-active]="
+                  uiStatus === 'running' &&
+                  ui.agentId !== null &&
+                  voice.activeAgentId() === ui.agentId
+                "
+                [disabled]="uiStatus === 'starting'"
+                [attr.aria-busy]="uiStatus === 'starting' ? 'true' : null"
+                [attr.aria-current]="
+                  uiStatus === 'running' &&
+                  ui.agentId !== null &&
+                  voice.activeAgentId() === ui.agentId
+                    ? 'true'
+                    : null
+                "
+                [attr.aria-label]="uiBuilderAriaLabel()"
+                (click)="onUiBuilderClick()"
+              >
+                <span class="qits-agent-item-leading">
+                  <span
+                    class="qits-status-bubble"
+                    [class.qits-status-bubble-green]="uiStatus === 'running'"
+                    [class.qits-status-bubble-red]="uiStatus === 'stopped'"
+                    [class.qits-status-bubble-starting]="uiStatus === 'starting'"
+                    [attr.data-status]="
+                      uiStatus === 'running'
+                        ? 'green'
+                        : uiStatus === 'starting'
+                          ? 'starting'
+                          : 'red'
+                    "
+                    aria-hidden="true"
+                  ></span>
+                  <span class="qits-agent-item-main">
+                    <span class="qits-agent-title">{{ ui.title }}</span>
+                    @if (ui.detail) {
+                      <span class="qits-agent-detail">{{ ui.detail }}</span>
+                    }
+                  </span>
+                </span>
+                <span
+                  class="qits-agent-action"
+                  [class.qits-agent-action-start]="uiStatus === 'stopped'"
+                  [class.qits-agent-action-starting]="uiStatus === 'starting'"
+                >
+                  {{ uiBuilderActionLabel() }}
+                </span>
+              </button>
+            </li>
           </ul>
         }
       </div>
+      @if (agentsLoaded() && !agentsError()) {
+        <div class="qits-agents-divider" role="separator"></div>
+        <div
+          class="qits-all-agents-group"
+          (touchstart)="onSubmenuTouchStart()"
+          (mouseenter)="onSubmenuMouseEnter()"
+          (mouseleave)="onSubmenuMouseLeave()"
+        >
+          <button
+            #allAgentsTrigger
+            type="button"
+            class="qits-all-agents-trigger"
+            [class.qits-all-agents-trigger-open]="allAgentsOpen()"
+            aria-haspopup="true"
+            [attr.aria-expanded]="allAgentsOpen()"
+            aria-controls="qits-all-agents-submenu"
+            (click)="toggleAllAgentsSubmenu()"
+            (keydown)="onAllAgentsTriggerKeydown($event)"
+          >
+            <span class="qits-all-agents-label">All agents</span>
+            <span class="qits-all-agents-meta">
+              <span class="qits-all-agents-count">{{ partition().allActiveAgents.length }}</span>
+              <span class="qits-all-agents-chevron" aria-hidden="true">&#x203a;</span>
+            </span>
+          </button>
+          @if (allAgentsOpen()) {
+            <div
+              #allAgentsSubmenu
+              id="qits-all-agents-submenu"
+              class="qits-all-agents-submenu"
+              data-qits-pick-overlay=""
+              role="region"
+              aria-label="All active agents"
+              (keydown)="onAllAgentsSubmenuKeydown($event)"
+            >
+              @if (partition().allActiveAgents.length === 0) {
+                <p class="qits-agents-empty" role="status">No active running agents</p>
+              } @else {
+                <ul class="qits-agents-list qits-all-agents-list">
+                  @for (agent of partition().allActiveAgents; track agent.agentId) {
+                    <li>
+                      <button
+                        type="button"
+                        class="qits-agent-item qits-all-agent-item"
+                        [class.qits-agent-item-active]="voice.activeAgentId() === agent.agentId"
+                        [attr.aria-current]="
+                          voice.activeAgentId() === agent.agentId ? 'true' : null
+                        "
+                        (click)="startVoiceForAgent(agent)"
+                      >
+                        <span class="qits-agent-item-main">
+                          <span class="qits-agent-title">{{ agent.title }}</span>
+                          @if (agent.detail) {
+                            <span class="qits-agent-detail">{{ agent.detail }}</span>
+                          }
+                        </span>
+                        <span class="qits-agent-action">
+                          @if (voice.activeAgentId() === agent.agentId) {
+                            {{ voiceStatusLabel() }}
+                          } @else {
+                            Voice
+                          }
+                        </span>
+                      </button>
+                    </li>
+                  }
+                </ul>
+              }
+            </div>
+          }
+        </div>
+      }
     </div>
   `,
   styles: `
@@ -157,7 +363,7 @@ import {
       bottom: calc(100% + 8px);
       left: 0;
       width: min(320px, calc(100vw - 32px));
-      max-height: min(420px, calc(100vh - 140px));
+      max-height: min(440px, calc(100vh - 140px));
       background: #1f2937;
       color: #f9fafb;
       border: 1px solid #374151;
@@ -165,7 +371,7 @@ import {
       box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
       display: flex;
       flex-direction: column;
-      overflow: hidden;
+      overflow: visible;
       box-sizing: border-box;
     }
     .qits-agents-popover-header {
@@ -175,6 +381,7 @@ import {
       gap: 8px;
       padding: 10px 12px;
       border-bottom: 1px solid #374151;
+      border-radius: 10px 10px 0 0;
     }
     .qits-agents-popover-title {
       font-size: 14px;
@@ -289,7 +496,8 @@ import {
     .qits-agents-stop:hover {
       background: #b91c1c;
     }
-    .qits-agents-voice-error {
+    .qits-agents-voice-error,
+    .qits-agents-action-error {
       padding: 8px 12px;
       background: #7f1d1d;
       color: #fef2f2;
@@ -308,6 +516,7 @@ import {
     .qits-agents-popover-body {
       overflow-y: auto;
       padding: 6px;
+      min-height: 0;
     }
     .qits-agents-status,
     .qits-agents-empty {
@@ -369,12 +578,30 @@ import {
         13px/1.3 system-ui,
         sans-serif;
     }
-    .qits-agent-item:hover {
+    .qits-agent-item:hover:not(:disabled) {
       background: #374151;
+    }
+    .qits-agent-item:focus-visible,
+    .qits-all-agents-trigger:focus-visible {
+      outline: 2px solid #60a5fa;
+      outline-offset: -2px;
+    }
+    .qits-agent-item:disabled {
+      cursor: default;
+    }
+    .qits-agent-item-offline {
+      opacity: 0.7;
     }
     .qits-agent-item-active {
       background: rgba(153, 27, 27, 0.25);
       border-color: rgba(239, 68, 68, 0.5);
+    }
+    .qits-agent-item-leading {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      min-width: 0;
+      flex: 1 1 auto;
     }
     .qits-agent-item-main {
       display: flex;
@@ -400,25 +627,297 @@ import {
       color: #bfdbfe;
       flex-shrink: 0;
     }
+    .qits-agent-action-offline {
+      color: #9ca3af;
+    }
+    .qits-agent-action-start {
+      color: #fca5a5;
+    }
+    .qits-agent-action-starting {
+      color: #fde68a;
+    }
     .qits-agent-item-active .qits-agent-action {
       color: #fca5a5;
+    }
+    .qits-status-bubble {
+      position: relative;
+      width: 11px;
+      height: 11px;
+      border-radius: 50%;
+      flex-shrink: 0;
+      box-sizing: border-box;
+      border: 1px solid rgba(255, 255, 255, 0.38);
+      backdrop-filter: blur(4px);
+      display: inline-block;
+    }
+    .qits-status-bubble::after {
+      content: '';
+      position: absolute;
+      top: 1.5px;
+      left: 2px;
+      width: 4px;
+      height: 3px;
+      border-radius: 50%;
+      background: rgba(255, 255, 255, 0.72);
+      transform: rotate(-20deg);
+      pointer-events: none;
+    }
+    .qits-status-bubble-green {
+      background: radial-gradient(
+        circle at 35% 30%,
+        rgba(134, 239, 172, 0.96),
+        rgba(34, 197, 94, 0.85) 55%,
+        rgba(21, 128, 61, 0.92)
+      );
+      border-color: rgba(187, 247, 208, 0.65);
+      box-shadow:
+        0 0 8px rgba(34, 197, 94, 0.65),
+        inset 0 -2px 3px rgba(5, 46, 22, 0.45);
+    }
+    .qits-status-bubble-red {
+      background: radial-gradient(
+        circle at 35% 30%,
+        rgba(252, 165, 165, 0.96),
+        rgba(239, 68, 68, 0.85) 55%,
+        rgba(185, 28, 28, 0.92)
+      );
+      border-color: rgba(254, 202, 202, 0.65);
+      box-shadow:
+        0 0 8px rgba(239, 68, 68, 0.65),
+        inset 0 -2px 3px rgba(69, 10, 10, 0.45);
+    }
+    .qits-status-bubble-gray {
+      background: radial-gradient(
+        circle at 35% 30%,
+        rgba(209, 213, 219, 0.85),
+        rgba(107, 114, 128, 0.78) 55%,
+        rgba(55, 65, 81, 0.9)
+      );
+      border-color: rgba(229, 231, 235, 0.45);
+      box-shadow:
+        0 0 5px rgba(156, 163, 175, 0.35),
+        inset 0 -2px 3px rgba(17, 24, 39, 0.5);
+    }
+    .qits-status-bubble-starting {
+      background: radial-gradient(
+        circle at 35% 30%,
+        rgba(253, 230, 138, 0.96),
+        rgba(245, 158, 11, 0.85) 55%,
+        rgba(180, 83, 9, 0.92)
+      );
+      border-color: rgba(254, 243, 199, 0.65);
+      box-shadow:
+        0 0 8px rgba(245, 158, 11, 0.65),
+        inset 0 -2px 3px rgba(69, 26, 3, 0.45);
+      animation: qits-status-bubble-pulse 1.2s ease-in-out infinite;
+    }
+    @keyframes qits-status-bubble-pulse {
+      0%,
+      100% {
+        transform: scale(1);
+        opacity: 1;
+      }
+      50% {
+        transform: scale(1.16);
+        opacity: 0.72;
+      }
+    }
+    .qits-agents-divider {
+      height: 1px;
+      background: #374151;
+      margin: 0;
+    }
+    .qits-all-agents-group {
+      position: relative;
+      padding: 6px;
+      border-radius: 0 0 10px 10px;
+    }
+    .qits-all-agents-trigger {
+      width: 100%;
+      border: 1px solid transparent;
+      border-radius: 7px;
+      background: transparent;
+      color: #f9fafb;
+      padding: 8px 10px;
+      text-align: left;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      box-sizing: border-box;
+      font:
+        13px/1.3 system-ui,
+        sans-serif;
+      font-weight: 500;
+    }
+    .qits-all-agents-trigger:hover,
+    .qits-all-agents-trigger-open {
+      background: #374151;
+    }
+    .qits-all-agents-meta {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+    .qits-all-agents-count {
+      font-size: 11px;
+      font-weight: 600;
+      color: #d1d5db;
+      background: #111827;
+      border: 1px solid #4b5563;
+      border-radius: 999px;
+      padding: 1px 7px;
+      line-height: 1.3;
+    }
+    .qits-all-agents-chevron {
+      font-size: 16px;
+      line-height: 1;
+      color: #9ca3af;
+    }
+    .qits-all-agents-submenu {
+      margin-top: 6px;
+      padding: 6px;
+      background: #111827;
+      border: 1px solid #374151;
+      border-radius: 8px;
+      max-height: 200px;
+      overflow-y: auto;
+      box-sizing: border-box;
+    }
+    @media (min-width: 640px) {
+      .qits-all-agents-submenu {
+        position: absolute;
+        left: calc(100% + 6px);
+        bottom: 0;
+        margin-top: 0;
+        width: min(300px, calc(100vw - 360px));
+        max-height: min(380px, calc(100vh - 140px));
+        background: #1f2937;
+        border: 1px solid #374151;
+        border-radius: 10px;
+        box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+      }
+      .qits-all-agents-submenu::before {
+        content: '';
+        position: absolute;
+        top: 0;
+        bottom: 0;
+        left: -10px;
+        width: 10px;
+      }
     }
   `,
 })
 export class QitsAgentsVoicePopover implements OnInit {
   readonly workspacesOrigin = input.required<string>();
+  readonly projectsOrigin = input<string | null>(null);
+  readonly projectSlug = input<string>('qits');
   readonly closePopover = input<() => void>();
+  readonly registerEscapeHandler = input<((handler: (() => boolean) | null) => void) | undefined>();
 
   protected readonly voice = inject(QitsAgentVoiceService);
   private readonly bearerFetch = inject(QitsBearerFetch, { optional: true });
+  private readonly document = inject(DOCUMENT);
+  private readonly pollIntervalMs =
+    inject(QITS_AGENTS_POLL_INTERVAL_MS, { optional: true }) ?? DEFAULT_POLL_INTERVAL_MS;
   private readonly destroyRef = inject(DestroyRef);
 
-  protected readonly agentsLoading = signal(false);
-  protected readonly agentsError = signal<string | null>(null);
-  protected readonly voiceAgents = signal<readonly QitsVoiceAgent[]>([]);
+  private readonly allAgentsTrigger = viewChild<ElementRef<HTMLButtonElement>>('allAgentsTrigger');
+  private readonly allAgentsSubmenu = viewChild<ElementRef<HTMLElement>>('allAgentsSubmenu');
 
-  private agentsFetchSeq = 0;
-  private destroyed = false;
+  protected readonly agentsLoading = signal(false);
+  protected readonly agentsLoaded = signal(false);
+  protected readonly agentsError = signal<string | null>(null);
+  protected readonly actionError = signal<string | null>(null);
+  protected readonly rawAgents = signal<readonly QitsListedVoiceAgent[]>([]);
+  protected readonly adhocCreatePhase = signal<AdhocCreatePhase>('idle');
+  protected readonly uiBuilderStarting = signal(false);
+  protected readonly allAgentsOpen = signal(false);
+
+  private readonly pendingAdhocAgentId = signal<string | null>(null);
+
+  protected readonly partition = computed<QitsDockAgentsPartition>(() =>
+    partitionDockAgents(this.rawAgents()),
+  );
+
+  protected readonly visibleAdhocAgents = computed(() => {
+    const pendingId = this.pendingAdhocAgentId();
+    const startingNew = this.adhocCreatePhase() === 'starting' && pendingId !== null;
+    return this.partition().adhocAgents.filter(
+      (agent) => !(startingNew && agent.agentId === pendingId && agent.status === 'offline'),
+    );
+  });
+
+  protected readonly uiBuilderEffectiveStatus = computed<QitsUiBuilderStatus>(() => {
+    const current = this.partition().uiBuilder.status;
+    if (current === 'running') {
+      return 'running';
+    }
+    if (this.uiBuilderStarting() || current === 'starting') {
+      return 'starting';
+    }
+    return 'stopped';
+  });
+
+  protected readonly adhocCreateActionLabel = computed(() => {
+    switch (this.adhocCreatePhase()) {
+      case 'creating':
+        return 'Creating…';
+      case 'starting':
+        return 'Starting…';
+      default:
+        return 'Start';
+    }
+  });
+
+  protected readonly adhocCreateDetail = computed(() => {
+    switch (this.adhocCreatePhase()) {
+      case 'creating':
+        return 'Creating workspace…';
+      case 'starting':
+        return 'Starting on cluster node…';
+      default:
+        return 'No available Ad Hoc agent';
+    }
+  });
+
+  protected readonly adhocCreateAriaLabel = computed(() => {
+    switch (this.adhocCreatePhase()) {
+      case 'creating':
+        return 'Ad Hoc agent — creating';
+      case 'starting':
+        return 'Ad Hoc agent — starting';
+      default:
+        return 'Start new Ad Hoc agent';
+    }
+  });
+
+  protected readonly uiBuilderActionLabel = computed(() => {
+    const ui = this.partition().uiBuilder;
+    switch (this.uiBuilderEffectiveStatus()) {
+      case 'running':
+        return ui.agentId !== null && this.voice.activeAgentId() === ui.agentId
+          ? this.voiceStatusLabel()
+          : 'Voice';
+      case 'starting':
+        return 'Starting…';
+      default:
+        return 'Start';
+    }
+  });
+
+  protected readonly uiBuilderAriaLabel = computed(() => {
+    switch (this.uiBuilderEffectiveStatus()) {
+      case 'running':
+        return 'UI Builder — running';
+      case 'starting':
+        return 'UI Builder — starting';
+      default:
+        return 'Start UI Builder';
+    }
+  });
 
   protected readonly voiceStatusLabel = computed(() => {
     switch (this.voice.state()) {
@@ -433,13 +932,27 @@ export class QitsAgentsVoicePopover implements OnInit {
     }
   });
 
+  private agentsFetchSeq = 0;
+  private pollTimer: ReturnType<typeof setTimeout> | null = null;
+  private submenuCloseTimer: ReturnType<typeof setTimeout> | null = null;
+  private submenuOpenedByClick = false;
+  private lastTouchTimestamp = 0;
+  private adhocStartRequestedAt = 0;
+  private uiBuilderStartRequestedAt = 0;
+  private uiBuilderSawStarting = false;
+  private destroyed = false;
+
   constructor() {
     this.destroyRef.onDestroy(() => {
       this.destroyed = true;
+      this.clearPollTimer();
+      this.clearSubmenuCloseTimer();
+      this.registerEscapeHandler()?.(null);
     });
   }
 
   ngOnInit(): void {
+    this.registerEscapeHandler()?.(() => this.handleEscape());
     void this.loadVoiceAgents();
   }
 
@@ -447,14 +960,17 @@ export class QitsAgentsVoicePopover implements OnInit {
     this.closePopover()?.();
   }
 
-  protected async loadVoiceAgents(): Promise<void> {
+  protected async loadVoiceAgents(options?: { background?: boolean }): Promise<void> {
     const origin = this.workspacesOrigin();
     if (!origin || !this.bearerFetch) {
       return;
     }
+    const background = options?.background === true;
     const seq = ++this.agentsFetchSeq;
-    this.agentsLoading.set(true);
-    this.agentsError.set(null);
+    if (!background) {
+      this.agentsLoading.set(true);
+      this.agentsError.set(null);
+    }
     try {
       const response = await this.bearerFetch.fetch(
         `${origin}/workspaces/api/agents?state=ACTIVE`,
@@ -473,16 +989,144 @@ export class QitsAgentsVoicePopover implements OnInit {
       if (this.destroyed || seq !== this.agentsFetchSeq) {
         return;
       }
-      this.voiceAgents.set(filterVoiceLiveAgents(body?.agents));
+      const agents = Array.isArray(body?.agents) ? body.agents : [];
+      this.rawAgents.set(agents);
+      this.agentsLoaded.set(true);
+      this.agentsError.set(null);
+      this.reconcilePendingStarts(agents, this.partition());
     } catch (err) {
       if (this.destroyed || seq !== this.agentsFetchSeq) {
         return;
       }
-      this.agentsError.set(formatError(err, 'Could not load active agents.'));
+      if (!background || !this.agentsLoaded()) {
+        this.agentsError.set(formatError(err, 'Could not load active agents.'));
+      }
     } finally {
-      if (!this.destroyed && seq === this.agentsFetchSeq) {
+      if (!this.destroyed && seq === this.agentsFetchSeq && !background) {
         this.agentsLoading.set(false);
       }
+      if (!this.destroyed) {
+        this.syncPollingSchedule();
+      }
+    }
+  }
+
+  protected async createAdhocAgent(): Promise<void> {
+    if (this.adhocCreatePhase() !== 'idle') {
+      return;
+    }
+    const origin = this.workspacesOrigin();
+    if (!origin || !this.bearerFetch) {
+      this.actionError.set('Cannot create Ad Hoc agent right now.');
+      return;
+    }
+
+    this.actionError.set(null);
+    this.adhocCreatePhase.set('creating');
+    this.pendingAdhocAgentId.set(null);
+    const projectId = this.projectSlug().trim() || 'qits';
+
+    try {
+      const response = await this.bearerFetch.fetch(`${origin}/workspaces/api/adhoc/agents`, {
+        method: 'POST',
+        credentials: 'omit',
+        headers: {
+          accept: 'application/json',
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          projectId,
+          home: 'nodes',
+          admin: false,
+        }),
+      });
+      if (this.destroyed) {
+        return;
+      }
+      if (!response.ok) {
+        const message = await readResponseError(response, 'Could not create Ad Hoc agent');
+        if (this.destroyed) {
+          return;
+        }
+        this.adhocCreatePhase.set('idle');
+        this.actionError.set(message);
+        return;
+      }
+      const createdId = await readCreatedAgentId(response);
+      if (this.destroyed) {
+        return;
+      }
+      this.pendingAdhocAgentId.set(createdId);
+      this.adhocStartRequestedAt = Date.now();
+      this.adhocCreatePhase.set('starting');
+      void this.loadVoiceAgents({ background: true });
+    } catch (err) {
+      if (this.destroyed) {
+        return;
+      }
+      this.adhocCreatePhase.set('idle');
+      this.actionError.set(formatError(err, 'Could not create Ad Hoc agent.'));
+    }
+  }
+
+  protected onUiBuilderClick(): void {
+    const status = this.uiBuilderEffectiveStatus();
+    if (status === 'starting') {
+      return;
+    }
+    if (status === 'running') {
+      const voiceAgent = this.partition().uiBuilder.voiceAgent;
+      if (voiceAgent) {
+        this.startVoiceForAgent(voiceAgent);
+      }
+      return;
+    }
+    void this.startUiBuilder();
+  }
+
+  protected async startUiBuilder(): Promise<void> {
+    if (this.uiBuilderStarting()) {
+      return;
+    }
+    const projectsOrigin = this.projectsOrigin();
+    if (!projectsOrigin || !this.bearerFetch) {
+      this.actionError.set('Cannot start UI Builder: projects origin is unavailable.');
+      return;
+    }
+
+    this.actionError.set(null);
+    this.uiBuilderStarting.set(true);
+    this.uiBuilderSawStarting = false;
+    this.uiBuilderStartRequestedAt = Date.now();
+
+    try {
+      const response = await this.bearerFetch.fetch(
+        `${projectsOrigin}/projects/api/projects/qits/agents/ui-builder/start`,
+        {
+          method: 'POST',
+          credentials: 'omit',
+          headers: { accept: 'application/json' },
+        },
+      );
+      if (this.destroyed) {
+        return;
+      }
+      if (!response.ok) {
+        const message = await readResponseError(response, 'Could not start UI Builder');
+        if (this.destroyed) {
+          return;
+        }
+        this.uiBuilderStarting.set(false);
+        this.actionError.set(message);
+        return;
+      }
+      void this.loadVoiceAgents({ background: true });
+    } catch (err) {
+      if (this.destroyed) {
+        return;
+      }
+      this.uiBuilderStarting.set(false);
+      this.actionError.set(formatError(err, 'Could not start UI Builder.'));
     }
   }
 
@@ -511,6 +1155,259 @@ export class QitsAgentsVoicePopover implements OnInit {
   protected stopVoice(): void {
     this.voice.stop({ sendStopCommand: true });
   }
+
+  protected toggleAllAgentsSubmenu(): void {
+    this.clearSubmenuCloseTimer();
+    if (this.allAgentsOpen() && this.submenuOpenedByClick) {
+      this.closeAllAgentsSubmenu(false);
+      return;
+    }
+    this.submenuOpenedByClick = true;
+    this.allAgentsOpen.set(true);
+  }
+
+  protected onSubmenuTouchStart(): void {
+    this.lastTouchTimestamp = Date.now();
+  }
+
+  protected onSubmenuMouseEnter(): void {
+    this.clearSubmenuCloseTimer();
+    if (Date.now() - this.lastTouchTimestamp < 500) {
+      return;
+    }
+    if (!this.isDesktopViewport()) {
+      return;
+    }
+    if (!this.allAgentsOpen()) {
+      this.submenuOpenedByClick = false;
+      this.allAgentsOpen.set(true);
+    }
+  }
+
+  protected onSubmenuMouseLeave(): void {
+    if (!this.allAgentsOpen() || this.submenuOpenedByClick) {
+      return;
+    }
+    this.clearSubmenuCloseTimer();
+    this.submenuCloseTimer = setTimeout(() => {
+      this.submenuCloseTimer = null;
+      if (this.destroyed || this.submenuOpenedByClick) {
+        return;
+      }
+      this.allAgentsOpen.set(false);
+    }, SUBMENU_HOVER_CLOSE_DELAY_MS);
+  }
+
+  protected onAllAgentsTriggerKeydown(event: KeyboardEvent): void {
+    if (event.key === 'ArrowRight') {
+      event.preventDefault();
+      this.clearSubmenuCloseTimer();
+      this.submenuOpenedByClick = true;
+      this.allAgentsOpen.set(true);
+      queueMicrotask(() => this.focusFirstSubmenuItem());
+      return;
+    }
+    if (event.key === 'ArrowLeft' && this.allAgentsOpen()) {
+      event.preventDefault();
+      this.closeAllAgentsSubmenu(true);
+    }
+  }
+
+  protected onAllAgentsSubmenuKeydown(event: KeyboardEvent): void {
+    if (event.key === 'ArrowLeft') {
+      event.preventDefault();
+      event.stopPropagation();
+      this.closeAllAgentsSubmenu(true);
+      return;
+    }
+    if (event.key === 'Escape' && !this.registerEscapeHandler()) {
+      event.preventDefault();
+      event.stopPropagation();
+      this.closeAllAgentsSubmenu(true);
+    }
+  }
+
+  private handleEscape(): boolean {
+    if (!this.allAgentsOpen()) {
+      return false;
+    }
+    this.closeAllAgentsSubmenu(true);
+    return true;
+  }
+
+  private closeAllAgentsSubmenu(restoreFocus: boolean): void {
+    this.clearSubmenuCloseTimer();
+    this.submenuOpenedByClick = false;
+    this.allAgentsOpen.set(false);
+    if (restoreFocus) {
+      this.allAgentsTrigger()?.nativeElement.focus();
+    }
+  }
+
+  private focusFirstSubmenuItem(): void {
+    if (this.destroyed || !this.allAgentsOpen()) {
+      return;
+    }
+    const submenuEl = this.allAgentsSubmenu()?.nativeElement;
+    const firstButton = submenuEl?.querySelector<HTMLButtonElement>('button:not(:disabled)');
+    firstButton?.focus();
+  }
+
+  private isDesktopViewport(): boolean {
+    const win = this.document.defaultView;
+    if (!win) {
+      return true;
+    }
+    return win.innerWidth >= DESKTOP_SUBMENU_MIN_WIDTH_PX;
+  }
+
+  private reconcilePendingStarts(
+    rawAgents: readonly QitsListedVoiceAgent[],
+    partition: QitsDockAgentsPartition,
+  ): void {
+    if (this.adhocCreatePhase() === 'starting') {
+      const pendingId = this.pendingAdhocAgentId();
+      if (pendingId) {
+        const matchedDock = partition.adhocAgents.find((a) => a.agentId === pendingId);
+        if (matchedDock?.status === 'available') {
+          this.adhocCreatePhase.set('idle');
+          this.pendingAdhocAgentId.set(null);
+        } else {
+          const matchedRaw = rawAgents.find((a) => a?.agentId?.trim() === pendingId);
+          if (matchedRaw) {
+            const refusal = matchedRaw.startRefusal?.trim();
+            const failed =
+              matchedRaw.state === 'REMOVED' ||
+              matchedRaw.runState === 'STOPPED' ||
+              matchedRaw.runState === 'FAILED' ||
+              isNodeAwayDetail(matchedRaw.phaseDetail) ||
+              Boolean(refusal);
+            if (failed) {
+              this.adhocCreatePhase.set('idle');
+              this.pendingAdhocAgentId.set(null);
+              this.actionError.set(
+                refusal ||
+                  matchedRaw.phaseDetail?.trim() ||
+                  'Ad Hoc agent stopped before becoming ready.',
+              );
+            }
+          }
+        }
+      } else if (partition.hasAvailableAdhoc) {
+        this.adhocCreatePhase.set('idle');
+      }
+
+      if (
+        this.adhocCreatePhase() === 'starting' &&
+        Date.now() - this.adhocStartRequestedAt > POLL_TIMEOUT_MS
+      ) {
+        this.adhocCreatePhase.set('idle');
+        this.pendingAdhocAgentId.set(null);
+        this.actionError.set('Timed out waiting for Ad Hoc agent to start.');
+      }
+    }
+
+    if (this.uiBuilderStarting()) {
+      const ui = partition.uiBuilder;
+      if (ui.status === 'running') {
+        this.uiBuilderStarting.set(false);
+        this.uiBuilderSawStarting = false;
+      } else if (ui.status === 'starting') {
+        this.uiBuilderSawStarting = true;
+      } else {
+        const refusal = ui.raw?.startRefusal?.trim();
+        const stoppedAfterStart =
+          this.uiBuilderSawStarting &&
+          ui.raw !== null &&
+          (ui.raw.runState === 'STOPPED' ||
+            ui.raw.runState === 'FAILED' ||
+            isNodeAwayDetail(ui.raw.phaseDetail));
+        if (refusal || stoppedAfterStart) {
+          this.uiBuilderStarting.set(false);
+          this.uiBuilderSawStarting = false;
+          this.actionError.set(
+            refusal || ui.raw?.phaseDetail?.trim() || 'UI Builder stopped before becoming ready.',
+          );
+        } else if (Date.now() - this.uiBuilderStartRequestedAt > POLL_TIMEOUT_MS) {
+          this.uiBuilderStarting.set(false);
+          this.uiBuilderSawStarting = false;
+          this.actionError.set('Timed out waiting for UI Builder to start.');
+        }
+      }
+    }
+  }
+
+  private needsPolling(): boolean {
+    return (
+      this.adhocCreatePhase() === 'starting' ||
+      this.uiBuilderStarting() ||
+      this.partition().uiBuilder.status === 'starting'
+    );
+  }
+
+  private syncPollingSchedule(): void {
+    this.clearPollTimer();
+    if (this.destroyed || !this.needsPolling()) {
+      return;
+    }
+    const interval = Math.max(10, this.pollIntervalMs);
+    this.pollTimer = setTimeout(() => {
+      this.pollTimer = null;
+      if (this.destroyed || !this.needsPolling()) {
+        return;
+      }
+      void this.loadVoiceAgents({ background: true });
+    }, interval);
+  }
+
+  private clearPollTimer(): void {
+    if (this.pollTimer !== null) {
+      clearTimeout(this.pollTimer);
+      this.pollTimer = null;
+    }
+  }
+
+  private clearSubmenuCloseTimer(): void {
+    if (this.submenuCloseTimer !== null) {
+      clearTimeout(this.submenuCloseTimer);
+      this.submenuCloseTimer = null;
+    }
+  }
+}
+
+async function readResponseError(response: Response, fallback: string): Promise<string> {
+  try {
+    const body = (await response.json()) as {
+      message?: unknown;
+      error?: unknown;
+      detail?: unknown;
+    } | null;
+    const msg = [body?.message, body?.error, body?.detail].find(
+      (value): value is string => typeof value === 'string' && value.trim().length > 0,
+    );
+    if (msg) {
+      return msg.trim();
+    }
+  } catch {
+    // Non-JSON error body; fall back to HTTP status.
+  }
+  return `${fallback} (HTTP ${response.status}).`;
+}
+
+async function readCreatedAgentId(response: Response): Promise<string | null> {
+  try {
+    const body = (await response.json()) as {
+      agentId?: unknown;
+      agent?: { agentId?: unknown } | null;
+    } | null;
+    const id = body?.agentId ?? body?.agent?.agentId;
+    if (typeof id === 'string' && id.trim().length > 0) {
+      return id.trim();
+    }
+  } catch {
+    // Optional JSON body.
+  }
+  return null;
 }
 
 function formatError(err: unknown, fallback: string): string {

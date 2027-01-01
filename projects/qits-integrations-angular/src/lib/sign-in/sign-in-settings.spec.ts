@@ -11,6 +11,8 @@ import {
   isPlatformUrl,
   platformDomainOf,
   QITS_SIGN_IN,
+  resolveCurrentProjectSlug,
+  resolveTrustedProjectsOrigin,
   resolveTrustedWorkspacesOrigin,
 } from './sign-in-settings';
 import type { QitsBearerSignInOptions } from './sign-in-settings';
@@ -536,5 +538,69 @@ describe('resolveTrustedWorkspacesOrigin (qits-6140)', () => {
         'qits.example.org',
       ),
     ).toBe(false);
+  });
+});
+
+describe('resolveTrustedProjectsOrigin & resolveCurrentProjectSlug (qits-6151)', () => {
+  const INGEST = 'https://workspaces.qits.example.org/workspaces/api/capture';
+
+  it('maps trusted workspaces origins to projects origins and passes loopback through', () => {
+    expect(resolveTrustedProjectsOrigin('https://workspaces.qits.example.org')).toBe(
+      'https://projects.qits.example.org',
+    );
+    expect(resolveTrustedProjectsOrigin('https://workspaces.qits.sub.example.org')).toBe(
+      'https://projects.qits.sub.example.org',
+    );
+    expect(resolveTrustedProjectsOrigin('http://localhost:8080')).toBe('http://localhost:8080');
+    expect(resolveTrustedProjectsOrigin('http://localhost:80')).toBe('http://localhost');
+    expect(resolveTrustedProjectsOrigin('http://127.0.0.1:4200')).toBe('http://127.0.0.1:4200');
+  });
+
+  it('returns null for untrusted or non-workspaces origins', () => {
+    for (const bad of [
+      null,
+      undefined,
+      '',
+      'https://projects.qits.example.org',
+      'https://other.qits.example.org',
+      'http://workspaces.qits.example.org',
+      'https://workspaces.qits.example.org:8443',
+      'https://workspaces.qits.example.org:443',
+      'https://workspaces.qits.example.org.',
+      'https://user:pw@workspaces.qits.example.org',
+      'https://workspaces.qits.dev',
+      'https://evil.test',
+    ]) {
+      expect(resolveTrustedProjectsOrigin(bad), String(bad)).toBeNull();
+    }
+  });
+
+  it('resolves project slug from resource attributes, sibling subdomains, and defaults to qits', () => {
+    expect(
+      resolveCurrentProjectSlug(INGEST, 'https://shop.example.org/', {
+        'qits.project.slug': 'explicit-slug',
+        'qits.project.id': 'explicit-id',
+      }),
+    ).toBe('explicit-slug');
+    expect(
+      resolveCurrentProjectSlug(INGEST, 'https://shop.example.org/', {
+        'qits.project.slug': '   ',
+        'qits.project.id': 'proj-uuid-1',
+      }),
+    ).toBe('proj-uuid-1');
+
+    expect(resolveCurrentProjectSlug(INGEST, 'https://shop.example.org/', {})).toBe('shop');
+    expect(resolveCurrentProjectSlug(INGEST, 'https://app.shop.example.org/dashboard', {})).toBe(
+      'shop',
+    );
+    expect(resolveCurrentProjectSlug(INGEST, 'https://qits.example.org/', {})).toBe('qits');
+    expect(resolveCurrentProjectSlug(INGEST, 'https://ci.qits.example.org/runs', {})).toBe('qits');
+
+    // Loopback, public, nodes, foreign, or missing ingest default to 'qits'.
+    expect(resolveCurrentProjectSlug(INGEST, 'http://localhost:4200/', {})).toBe('qits');
+    expect(resolveCurrentProjectSlug(INGEST, 'https://public.example.org/', {})).toBe('qits');
+    expect(resolveCurrentProjectSlug(INGEST, 'https://web1.nodes.example.org/', {})).toBe('qits');
+    expect(resolveCurrentProjectSlug(INGEST, 'https://evil.test/', {})).toBe('qits');
+    expect(resolveCurrentProjectSlug(null, 'https://shop.example.org/', {})).toBe('qits');
   });
 });

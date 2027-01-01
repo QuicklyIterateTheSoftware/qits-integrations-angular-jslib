@@ -27,8 +27,10 @@ import {
   resetVoiceRuntimeLoaderForTesting,
   setVoiceRuntimeLoaderForTesting,
 } from './voice/agent-voice.service';
+import type { QitsListedVoiceAgent } from './voice/voice-agents';
 import {
   QITS_AGENT_AUDIO_ENGINE_FACTORY,
+  QITS_AGENTS_POLL_INTERVAL_MS,
   QITS_AUDIO_WEB_SOCKET,
   type AgentAudioEngine,
   type AudioWebSocketLike,
@@ -133,18 +135,44 @@ class BrowserFakeAudioEngine implements AgentAudioEngine {
   }
 }
 
-describe('QitsCaptureButton Agents dock in Chromium (qits-6140)', () => {
+describe('QitsCaptureButton Agents dock in Chromium (qits-6140, qits-6151)', () => {
   const INGEST_URL = 'https://workspaces.qits.example.org/workspaces/api/capture';
   let dockRef: ComponentRef<QitsCaptureButton> | null = null;
   let audioSockets: BrowserFakeAudioSocket[];
   let terminalSockets: BrowserFakeTerminalSocket[];
   let engines: BrowserFakeAudioEngine[];
+  let fetchHandler: (url: string, init: RequestInit) => Promise<Response>;
+
+  function jsonResponse(body: unknown, status = 200): Response {
+    return new Response(JSON.stringify(body), {
+      status,
+      headers: { 'content-type': 'application/json' },
+    });
+  }
 
   beforeEach(() => {
     audioSockets = [];
     terminalSockets = [];
     engines = [];
-    setCaptureRelay({ ingestUrl: INGEST_URL, resourceAttributes: {} });
+    setCaptureRelay({
+      ingestUrl: INGEST_URL,
+      resourceAttributes: { 'qits.project.slug': 'qits' },
+    });
+    fetchHandler = async () =>
+      jsonResponse({
+        agents: [
+          {
+            agentId: 'agy-live',
+            workspaceRowId: 42,
+            runState: 'RUNNING',
+            kind: 'WORK',
+            harness: 'AGY',
+            sessionName: 'Browser Voice Agent',
+            projectSlug: 'qits',
+            activity: 'WAITING',
+          },
+        ],
+      });
 
     TestBed.configureTestingModule({
       providers: [
@@ -158,29 +186,14 @@ describe('QitsCaptureButton Agents dock in Chromium (qits-6140)', () => {
           platformDomain: 'qits.example.org',
           callbackRoute: false,
         }),
+        { provide: QITS_AGENTS_POLL_INTERVAL_MS, useValue: 20 },
         {
           provide: QitsTokens,
           useValue: { accessToken: async () => 'tok-browser', retryToken: async () => null },
         },
         {
           provide: QITS_SIGN_IN_FETCH,
-          useValue: async () =>
-            new Response(
-              JSON.stringify({
-                agents: [
-                  {
-                    agentId: 'agy-live',
-                    workspaceRowId: 42,
-                    runState: 'RUNNING',
-                    harness: 'AGY',
-                    sessionName: 'Browser Voice Agent',
-                    projectSlug: 'qits',
-                    activity: 'WAITING',
-                  },
-                ],
-              }),
-              { status: 200, headers: { 'content-type': 'application/json' } },
-            ),
+          useValue: async (url: string, init: RequestInit = {}) => fetchHandler(url, init),
         },
         {
           provide: QITS_AUDIO_WEB_SOCKET,
@@ -222,7 +235,18 @@ describe('QitsCaptureButton Agents dock in Chromium (qits-6140)', () => {
     resetCaptureForTesting();
   });
 
-  it('lazy-loads popover and voice runtime on click, starts/mutes/stops Voice Live, persists across SPA navigation, and reopens synchronously', async () => {
+  function mountDock(): HTMLElement {
+    const appRef = TestBed.inject(ApplicationRef);
+    dockRef = createComponent(QitsCaptureButton, {
+      environmentInjector: TestBed.inject(EnvironmentInjector),
+    });
+    appRef.attachView(dockRef.hostView);
+    document.body.appendChild(dockRef.location.nativeElement);
+    dockRef.changeDetectorRef.detectChanges();
+    return dockRef.location.nativeElement as HTMLElement;
+  }
+
+  it('lazy-loads popover, opens All agents flyout submenu, starts/mutes/stops Voice Live, persists across SPA navigation, and reopens synchronously', async () => {
     const popoverLoader = vi.fn(() => import('./voice/agents-voice-popover.component'));
     const runtimeLoader = vi.fn(() => import('./voice/voice-runtime'));
     setAgentsVoicePopoverLoaderForTesting(popoverLoader);
@@ -234,16 +258,7 @@ describe('QitsCaptureButton Agents dock in Chromium (qits-6140)', () => {
     shellFixture.detectChanges();
     expect(shellFixture.nativeElement.querySelector('#page-a')).not.toBeNull();
 
-    // Mount <qits-capture-button> on document.body outside <router-outlet>, matching withFeatureCapture().
-    const appRef = TestBed.inject(ApplicationRef);
-    dockRef = createComponent(QitsCaptureButton, {
-      environmentInjector: TestBed.inject(EnvironmentInjector),
-    });
-    appRef.attachView(dockRef.hostView);
-    document.body.appendChild(dockRef.location.nativeElement);
-    dockRef.changeDetectorRef.detectChanges();
-
-    const dockEl = dockRef.location.nativeElement as HTMLElement;
+    const dockEl = mountDock();
     expect(dockEl.hasAttribute('data-qits-pick-overlay')).toBe(true);
 
     const agentsBtn = dockEl.querySelector<HTMLButtonElement>('button.qits-agents-button')!;
@@ -262,24 +277,43 @@ describe('QitsCaptureButton Agents dock in Chromium (qits-6140)', () => {
 
     const urlBefore = router.url;
     agentsBtn.click();
-    dockRef.changeDetectorRef.detectChanges();
+    dockRef!.changeDetectorRef.detectChanges();
     expect(popoverLoader).toHaveBeenCalledTimes(1);
     expect(runtimeLoader).toHaveBeenCalledTimes(1);
 
     await vi.waitFor(() => {
       dockRef!.changeDetectorRef.detectChanges();
-      expect(dockEl.querySelectorAll('button.qits-agent-item')).toHaveLength(1);
+      expect(dockEl.querySelector('button.qits-all-agents-trigger')).not.toBeNull();
     });
     const popover = dockEl.querySelector<HTMLElement>('.qits-agents-popover')!;
     expect(popover.hasAttribute('data-qits-pick-overlay')).toBe(true);
     expect(router.url).toBe(urlBefore);
 
-    // Click agent to start Voice Live without navigating or opening a terminal.
-    dockEl.querySelector<HTMLButtonElement>('button.qits-agent-item')!.click();
+    // Worker agent is in the All agents submenu, not at top level.
+    expect(dockEl.querySelector('.qits-agents-primary-list')?.textContent).not.toContain(
+      'Browser Voice Agent',
+    );
+    const trigger = dockEl.querySelector<HTMLButtonElement>('button.qits-all-agents-trigger')!;
+    trigger.click();
+    dockRef!.changeDetectorRef.detectChanges();
+
+    const submenu = dockEl.querySelector<HTMLElement>('#qits-all-agents-submenu')!;
+    expect(submenu).not.toBeNull();
+    expect(submenu.hasAttribute('data-qits-pick-overlay')).toBe(true);
+
+    // On desktop viewport (>= 640px), the submenu renders as a side flyout to the right of the popover.
+    if (window.innerWidth >= 640) {
+      const popoverRect = popover.getBoundingClientRect();
+      const submenuRect = submenu.getBoundingClientRect();
+      expect(submenuRect.left).toBeGreaterThanOrEqual(popoverRect.right);
+    }
+
+    // Click worker agent inside All agents submenu to start Voice Live without navigating.
+    submenu.querySelector<HTMLButtonElement>('button.qits-all-agent-item')!.click();
     expect(engines[0].unlocked).toBe(true);
     await vi.waitFor(() => expect(audioSockets).toHaveLength(1));
     audioSockets[0].open();
-    dockRef.changeDetectorRef.detectChanges();
+    dockRef!.changeDetectorRef.detectChanges();
 
     expect(terminalSockets).toHaveLength(1);
     terminalSockets[0].open();
@@ -288,16 +322,23 @@ describe('QitsCaptureButton Agents dock in Chromium (qits-6140)', () => {
     ]);
     expect(router.url).toBe(urlBefore);
 
+    // First Escape closes submenu and returns focus to trigger while keeping popover open.
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }));
+    dockRef!.changeDetectorRef.detectChanges();
+    expect(dockEl.querySelector('#qits-all-agents-submenu')).toBeNull();
+    expect(dockEl.querySelector('.qits-agents-popover')).not.toBeNull();
+    expect(document.activeElement).toBe(trigger);
+
     // Close popover by clicking outside; active badge remains visible.
     document.body.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
-    dockRef.changeDetectorRef.detectChanges();
+    dockRef!.changeDetectorRef.detectChanges();
     expect(dockEl.querySelector('.qits-agents-popover')).toBeNull();
     expect(dockEl.querySelector('.qits-agents-badge')).not.toBeNull();
 
     // Navigate to another SPA route: dock-started session stays live.
     await router.navigateByUrl('/beta');
     shellFixture.detectChanges();
-    dockRef.changeDetectorRef.detectChanges();
+    dockRef!.changeDetectorRef.detectChanges();
     expect(shellFixture.nativeElement.querySelector('#page-b')).not.toBeNull();
 
     const voice = TestBed.inject(QitsAgentVoiceService);
@@ -309,16 +350,16 @@ describe('QitsCaptureButton Agents dock in Chromium (qits-6140)', () => {
 
     // Reopen popover synchronously on the new route (0 extra loader calls), mute, and stop cleanly.
     agentsBtn.click();
-    dockRef.changeDetectorRef.detectChanges();
+    dockRef!.changeDetectorRef.detectChanges();
     expect(popoverLoader).toHaveBeenCalledTimes(1);
     expect(runtimeLoader).toHaveBeenCalledTimes(1);
     dockEl.querySelector<HTMLButtonElement>('button.qits-agents-mute')!.click();
-    dockRef.changeDetectorRef.detectChanges();
+    dockRef!.changeDetectorRef.detectChanges();
     expect(voice.muted()).toBe(true);
     expect(engines[0].muted).toBe(true);
 
     dockEl.querySelector<HTMLButtonElement>('button.qits-agents-stop')!.click();
-    dockRef.changeDetectorRef.detectChanges();
+    dockRef!.changeDetectorRef.detectChanges();
     expect(voice.active()).toBe(false);
     expect(audioSockets[0].closed).toBe(true);
     expect(engines[0].disposed).toBe(true);
@@ -328,5 +369,120 @@ describe('QitsCaptureButton Agents dock in Chromium (qits-6140)', () => {
     expect(terminalSockets[1].sent).toEqual([
       JSON.stringify({ type: 'data', data: '/voice stop\r' }),
     ]);
+  });
+
+  it('starts stopped UI Builder and creates a node-placed Ad Hoc agent in Chromium with glass status bubbles turning green', async () => {
+    let uiBuilderStarted = false;
+    let adhocCreated = false;
+    let adhocCreateBody: unknown = null;
+    let uiStartUrl = '';
+
+    const offlineWorkstation: QitsListedVoiceAgent = {
+      agentId: 'adhoc-offline',
+      workspaceRowId: 12,
+      runState: 'RUNNING',
+      kind: 'ADHOC',
+      adhoc: true,
+      harness: 'AGY',
+      phase: 'PROVISIONING',
+      phaseDetail: 'node away: workstation',
+      displayName: 'Workstation',
+    };
+
+    fetchHandler = async (url, init) => {
+      if (url.endsWith('/projects/api/projects/qits/agents/ui-builder/start')) {
+        uiStartUrl = url;
+        uiBuilderStarted = true;
+        return jsonResponse({ name: 'ui-builder' });
+      }
+      if (url.endsWith('/workspaces/api/adhoc/agents')) {
+        adhocCreateBody = JSON.parse(String(init.body));
+        adhocCreated = true;
+        return jsonResponse({ agentId: 'adhoc-cluster-1' });
+      }
+      const agents: QitsListedVoiceAgent[] = [offlineWorkstation];
+      if (adhocCreated) {
+        agents.push({
+          agentId: 'adhoc-cluster-1',
+          workspaceRowId: 91,
+          runState: 'RUNNING',
+          kind: 'ADHOC',
+          adhoc: true,
+          harness: 'AGY',
+          phase: 'READY',
+          host: 'ws-proof',
+          displayName: 'Cluster AdHoc',
+          projectSlug: 'qits',
+        });
+      }
+      if (uiBuilderStarted) {
+        agents.push({
+          agentId: 'uib-desk',
+          workspaceRowId: 92,
+          runState: 'RUNNING',
+          kind: 'PROJECT',
+          name: 'ui-builder',
+          surface: 'project.ui-builder',
+          harness: 'AGY',
+          phase: 'READY',
+          projectSlug: 'qits',
+        });
+      }
+      return jsonResponse({ agents });
+    };
+
+    const dockEl = mountDock();
+    dockEl.querySelector<HTMLButtonElement>('button.qits-agents-button')!.click();
+    await vi.waitFor(() => {
+      dockRef!.changeDetectorRef.detectChanges();
+      expect(dockEl.querySelector('button.qits-agent-item-ui-builder')).not.toBeNull();
+    });
+
+    // Offline Ad Hoc shows gray glass bubble + Offline, disabled.
+    const offlineBtn = dockEl.querySelector<HTMLButtonElement>('button.qits-agent-item-offline')!;
+    expect(offlineBtn.disabled).toBe(true);
+    expect(offlineBtn.querySelector('.qits-status-bubble-gray')).not.toBeNull();
+    expect(offlineBtn.textContent).toContain('Offline');
+
+    // Click red Ad Hoc creation entry -> POST home:'nodes', admin:false -> turns green.
+    const adhocCreateBtn = dockEl.querySelector<HTMLButtonElement>(
+      'button.qits-agent-item-adhoc-create',
+    )!;
+    expect(adhocCreateBtn.querySelector('.qits-status-bubble-red')).not.toBeNull();
+    adhocCreateBtn.click();
+
+    await vi.waitFor(() => {
+      dockRef!.changeDetectorRef.detectChanges();
+      expect(
+        dockEl.querySelector('button.qits-agent-item-adhoc:not(.qits-agent-item-offline)'),
+      ).not.toBeNull();
+    });
+    expect(adhocCreateBody).toEqual({ projectId: 'qits', home: 'nodes', admin: false });
+    const greenAdhoc = dockEl.querySelector<HTMLButtonElement>(
+      'button.qits-agent-item-adhoc:not(.qits-agent-item-offline)',
+    )!;
+    expect(greenAdhoc.querySelector('.qits-status-bubble-green')).not.toBeNull();
+    expect(greenAdhoc.textContent).toContain('Cluster AdHoc');
+
+    // Click red UI Builder -> POST projects.qits.example.org -> turns green -> click starts Voice Live.
+    const uiBtn = dockEl.querySelector<HTMLButtonElement>('button.qits-agent-item-ui-builder')!;
+    expect(uiBtn.querySelector('.qits-status-bubble-red')).not.toBeNull();
+    uiBtn.click();
+
+    await vi.waitFor(() => {
+      dockRef!.changeDetectorRef.detectChanges();
+      expect(uiBtn.querySelector('.qits-status-bubble-green')).not.toBeNull();
+    });
+    expect(uiStartUrl).toBe(
+      'https://projects.qits.example.org/projects/api/projects/qits/agents/ui-builder/start',
+    );
+    expect(uiBtn.textContent).toContain('Voice');
+
+    uiBtn.click();
+    expect(engines[0].unlocked).toBe(true);
+    await vi.waitFor(() => expect(audioSockets).toHaveLength(1));
+    audioSockets[0].open();
+    dockRef!.changeDetectorRef.detectChanges();
+    expect(TestBed.inject(QitsAgentVoiceService).activeAgentId()).toBe('uib-desk');
   });
 });
