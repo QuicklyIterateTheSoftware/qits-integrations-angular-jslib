@@ -106,28 +106,120 @@ describe('pickElement', () => {
     expect(await pending).toBe(target);
   });
 
-  it('suppresses pointerdown, mousedown, and click so underlying link/button handlers never run', async () => {
-    const onPointerDown = vi.fn();
-    const onMouseDown = vi.fn();
-    const onClick = vi.fn();
-    sibling.addEventListener('pointerdown', onPointerDown);
-    sibling.addEventListener('mousedown', onMouseDown);
-    sibling.addEventListener('click', onClick);
+  it('suppresses pointerdown, mousedown, pointerup, mouseup, auxclick, and click so host handlers never run', async () => {
+    const events = [
+      'pointerdown',
+      'mousedown',
+      'pointerup',
+      'mouseup',
+      'auxclick',
+      'click',
+    ] as const;
+    const elementSpies = Object.fromEntries(events.map((type) => [type, vi.fn()]));
+    const docSpies = Object.fromEntries(events.map((type) => [type, vi.fn()]));
+    for (const type of events) {
+      sibling.addEventListener(type, elementSpies[type]);
+      document.addEventListener(type, docSpies[type]);
+    }
 
-    const pending = pickElement(document);
-    const pointerDown = new Event('pointerdown', { bubbles: true, cancelable: true });
-    const mouseDown = new MouseEvent('mousedown', { bubbles: true, cancelable: true });
-    sibling.dispatchEvent(pointerDown);
-    sibling.dispatchEvent(mouseDown);
-    const clickEvent = click(sibling);
+    try {
+      const pending = pickElement(document);
+      const pointerDown = new Event('pointerdown', { bubbles: true, cancelable: true });
+      const mouseDown = new MouseEvent('mousedown', { bubbles: true, cancelable: true });
+      const pointerUp = new Event('pointerup', { bubbles: true, cancelable: true });
+      const mouseUp = new MouseEvent('mouseup', { bubbles: true, cancelable: true });
+      const auxClick = new MouseEvent('auxclick', { bubbles: true, cancelable: true, button: 1 });
+      sibling.dispatchEvent(pointerDown);
+      sibling.dispatchEvent(mouseDown);
+      sibling.dispatchEvent(pointerUp);
+      sibling.dispatchEvent(mouseUp);
+      sibling.dispatchEvent(auxClick);
+      const clickEvent = click(sibling);
 
-    expect(await pending).toBe(sibling);
-    expect(pointerDown.defaultPrevented).toBe(true);
-    expect(mouseDown.defaultPrevented).toBe(true);
-    expect(clickEvent.defaultPrevented).toBe(true);
-    expect(onPointerDown).not.toHaveBeenCalled();
-    expect(onMouseDown).not.toHaveBeenCalled();
-    expect(onClick).not.toHaveBeenCalled();
+      expect(await pending).toBe(sibling);
+      expect(pointerDown.defaultPrevented).toBe(true);
+      expect(mouseDown.defaultPrevented).toBe(true);
+      expect(pointerUp.defaultPrevented).toBe(true);
+      expect(mouseUp.defaultPrevented).toBe(true);
+      expect(auxClick.defaultPrevented).toBe(true);
+      expect(clickEvent.defaultPrevented).toBe(true);
+      for (const type of events) {
+        expect(elementSpies[type], `element ${type}`).not.toHaveBeenCalled();
+        expect(docSpies[type], `document ${type}`).not.toHaveBeenCalled();
+      }
+
+      // After finish(), capture listeners are removed and normal events reach the document again.
+      const afterPointerUp = new Event('pointerup', { bubbles: true, cancelable: true });
+      const afterMouseUp = new MouseEvent('mouseup', { bubbles: true, cancelable: true });
+      const afterAuxClick = new MouseEvent('auxclick', {
+        bubbles: true,
+        cancelable: true,
+        button: 1,
+      });
+      sibling.dispatchEvent(afterPointerUp);
+      sibling.dispatchEvent(afterMouseUp);
+      sibling.dispatchEvent(afterAuxClick);
+      expect(docSpies['pointerup']).toHaveBeenCalledTimes(1);
+      expect(docSpies['mouseup']).toHaveBeenCalledTimes(1);
+      expect(docSpies['auxclick']).toHaveBeenCalledTimes(1);
+    } finally {
+      for (const type of events) {
+        sibling.removeEventListener(type, elementSpies[type]);
+        document.removeEventListener(type, docSpies[type]);
+      }
+    }
+  });
+
+  it('suppresses host pointer/mouse/click events on picker Cancel without preventing pointerdown click synthesis', async () => {
+    const events = [
+      'pointerdown',
+      'mousedown',
+      'pointerup',
+      'mouseup',
+      'auxclick',
+      'click',
+    ] as const;
+    const docSpies = Object.fromEntries(events.map((type) => [type, vi.fn()]));
+    for (const type of events) {
+      document.addEventListener(type, docSpies[type]);
+    }
+
+    try {
+      const pending = pickElement(document);
+      const cancelBtn = document.querySelector<HTMLButtonElement>('[data-qits-pick-cancel]')!;
+      expect(cancelBtn).not.toBeNull();
+
+      const pointerDown = new Event('pointerdown', { bubbles: true, cancelable: true });
+      const mouseDown = new MouseEvent('mousedown', { bubbles: true, cancelable: true });
+      const pointerUp = new Event('pointerup', { bubbles: true, cancelable: true });
+      const mouseUp = new MouseEvent('mouseup', { bubbles: true, cancelable: true });
+      const auxClick = new MouseEvent('auxclick', { bubbles: true, cancelable: true, button: 1 });
+
+      cancelBtn.dispatchEvent(pointerDown);
+      cancelBtn.dispatchEvent(mouseDown);
+      cancelBtn.dispatchEvent(pointerUp);
+      cancelBtn.dispatchEvent(mouseUp);
+      cancelBtn.dispatchEvent(auxClick);
+      const clickEvent = click(cancelBtn);
+
+      expect(await pending).toBeUndefined();
+      // pointerdown stops propagation without preventDefault so browser click synthesis on Cancel stays intact.
+      expect(pointerDown.defaultPrevented).toBe(false);
+      // mousedown calls preventDefault so Cancel never steals focus from a host input/trigger.
+      expect(mouseDown.defaultPrevented).toBe(true);
+      expect(pointerUp.defaultPrevented).toBe(true);
+      expect(mouseUp.defaultPrevented).toBe(true);
+      expect(auxClick.defaultPrevented).toBe(true);
+      expect(clickEvent.defaultPrevented).toBe(true);
+      for (const type of events) {
+        expect(docSpies[type], `document ${type}`).not.toHaveBeenCalled();
+      }
+      expect(document.querySelectorAll('[data-qits-pick-overlay]').length).toBe(0);
+    } finally {
+      for (const type of events) {
+        document.removeEventListener(type, docSpies[type]);
+      }
+    }
   });
 
   it('supports touch tap + touchmove (elementFromPoint) + touchend without click-through', async () => {

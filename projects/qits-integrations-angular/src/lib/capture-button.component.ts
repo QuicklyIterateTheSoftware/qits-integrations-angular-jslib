@@ -97,8 +97,16 @@ type CaptureButtonState =
   changeDetection: ChangeDetectionStrategy.OnPush,
   host: {
     'data-qits-pick-overlay': '',
-    '(document:keydown.escape)': 'onEscape($event)',
     '(document:pointerdown)': 'onDocumentPointerDown($event)',
+    '(pointerdown)': 'onHostEvent($event)',
+    '(pointerup)': 'onHostEvent($event)',
+    '(mousedown)': 'onHostMouseDown($event)',
+    '(mouseup)': 'onHostEvent($event)',
+    '(click)': 'onHostEvent($event)',
+    '(auxclick)': 'onHostEvent($event)',
+    '(contextmenu)': 'onHostEvent($event)',
+    '(touchstart)': 'onHostEvent($event)',
+    '(touchend)': 'onHostEvent($event)',
   },
   template: `
     @if (state() === 'annotating') {
@@ -956,12 +964,48 @@ export class QitsCaptureButton {
     return this.voice.muted() ? 'Agents — Voice Live muted' : 'Agents — Voice Live active';
   });
 
+  private readonly onDocumentKeyDown = (event: KeyboardEvent): void => {
+    if (event.key !== 'Escape') {
+      return;
+    }
+    const currentState = this.state();
+    if (currentState === 'annotating') {
+      stopEvent(event);
+      this.cancelNote();
+      return;
+    }
+    if (currentState === 'share-preview' || currentState === 'share-sending') {
+      stopEvent(event);
+      if (currentState === 'share-preview') {
+        this.cancelElementShare();
+      }
+      return;
+    }
+    if (this.agentsOpen()) {
+      stopEvent(event);
+      this.closeAgentsMenu();
+    }
+  };
+
   constructor() {
+    this.document.addEventListener('keydown', this.onDocumentKeyDown, true);
     this.destroyRef.onDestroy(() => {
       this.destroyed = true;
+      this.document.removeEventListener('keydown', this.onDocumentKeyDown, true);
       this.clearToastTimer();
       this.revokePreviewUrl();
     });
+  }
+
+  protected onHostEvent(event: Event): void {
+    event.stopPropagation();
+  }
+
+  protected onHostMouseDown(event: MouseEvent): void {
+    event.stopPropagation();
+    if (!isFocusableControlTarget(event.target, this.hostRef.nativeElement)) {
+      event.preventDefault();
+    }
   }
 
   protected dismissToast(): void {
@@ -1211,23 +1255,6 @@ export class QitsCaptureButton {
     return pending;
   }
 
-  protected onEscape(event: Event): void {
-    if (this.state() === 'annotating') {
-      event.preventDefault();
-      this.cancelNote();
-      return;
-    }
-    if (this.state() === 'share-preview') {
-      event.preventDefault();
-      this.cancelElementShare();
-      return;
-    }
-    if (this.agentsOpen()) {
-      event.preventDefault();
-      this.closeAgentsMenu();
-    }
-  }
-
   protected cancelNote(): void {
     this.pendingSnapshot = undefined;
     this.note.set('');
@@ -1380,6 +1407,24 @@ export class QitsCaptureButton {
     this.shareNote.set('');
     this.shareDialogError.set('');
   }
+}
+
+const FOCUSABLE_CONTROL_SELECTOR = 'input, textarea, select, label, [contenteditable]';
+
+function isFocusableControlTarget(target: EventTarget | null, host: HTMLElement): boolean {
+  const element =
+    target instanceof Element ? target : target instanceof Node ? target.parentElement : null;
+  if (!element) {
+    return false;
+  }
+  const control = element.closest(FOCUSABLE_CONTROL_SELECTOR);
+  return control !== null && host.contains(control);
+}
+
+function stopEvent(event: Event): void {
+  event.preventDefault();
+  event.stopPropagation();
+  event.stopImmediatePropagation();
 }
 
 function formatError(err: unknown, fallback: string): string {
