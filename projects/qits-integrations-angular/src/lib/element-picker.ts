@@ -116,9 +116,12 @@ export function pickElement(
       finished = true;
       doc.removeEventListener('mousemove', onMouseMove, true);
       doc.removeEventListener('pointermove', onPointerMove, true);
-      doc.removeEventListener('pointerdown', onPointerOrMouseDown, true);
-      doc.removeEventListener('mousedown', onPointerOrMouseDown, true);
+      doc.removeEventListener('pointerdown', onPointerDown, true);
+      doc.removeEventListener('pointerup', onSuppress, true);
+      doc.removeEventListener('mousedown', onMouseDown, true);
+      doc.removeEventListener('mouseup', onSuppress, true);
       doc.removeEventListener('click', onClick, true);
+      doc.removeEventListener('auxclick', onSuppress, true);
       doc.removeEventListener('touchstart', onTouchStart, true);
       doc.removeEventListener('touchmove', onTouchMove, true);
       doc.removeEventListener('touchend', onTouchEnd, true);
@@ -141,12 +144,23 @@ export function pickElement(
       highlight(pickable(event.target));
     };
 
-    const onPointerOrMouseDown = (event: Event): void => {
-      // Allow the Cancel button's own press/click to cancel cleanly, while blocking focus,
-      // drags, and app handlers everywhere else.
+    const onPointerDown = (event: Event): void => {
+      // On Cancel, stop propagation so host document:pointerdown listeners never see the press,
+      // without preventDefault() so click synthesis on Cancel stays intact.
       if (isCancel(event.target)) {
+        stopPropagationOnly(event);
         return;
       }
+      stop(event);
+    };
+
+    const onMouseDown = (event: Event): void => {
+      // Suppress propagation and default focus transfer everywhere (including Cancel); Cancel
+      // still receives click so onClick cancels cleanly without blurring host inputs or triggers.
+      stop(event);
+    };
+
+    const onSuppress = (event: Event): void => {
       stop(event);
     };
 
@@ -252,9 +266,12 @@ export function pickElement(
 
     doc.addEventListener('mousemove', onMouseMove, true);
     doc.addEventListener('pointermove', onPointerMove, true);
-    doc.addEventListener('pointerdown', onPointerOrMouseDown, true);
-    doc.addEventListener('mousedown', onPointerOrMouseDown, true);
+    doc.addEventListener('pointerdown', onPointerDown, true);
+    doc.addEventListener('pointerup', onSuppress, true);
+    doc.addEventListener('mousedown', onMouseDown, true);
+    doc.addEventListener('mouseup', onSuppress, true);
     doc.addEventListener('click', onClick, true);
+    doc.addEventListener('auxclick', onSuppress, true);
     doc.addEventListener('touchstart', onTouchStart, { capture: true, passive: false });
     doc.addEventListener('touchmove', onTouchMove, { capture: true, passive: false });
     doc.addEventListener('touchend', onTouchEnd, { capture: true, passive: false });
@@ -266,6 +283,11 @@ export function pickElement(
 
 function stop(event: Event): void {
   event.preventDefault();
+  event.stopPropagation();
+  event.stopImmediatePropagation();
+}
+
+function stopPropagationOnly(event: Event): void {
   event.stopPropagation();
   event.stopImmediatePropagation();
 }

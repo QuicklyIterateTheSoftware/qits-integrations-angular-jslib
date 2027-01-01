@@ -1,4 +1,5 @@
 import { TestBed, type ComponentFixture } from '@angular/core/testing';
+import { userEvent } from 'vitest/browser';
 import { CAPTURE_TOAST_TIMEOUT_MS, QitsCaptureButton } from './capture-button.component';
 import { resetCaptureForTesting, setCaptureRelay } from './capture-config';
 import type { CapturePayload } from './capture-payload';
@@ -9,6 +10,8 @@ import {
   type QitsElementShareResult,
   type QitsElementShareTarget,
 } from './element-share';
+import { provideQitsBearerSignIn } from './sign-in/provide-qits-bearer-sign-in';
+import { QITS_SIGN_IN_FETCH, QitsTokens } from './sign-in/qits-tokens';
 
 /**
  * The full gesture — pick an element, then freeze this very document — needs a real layout engine,
@@ -1320,5 +1323,376 @@ describe('QitsCaptureButton toast auto-dismiss and close button', () => {
     fixture.destroy();
     expect(clearSpy).toHaveBeenCalled();
     await new Promise((r) => setTimeout(r, SHORT_TIMEOUT_MS + 100));
+  });
+});
+
+describe('QitsCaptureButton host menu & focus isolation in Chromium (qits-6158)', () => {
+  const WORKSPACES_INGEST = 'https://workspaces.qits.example.org/workspaces/api/capture';
+  let fixture: ComponentFixture<QitsCaptureButton>;
+  let originalFetch: typeof fetch;
+  let hostContainer: HTMLElement;
+  let hostInput: HTMLInputElement;
+  let hostTarget: HTMLButtonElement;
+  let hostDocClick: ReturnType<typeof vi.fn<(event: Event) => void>>;
+  let hostDocPointerDown: ReturnType<typeof vi.fn<(event: Event) => void>>;
+  let hostDocPointerUp: ReturnType<typeof vi.fn<(event: Event) => void>>;
+  let hostDocMouseDown: ReturnType<typeof vi.fn<(event: Event) => void>>;
+  let hostDocMouseUp: ReturnType<typeof vi.fn<(event: Event) => void>>;
+  let hostDocAuxClick: ReturnType<typeof vi.fn<(event: Event) => void>>;
+  let hostDocKeyDown: ReturnType<typeof vi.fn<(event: Event) => void>>;
+  let hostInputBlur: ReturnType<typeof vi.fn<(event: Event) => void>>;
+  let hostInputKeyDown: ReturnType<typeof vi.fn<(event: Event) => void>>;
+  let sendMock: ReturnType<
+    typeof vi.fn<(req: QitsElementShareRequest) => Promise<QitsElementShareResult | void>>
+  >;
+
+  beforeEach(() => {
+    originalFetch = window.fetch;
+    setCaptureRelay({
+      ingestUrl: WORKSPACES_INGEST,
+      resourceAttributes: { 'qits.repository.id': 'repo-1' },
+    });
+
+    hostContainer = document.createElement('div');
+    hostContainer.style.padding = '24px';
+    hostContainer.style.display = 'flex';
+    hostContainer.style.gap = '12px';
+
+    hostInput = document.createElement('input');
+    hostInput.id = 'browser-host-combobox';
+    hostInput.type = 'text';
+    hostInput.value = 'open-combobox';
+    hostInput.style.width = '180px';
+    hostInput.style.height = '32px';
+
+    hostTarget = document.createElement('button');
+    hostTarget.id = 'browser-host-target';
+    hostTarget.type = 'button';
+    hostTarget.textContent = 'Host Button';
+    hostTarget.style.width = '120px';
+    hostTarget.style.height = '36px';
+
+    hostContainer.append(hostInput, hostTarget);
+    document.body.appendChild(hostContainer);
+
+    hostDocClick = vi.fn();
+    hostDocPointerDown = vi.fn();
+    hostDocPointerUp = vi.fn();
+    hostDocMouseDown = vi.fn();
+    hostDocMouseUp = vi.fn();
+    hostDocAuxClick = vi.fn();
+    hostDocKeyDown = vi.fn();
+    hostInputBlur = vi.fn();
+    hostInputKeyDown = vi.fn();
+
+    // Register host listeners BEFORE mounting QitsCaptureButton (matches real host app order).
+    document.addEventListener('click', hostDocClick);
+    document.addEventListener('pointerdown', hostDocPointerDown);
+    document.addEventListener('pointerup', hostDocPointerUp);
+    document.addEventListener('mousedown', hostDocMouseDown);
+    document.addEventListener('mouseup', hostDocMouseUp);
+    document.addEventListener('auxclick', hostDocAuxClick);
+    document.addEventListener('keydown', hostDocKeyDown);
+    hostInput.addEventListener('blur', hostInputBlur);
+    hostInput.addEventListener('keydown', hostInputKeyDown);
+
+    sendMock = vi.fn(async () => ({ summary: 'Sent screenshot to Alpha Agent' }));
+    const handler: QitsElementShareHandler = {
+      listTargets: async () => [
+        { id: 'agent-1', label: 'Alpha Agent', detail: 'AGY · qits' },
+        { id: 'agent-2', label: 'Beta Agent', detail: 'CLAUDE · qits' },
+      ],
+      preferredTargetId: () => 'agent-1',
+      send: (req) => sendMock(req),
+    };
+
+    TestBed.configureTestingModule({
+      providers: [
+        { provide: QITS_ELEMENT_SHARE, useValue: handler },
+        { provide: CAPTURE_TOAST_TIMEOUT_MS, useValue: 60_000 },
+        provideQitsBearerSignIn({
+          clientId: 'qits-spa',
+          platformDomain: 'qits.example.org',
+          callbackRoute: false,
+        }),
+        {
+          provide: QitsTokens,
+          useValue: { accessToken: async () => 'tok-browser-iso', retryToken: async () => null },
+        },
+        {
+          provide: QITS_SIGN_IN_FETCH,
+          useValue: async () =>
+            new Response(
+              JSON.stringify({
+                agents: [
+                  {
+                    agentId: 'agy-iso',
+                    workspaceRowId: 7,
+                    runState: 'RUNNING',
+                    harness: 'AGY',
+                    sessionName: 'Iso Agent',
+                    projectSlug: 'qits',
+                    activity: 'IDLE',
+                  },
+                ],
+              }),
+              { status: 200, headers: { 'content-type': 'application/json' } },
+            ),
+        },
+      ],
+    });
+    fixture = TestBed.createComponent(QitsCaptureButton);
+    fixture.detectChanges();
+  });
+
+  afterEach(() => {
+    document.removeEventListener('click', hostDocClick);
+    document.removeEventListener('pointerdown', hostDocPointerDown);
+    document.removeEventListener('pointerup', hostDocPointerUp);
+    document.removeEventListener('mousedown', hostDocMouseDown);
+    document.removeEventListener('mouseup', hostDocMouseUp);
+    document.removeEventListener('auxclick', hostDocAuxClick);
+    document.removeEventListener('keydown', hostDocKeyDown);
+    hostInput.removeEventListener('blur', hostInputBlur);
+    hostInput.removeEventListener('keydown', hostInputKeyDown);
+    vi.restoreAllMocks();
+    fixture.destroy();
+    TestBed.resetTestingModule();
+    window.fetch = originalFetch;
+    resetCaptureForTesting();
+    hostContainer.remove();
+    document.querySelectorAll('[data-qits-pick-overlay]').forEach((n) => {
+      if (n.tagName.toLowerCase() !== 'qits-capture-button') {
+        n.remove();
+      }
+    });
+  });
+
+  function rootEl(): HTMLElement {
+    return fixture.nativeElement as HTMLElement;
+  }
+
+  function clearHostSpies(): void {
+    hostDocClick.mockClear();
+    hostDocPointerDown.mockClear();
+    hostDocPointerUp.mockClear();
+    hostDocMouseDown.mockClear();
+    hostDocMouseUp.mockClear();
+    hostDocAuxClick.mockClear();
+    hostDocKeyDown.mockClear();
+    hostInputBlur.mockClear();
+    hostInputKeyDown.mockClear();
+  }
+
+  it('preserves host input focus and suppresses host document listeners across dock, Agents popover, picker Cancel, and toast clicks', async () => {
+    hostInput.focus();
+    expect(document.activeElement).toBe(hostInput);
+    clearHostSpies();
+
+    // 1. Open Agents popover, click Refresh, then click Close via real browser clicks.
+    const agentsBtn = rootEl().querySelector<HTMLButtonElement>('button.qits-agents-button')!;
+    await userEvent.click(agentsBtn);
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      expect(rootEl().querySelector('button.qits-agent-item')).not.toBeNull();
+    });
+    expect(document.activeElement).toBe(hostInput);
+    expect(hostInputBlur).not.toHaveBeenCalled();
+    expect(hostDocClick).not.toHaveBeenCalled();
+    expect(hostDocPointerDown).not.toHaveBeenCalled();
+
+    const refreshBtn = rootEl().querySelector<HTMLButtonElement>('button.qits-agents-refresh')!;
+    await userEvent.click(refreshBtn);
+    fixture.detectChanges();
+    expect(document.activeElement).toBe(hostInput);
+    expect(hostInputBlur).not.toHaveBeenCalled();
+    expect(hostDocClick).not.toHaveBeenCalled();
+    expect(hostDocPointerDown).not.toHaveBeenCalled();
+
+    // Outside click still closes Agents popover via document:pointerdown.
+    await userEvent.click(hostTarget);
+    fixture.detectChanges();
+    expect(rootEl().querySelector('.qits-agents-popover')).toBeNull();
+    expect(hostDocPointerDown).toHaveBeenCalled();
+
+    // Re-focus host input and test camera dock button + picker Cancel.
+    hostInput.focus();
+    expect(document.activeElement).toBe(hostInput);
+    clearHostSpies();
+
+    const cameraBtn = rootEl().querySelector<HTMLButtonElement>('button.qits-capture-button')!;
+    await userEvent.click(cameraBtn);
+    fixture.detectChanges();
+    const cancelPickBtn = document.querySelector<HTMLButtonElement>('[data-qits-pick-cancel]')!;
+    expect(cancelPickBtn).not.toBeNull();
+    expect(document.activeElement).toBe(hostInput);
+    expect(hostInputBlur).not.toHaveBeenCalled();
+
+    await userEvent.click(cancelPickBtn);
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      expect(document.querySelector('[data-qits-pick-cancel]')).toBeNull();
+    });
+    expect(document.activeElement).toBe(hostInput);
+    expect(hostInputBlur).not.toHaveBeenCalled();
+    expect(hostDocPointerDown).not.toHaveBeenCalled();
+    expect(hostDocMouseDown).not.toHaveBeenCalled();
+    expect(hostDocPointerUp).not.toHaveBeenCalled();
+    expect(hostDocMouseUp).not.toHaveBeenCalled();
+    expect(hostDocAuxClick).not.toHaveBeenCalled();
+    expect(hostDocClick).not.toHaveBeenCalled();
+
+    // 2. Complete an element-share pick + send, then dismiss toast with X while preserving focus.
+    const shareBtn = rootEl().querySelector<HTMLButtonElement>('button.qits-element-share-button')!;
+    await userEvent.click(shareBtn);
+    fixture.detectChanges();
+    await userEvent.click(hostTarget);
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      expect(rootEl().querySelector('[role="dialog"]')).not.toBeNull();
+    });
+    expect(document.activeElement).toBe(hostInput);
+    expect(hostInputBlur).not.toHaveBeenCalled();
+    expect(hostDocPointerDown).not.toHaveBeenCalled();
+    expect(hostDocClick).not.toHaveBeenCalled();
+
+    const sendBtn = rootEl().querySelector<HTMLButtonElement>('button.qits-element-share-send')!;
+    await userEvent.click(sendBtn);
+    let toastClose: HTMLButtonElement | null = null;
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      toastClose = rootEl().querySelector<HTMLButtonElement>('button.qits-capture-toast-close');
+      expect(toastClose).not.toBeNull();
+    });
+    expect(document.activeElement).toBe(hostInput);
+
+    await userEvent.click(toastClose!);
+    fixture.detectChanges();
+    expect(rootEl().querySelector('.qits-capture-toast')).toBeNull();
+    expect(document.activeElement).toBe(hostInput);
+    expect(hostInputBlur).not.toHaveBeenCalled();
+    expect(hostDocPointerDown).not.toHaveBeenCalled();
+    expect(hostDocClick).not.toHaveBeenCalled();
+  });
+
+  it('keeps capture note and element-share dialog textareas, selects, and labels focusable and interactive by mouse and keyboard', async () => {
+    window.fetch = vi.fn().mockResolvedValue({
+      status: 201,
+      json: () => Promise.resolve({ work: { qualifiedId: 'qits-6158' } }),
+    }) as unknown as typeof fetch;
+
+    // 1. Capture note dialog: clicking label focuses textarea, typing updates value, submit posts.
+    await userEvent.click(rootEl().querySelector<HTMLButtonElement>('button.qits-capture-button')!);
+    await userEvent.click(hostTarget);
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      expect(rootEl().querySelector('textarea#qits-capture-note-input')).not.toBeNull();
+    });
+
+    const noteLabel = rootEl().querySelector<HTMLLabelElement>(
+      'label[for="qits-capture-note-input"]',
+    )!;
+    const noteTextarea = rootEl().querySelector<HTMLTextAreaElement>(
+      'textarea#qits-capture-note-input',
+    )!;
+    hostInput.focus();
+    clearHostSpies();
+
+    await userEvent.click(noteLabel);
+    expect(document.activeElement).toBe(noteTextarea);
+    await userEvent.keyboard('Dialog note works');
+    fixture.detectChanges();
+    expect(noteTextarea.value).toBe('Dialog note works');
+    expect(hostDocClick).not.toHaveBeenCalled();
+    expect(hostDocPointerDown).not.toHaveBeenCalled();
+
+    await userEvent.click(rootEl().querySelector<HTMLButtonElement>('button.qits-capture-cancel')!);
+    fixture.detectChanges();
+    expect(rootEl().querySelector('[role="dialog"]')).toBeNull();
+
+    // 2. Element-share dialog: clicking target label focuses select, changing option works,
+    //    clicking note label focuses textarea and typing works.
+    await userEvent.click(
+      rootEl().querySelector<HTMLButtonElement>('button.qits-element-share-button')!,
+    );
+    await userEvent.click(hostTarget);
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      expect(rootEl().querySelector('select#qits-element-share-target')).not.toBeNull();
+    });
+
+    const targetLabel = rootEl().querySelector<HTMLLabelElement>(
+      'label[for="qits-element-share-target"]',
+    )!;
+    const select = rootEl().querySelector<HTMLSelectElement>('select#qits-element-share-target')!;
+    const shareNoteLabel = rootEl().querySelector<HTMLLabelElement>(
+      'label[for="qits-element-share-note"]',
+    )!;
+    const shareNote = rootEl().querySelector<HTMLTextAreaElement>(
+      'textarea#qits-element-share-note',
+    )!;
+    clearHostSpies();
+
+    await userEvent.click(targetLabel);
+    expect(document.activeElement).toBe(select);
+    await userEvent.selectOptions(select, 'agent-2');
+    fixture.detectChanges();
+    expect(select.value).toBe('agent-2');
+
+    await userEvent.click(shareNoteLabel);
+    expect(document.activeElement).toBe(shareNote);
+    await userEvent.keyboard('Focus verified');
+    fixture.detectChanges();
+    expect(shareNote.value).toBe('Focus verified');
+    expect(hostDocClick).not.toHaveBeenCalled();
+    expect(hostDocPointerDown).not.toHaveBeenCalled();
+  });
+
+  it('intercepts Escape in capture phase over earlier host listeners when an overlay is open and passes through when idle', async () => {
+    hostInput.focus();
+    clearHostSpies();
+
+    // 1. Idle: Escape reaches host input and host document listeners.
+    await userEvent.keyboard('{Escape}');
+    expect(hostInputKeyDown).toHaveBeenCalledTimes(1);
+    expect(hostDocKeyDown).toHaveBeenCalledTimes(1);
+    clearHostSpies();
+
+    // 2. Agents popover open: Escape closes popover and never reaches host listeners.
+    await userEvent.click(rootEl().querySelector<HTMLButtonElement>('button.qits-agents-button')!);
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      expect(rootEl().querySelector('.qits-agents-popover')).not.toBeNull();
+    });
+    expect(document.activeElement).toBe(hostInput);
+    clearHostSpies();
+
+    await userEvent.keyboard('{Escape}');
+    fixture.detectChanges();
+    expect(rootEl().querySelector('.qits-agents-popover')).toBeNull();
+    expect(hostInputKeyDown).not.toHaveBeenCalled();
+    expect(hostDocKeyDown).not.toHaveBeenCalled();
+
+    // 3. Element-share preview dialog open: Escape closes dialog and never reaches host listeners.
+    await userEvent.click(
+      rootEl().querySelector<HTMLButtonElement>('button.qits-element-share-button')!,
+    );
+    await userEvent.click(hostTarget);
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      expect(rootEl().querySelector('[role="dialog"]')).not.toBeNull();
+    });
+    clearHostSpies();
+
+    await userEvent.keyboard('{Escape}');
+    fixture.detectChanges();
+    expect(rootEl().querySelector('[role="dialog"]')).toBeNull();
+    expect(hostInputKeyDown).not.toHaveBeenCalled();
+    expect(hostDocKeyDown).not.toHaveBeenCalled();
+
+    // 4. Idle again: Escape reaches host listeners normally.
+    await userEvent.keyboard('{Escape}');
+    expect(hostInputKeyDown).toHaveBeenCalledTimes(1);
+    expect(hostDocKeyDown).toHaveBeenCalledTimes(1);
   });
 });
