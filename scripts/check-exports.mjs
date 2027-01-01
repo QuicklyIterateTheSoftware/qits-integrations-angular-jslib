@@ -124,6 +124,7 @@ if (mainBundle && existsSync(join(DIST, mainBundle))) {
     'MicwireSpeakerParser',
     'BearerBinaryWebSocket',
     'QitsAgentsVoicePopover',
+    'QitsRefinerWorkPopover',
     'QitsCaptureButton',
   ];
   for (const file of eagerFiles) {
@@ -142,6 +143,7 @@ if (mainBundle && existsSync(join(DIST, mainBundle))) {
     { label: 'capture button', pattern: /\/qits-angular-capture-button[^/]*\.mjs$/ },
     { label: 'voice runtime', pattern: /\/qits-angular-voice-runtime-[^/]+\.mjs$/ },
     { label: 'agents voice popover', pattern: /\/qits-angular-agents-voice-popover[^/]*\.mjs$/ },
+    { label: 'refiner work popover', pattern: /\/qits-angular-refiner-work-popover[^/]*\.mjs$/ },
   ];
   for (const { label, pattern } of requiredLazyChunks) {
     const match = [...dynamicChunks].find((chunk) => pattern.test(chunk));

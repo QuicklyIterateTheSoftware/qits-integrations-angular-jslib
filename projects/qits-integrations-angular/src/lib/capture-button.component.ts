@@ -31,8 +31,10 @@ import {
 } from './sign-in/sign-in-settings';
 import { QitsAgentVoiceService } from './voice/agent-voice.service';
 import type { QitsAgentsVoicePopover } from './voice/agents-voice-popover.component';
+import type { QitsRefinerWorkPopover } from './work/refiner-work-popover.component';
 
 type AgentsVoicePopoverModule = typeof import('./voice/agents-voice-popover.component');
+type RefinerWorkPopoverModule = typeof import('./work/refiner-work-popover.component');
 
 // The one place the Agents Voice Live popover UI is imported. Dynamic on purpose: ng-packagr
 // splits it into a lazy FESM chunk loaded on first click of the Agents icon (qits-6144).
@@ -51,6 +53,25 @@ export function setAgentsVoicePopoverLoaderForTesting(
 /** Test seam: restore the default dynamic import() loader for the agents voice popover chunk. */
 export function resetAgentsVoicePopoverLoaderForTesting(): void {
   agentsVoicePopoverLoader = defaultAgentsVoicePopoverLoader;
+}
+
+// The one place the Refiner Work popover UI is imported. Dynamic on purpose: ng-packagr splits it
+// into a lazy FESM chunk loaded on first click of the Work icon (qits-6152).
+const defaultRefinerWorkPopoverLoader = (): Promise<RefinerWorkPopoverModule> =>
+  import('./work/refiner-work-popover.component');
+let refinerWorkPopoverLoader: () => Promise<RefinerWorkPopoverModule> =
+  defaultRefinerWorkPopoverLoader;
+
+/** Test seam: replace the lazy work popover loader to count calls or simulate chunk failures. */
+export function setRefinerWorkPopoverLoaderForTesting(
+  loader: () => Promise<RefinerWorkPopoverModule>,
+): void {
+  refinerWorkPopoverLoader = loader;
+}
+
+/** Test seam: restore the default dynamic import() loader for the refiner work popover chunk. */
+export function resetRefinerWorkPopoverLoaderForTesting(): void {
+  refinerWorkPopoverLoader = defaultRefinerWorkPopoverLoader;
 }
 
 export const CAPTURE_TOAST_AUTO_DISMISS_MS = 5_000;
@@ -77,7 +98,8 @@ type CaptureButtonState =
   | 'share-preview'
   | 'share-sending'
   | 'share-sent'
-  | 'share-error';
+  | 'share-error'
+  | 'work-released';
 
 /**
  * The floaty capture button: press → pick an element → snapshot undisturbed page (PNG screenshot +
@@ -260,77 +282,145 @@ type CaptureButtonState =
         </form>
       </div>
     }
-    @if (hasAgentsVoice) {
-      <div class="qits-agents-dock" data-qits-pick-overlay="">
-        @if (agentsOpen()) {
-          @if (popoverComponent(); as popoverComp) {
-            <ng-container
-              [ngComponentOutlet]="popoverComp"
-              [ngComponentOutletInputs]="popoverInputs"
-            />
-          } @else {
-            <div
-              class="qits-agents-popover"
-              data-qits-pick-overlay=""
-              role="region"
-              aria-label="Voice Live agents"
-            >
-              <div class="qits-agents-popover-header">
-                <span class="qits-agents-popover-title">Agents</span>
-                <div class="qits-agents-popover-actions">
-                  <button
-                    type="button"
-                    class="qits-agents-icon-action qits-agents-close"
-                    aria-label="Close agents menu"
-                    title="Close"
-                    (click)="closeAgentsMenu()"
-                  >
-                    &times;
-                  </button>
-                </div>
-              </div>
-              <div class="qits-agents-popover-body">
-                @if (popoverLoadError(); as loadError) {
-                  <div class="qits-agents-error" role="alert">
-                    <span>{{ loadError }}</span>
-                    <button type="button" class="qits-agents-retry" (click)="retryAgentsLoad()">
-                      Retry
-                    </button>
+    @if (hasAgentsVoice || hasRefinerWork) {
+      <div class="qits-dock-top-row" data-qits-pick-overlay="">
+        @if (hasAgentsVoice) {
+          <div class="qits-agents-dock" data-qits-pick-overlay="">
+            @if (agentsOpen()) {
+              @if (popoverComponent(); as popoverComp) {
+                <ng-container
+                  [ngComponentOutlet]="popoverComp"
+                  [ngComponentOutletInputs]="popoverInputs"
+                />
+              } @else {
+                <div
+                  class="qits-agents-popover"
+                  data-qits-pick-overlay=""
+                  role="region"
+                  aria-label="Voice Live agents"
+                >
+                  <div class="qits-agents-popover-header">
+                    <span class="qits-agents-popover-title">Agents</span>
+                    <div class="qits-agents-popover-actions">
+                      <button
+                        type="button"
+                        class="qits-agents-icon-action qits-agents-close"
+                        aria-label="Close agents menu"
+                        title="Close"
+                        (click)="closeAgentsMenu()"
+                      >
+                        &times;
+                      </button>
+                    </div>
                   </div>
-                } @else {
-                  <p class="qits-agents-status" role="status">Loading agents…</p>
-                }
-              </div>
-            </div>
-          }
+                  <div class="qits-agents-popover-body">
+                    @if (popoverLoadError(); as loadError) {
+                      <div class="qits-agents-error" role="alert">
+                        <span>{{ loadError }}</span>
+                        <button type="button" class="qits-agents-retry" (click)="retryAgentsLoad()">
+                          Retry
+                        </button>
+                      </div>
+                    } @else {
+                      <p class="qits-agents-status" role="status">Loading agents…</p>
+                    }
+                  </div>
+                </div>
+              }
+            }
+            <button
+              type="button"
+              class="qits-agents-button"
+              [class.qits-agents-open]="agentsOpen()"
+              [class.qits-agents-live]="voice.active()"
+              [class.qits-agents-muted]="voice.active() && voice.muted()"
+              [disabled]="isFlowActive()"
+              [attr.aria-expanded]="agentsOpen()"
+              aria-haspopup="true"
+              [attr.aria-label]="agentsButtonLabel()"
+              [attr.title]="agentsButtonLabel()"
+              (click)="toggleAgentsMenu()"
+            >
+              <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
+                <path
+                  fill="currentColor"
+                  d="M12 3a7 7 0 0 0-7 7v4a3 3 0 0 0 3 3h1v-6H7v-1a5 5 0 0 1 10 0v1h-2v6h1a3 3 0 0 0 3-3v-4a7 7 0 0 0-7-7zm-1 15h2v2h-2v-2z"
+                />
+              </svg>
+              @if (voice.active()) {
+                <span
+                  class="qits-agents-badge"
+                  [class.qits-agents-badge-muted]="voice.muted()"
+                  aria-hidden="true"
+                ></span>
+              }
+            </button>
+          </div>
         }
-        <button
-          type="button"
-          class="qits-agents-button"
-          [class.qits-agents-open]="agentsOpen()"
-          [class.qits-agents-live]="voice.active()"
-          [class.qits-agents-muted]="voice.active() && voice.muted()"
-          [disabled]="isFlowActive()"
-          [attr.aria-expanded]="agentsOpen()"
-          aria-haspopup="true"
-          [attr.aria-label]="agentsButtonLabel()"
-          [attr.title]="agentsButtonLabel()"
-          (click)="toggleAgentsMenu()"
-        >
-          <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
-            <path
-              fill="currentColor"
-              d="M12 3a7 7 0 0 0-7 7v4a3 3 0 0 0 3 3h1v-6H7v-1a5 5 0 0 1 10 0v1h-2v6h1a3 3 0 0 0 3-3v-4a7 7 0 0 0-7-7zm-1 15h2v2h-2v-2z"
-            />
-          </svg>
-          @if (voice.active()) {
-            <span
-              class="qits-agents-badge"
-              [class.qits-agents-badge-muted]="voice.muted()"
-              aria-hidden="true"
-            ></span>
-          }
-        </button>
+        @if (hasRefinerWork) {
+          <div class="qits-work-dock" data-qits-pick-overlay="">
+            @if (workOpen()) {
+              @if (workPopoverComponent(); as workComp) {
+                <ng-container
+                  [ngComponentOutlet]="workComp"
+                  [ngComponentOutletInputs]="workPopoverInputs"
+                />
+              } @else {
+                <div
+                  class="qits-work-popover"
+                  data-qits-pick-overlay=""
+                  role="region"
+                  aria-label="Work"
+                >
+                  <div class="qits-work-popover-header">
+                    <span class="qits-work-popover-title">Work</span>
+                    <div class="qits-work-popover-actions">
+                      <button
+                        type="button"
+                        class="qits-work-icon-action qits-work-close"
+                        aria-label="Close work menu"
+                        title="Close"
+                        (click)="closeWorkMenu()"
+                      >
+                        &times;
+                      </button>
+                    </div>
+                  </div>
+                  <div class="qits-work-popover-body">
+                    @if (workPopoverLoadError(); as loadError) {
+                      <div class="qits-work-error" role="alert">
+                        <span>{{ loadError }}</span>
+                        <button type="button" class="qits-work-retry" (click)="retryWorkLoad()">
+                          Retry
+                        </button>
+                      </div>
+                    } @else {
+                      <p class="qits-work-status" role="status">Loading work items…</p>
+                    }
+                  </div>
+                </div>
+              }
+            }
+            <button
+              type="button"
+              class="qits-work-button"
+              [class.qits-work-open]="workOpen()"
+              [disabled]="isFlowActive()"
+              [attr.aria-expanded]="workOpen()"
+              aria-haspopup="true"
+              aria-label="Work"
+              title="Work"
+              (click)="toggleWorkMenu()"
+            >
+              <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
+                <path
+                  fill="currentColor"
+                  d="M9 3a2 2 0 0 0-2 2H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2a2 2 0 0 0-2-2H9zm0 2h6v2H9V5zm-1 6h8v2H8v-2zm0 4h6v2H8v-2z"
+                />
+              </svg>
+            </button>
+          </div>
+        }
       </div>
     }
     <div class="qits-capture-row">
@@ -413,15 +503,141 @@ type CaptureButtonState =
       gap: 8px;
       font-family: system-ui, sans-serif;
     }
+    .qits-dock-top-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
     .qits-capture-row {
       display: flex;
       align-items: center;
       gap: 8px;
     }
-    .qits-agents-dock {
+    .qits-agents-dock,
+    .qits-work-dock {
       position: relative;
       display: flex;
       align-items: center;
+    }
+    .qits-work-button {
+      position: relative;
+      width: 44px;
+      height: 44px;
+      border: none;
+      border-radius: 50%;
+      background: #1f2937;
+      color: #f9fafb;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+    }
+    .qits-work-button:hover:not(:disabled) {
+      background: #374151;
+    }
+    .qits-work-button:disabled {
+      opacity: 0.7;
+    }
+    .qits-work-button.qits-work-open {
+      background: #374151;
+    }
+    .qits-work-popover {
+      position: absolute;
+      left: calc(100% + 8px);
+      bottom: 0;
+      width: min(320px, calc(100vw - 136px));
+      max-height: min(440px, calc(100vh - 140px));
+      background: #1f2937;
+      color: #f9fafb;
+      border: 1px solid #374151;
+      border-radius: 10px;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      box-sizing: border-box;
+    }
+    @media (max-width: 419.98px) {
+      .qits-work-popover {
+        position: fixed;
+        left: 16px;
+        bottom: 120px;
+        width: min(320px, calc(100vw - 32px));
+      }
+    }
+    .qits-work-popover-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 10px 12px;
+      border-bottom: 1px solid #374151;
+    }
+    .qits-work-popover-title {
+      font-size: 14px;
+      font-weight: 600;
+    }
+    .qits-work-popover-actions {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+    }
+    .qits-work-icon-action {
+      width: 24px;
+      height: 24px;
+      border: none;
+      border-radius: 5px;
+      background: transparent;
+      color: #d1d5db;
+      font:
+        15px/1 system-ui,
+        sans-serif;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .qits-work-icon-action:hover:not(:disabled) {
+      background: #374151;
+      color: #f9fafb;
+    }
+    .qits-work-popover-body {
+      overflow-y: auto;
+      padding: 6px;
+    }
+    .qits-work-status {
+      margin: 0;
+      padding: 12px 8px;
+      font-size: 13px;
+      color: #d1d5db;
+      text-align: center;
+    }
+    .qits-work-error {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 8px 10px;
+      border-radius: 6px;
+      background: #7f1d1d;
+      color: #fef2f2;
+      font-size: 12px;
+    }
+    .qits-work-retry {
+      border: 1px solid rgba(254, 242, 242, 0.35);
+      border-radius: 5px;
+      background: transparent;
+      color: inherit;
+      padding: 3px 8px;
+      font:
+        12px/1.2 system-ui,
+        sans-serif;
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+    .qits-work-retry:hover {
+      background: rgba(255, 255, 255, 0.12);
     }
     .qits-agents-button {
       position: relative;
@@ -882,6 +1098,10 @@ export class QitsCaptureButton {
   private popoverLoadPromise: Promise<void> | null = null;
   private popoverLoadSeq = 0;
   private popoverEscapeHandler: (() => boolean) | null = null;
+  private cachedWorkPopoverClass: Type<QitsRefinerWorkPopover> | null = null;
+  private workPopoverLoadPromise: Promise<void> | null = null;
+  private workPopoverLoadSeq = 0;
+  private workEscapeHandler: (() => boolean) | null = null;
   private clearedInDialog = false;
   private destroyed = false;
 
@@ -889,6 +1109,11 @@ export class QitsCaptureButton {
   protected readonly projectsOrigin = resolveTrustedProjectsOrigin(this.workspacesOrigin);
   protected readonly projectSlug = this.resolveProjectSlug();
   protected readonly hasAgentsVoice = this.workspacesOrigin !== null;
+  protected readonly hasRefinerWork =
+    this.bearerFetch !== null &&
+    this.tokens !== null &&
+    this.projectsOrigin !== null &&
+    this.projectSlug.trim().length > 0;
   protected readonly hasElementShare = this.elementShare !== null;
   protected readonly canPersistTarget =
     typeof this.elementShare?.setPersistedTargetId === 'function';
@@ -906,9 +1131,23 @@ export class QitsCaptureButton {
     },
   };
 
+  protected readonly workOpen = signal(false);
+  protected readonly workPopoverComponent = signal<Type<QitsRefinerWorkPopover> | null>(null);
+  protected readonly workPopoverLoadError = signal<string | null>(null);
+  protected readonly workPopoverInputs: Record<string, unknown> = {
+    projectsOrigin: this.projectsOrigin ?? '',
+    projectSlug: this.projectSlug,
+    closePopover: () => this.closeWorkMenu(),
+    registerEscapeHandler: (handler: (() => boolean) | null) => {
+      this.workEscapeHandler = handler;
+    },
+    notifyReleased: (message: string) => this.showWorkReleasedToast(message),
+  };
+
   protected readonly state = signal<CaptureButtonState>('idle');
   protected readonly filed = signal('');
   protected readonly note = signal('');
+  protected readonly workToastMessage = signal('');
 
   protected readonly pendingShareScreenshot = signal<QitsElementScreenshot | null>(null);
   protected readonly previewUrl = signal<string | null>(null);
@@ -927,6 +1166,8 @@ export class QitsCaptureButton {
         return { message: `Filed ${this.filed()}`, kind: 'success' };
       case 'share-sent':
         return { message: this.shareSummary(), kind: 'success' };
+      case 'work-released':
+        return { message: this.workToastMessage(), kind: 'success' };
       case 'error':
         return { message: 'Capture failed — press to retry', kind: 'error' };
       case 'share-error':
@@ -994,6 +1235,14 @@ export class QitsCaptureButton {
       }
       return;
     }
+    if (this.workOpen()) {
+      stopEvent(event);
+      if (this.workEscapeHandler?.()) {
+        return;
+      }
+      this.closeWorkMenu();
+      return;
+    }
     if (this.agentsOpen()) {
       stopEvent(event);
       if (this.popoverEscapeHandler?.()) {
@@ -1031,14 +1280,29 @@ export class QitsCaptureButton {
       current !== 'filed' &&
       current !== 'error' &&
       current !== 'share-sent' &&
-      current !== 'share-error'
+      current !== 'share-error' &&
+      current !== 'work-released'
     ) {
       return;
     }
     this.filed.set('');
     this.shareSummary.set('');
     this.shareError.set('');
+    this.workToastMessage.set('');
     this.state.set('idle');
+  }
+
+  protected showWorkReleasedToast(message: string): void {
+    if (this.destroyed || this.isFlowActive()) {
+      return;
+    }
+    this.clearToastTimer();
+    this.filed.set('');
+    this.shareSummary.set('');
+    this.shareError.set('');
+    this.workToastMessage.set(message);
+    this.state.set('work-released');
+    this.scheduleToastAutoDismiss();
   }
 
   protected async capture(): Promise<void> {
@@ -1046,11 +1310,13 @@ export class QitsCaptureButton {
       return;
     }
     this.closeAgentsMenu();
+    this.closeWorkMenu();
     this.clearToastTimer();
     this.filed.set('');
     this.note.set('');
     this.shareSummary.set('');
     this.shareError.set('');
+    this.workToastMessage.set('');
     this.pendingSnapshot = undefined;
     this.state.set('picking');
     const target = await pickElement(document);
@@ -1085,10 +1351,12 @@ export class QitsCaptureButton {
       return;
     }
     this.closeAgentsMenu();
+    this.closeWorkMenu();
     this.clearToastTimer();
     this.filed.set('');
     this.shareSummary.set('');
     this.shareError.set('');
+    this.workToastMessage.set('');
     this.clearSharePreviewState();
     this.state.set('share-picking');
     const target = await pickElement(document, {
@@ -1212,6 +1480,7 @@ export class QitsCaptureButton {
       this.closeAgentsMenu();
       return;
     }
+    this.closeWorkMenu();
     this.agentsOpen.set(true);
     if (this.popoverComponent() && this.voice.isLoaded()) {
       return;
@@ -1227,8 +1496,32 @@ export class QitsCaptureButton {
     this.agentsOpen.set(false);
   }
 
+  protected toggleWorkMenu(): void {
+    if (!this.hasRefinerWork || this.isFlowActive()) {
+      return;
+    }
+    if (this.workOpen()) {
+      this.closeWorkMenu();
+      return;
+    }
+    this.closeAgentsMenu();
+    this.workOpen.set(true);
+    if (this.workPopoverComponent()) {
+      return;
+    }
+    void this.loadWorkPopoverChunk();
+  }
+
+  protected retryWorkLoad(): void {
+    void this.loadWorkPopoverChunk();
+  }
+
+  protected closeWorkMenu(): void {
+    this.workOpen.set(false);
+  }
+
   protected onDocumentPointerDown(event: Event): void {
-    if (!this.agentsOpen()) {
+    if (!this.agentsOpen() && !this.workOpen()) {
       return;
     }
     const target = event.target;
@@ -1236,6 +1529,38 @@ export class QitsCaptureButton {
       return;
     }
     this.closeAgentsMenu();
+    this.closeWorkMenu();
+  }
+
+  private loadWorkPopoverChunk(): Promise<void> {
+    if (this.workPopoverLoadPromise) {
+      return this.workPopoverLoadPromise;
+    }
+    const seq = ++this.workPopoverLoadSeq;
+    this.workPopoverLoadError.set(null);
+    const loadPopover = this.cachedWorkPopoverClass
+      ? Promise.resolve({ QitsRefinerWorkPopover: this.cachedWorkPopoverClass })
+      : refinerWorkPopoverLoader().then((mod) => {
+          this.cachedWorkPopoverClass = mod.QitsRefinerWorkPopover;
+          return mod;
+        });
+    const pending = loadPopover
+      .then((popoverMod) => {
+        this.workPopoverLoadPromise = null;
+        if (this.destroyed || seq !== this.workPopoverLoadSeq) {
+          return;
+        }
+        this.workPopoverComponent.set(popoverMod.QitsRefinerWorkPopover);
+      })
+      .catch((err) => {
+        this.workPopoverLoadPromise = null;
+        if (this.destroyed || seq !== this.workPopoverLoadSeq) {
+          return;
+        }
+        this.workPopoverLoadError.set(formatError(err, 'Could not load work menu.'));
+      });
+    this.workPopoverLoadPromise = pending;
+    return pending;
   }
 
   private loadAgentsPopoverChunks(): Promise<void> {
@@ -1368,7 +1693,7 @@ export class QitsCaptureButton {
         return;
       }
       const current = this.state();
-      if (current === 'filed' || current === 'share-sent') {
+      if (current === 'filed' || current === 'share-sent' || current === 'work-released') {
         this.dismissToast();
       }
     }, this.toastAutoDismissMs);
