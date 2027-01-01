@@ -7,7 +7,11 @@ import {
 } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { provideRouter, Router, RouterOutlet } from '@angular/router';
-import { QitsCaptureButton } from './capture-button.component';
+import {
+  QitsCaptureButton,
+  resetAgentsVoicePopoverLoaderForTesting,
+  setAgentsVoicePopoverLoaderForTesting,
+} from './capture-button.component';
 import { resetCaptureForTesting, setCaptureRelay } from './capture-config';
 import {
   QITS_WEB_SOCKET,
@@ -18,9 +22,17 @@ import {
 } from './sign-in/bearer-web-socket';
 import { provideQitsBearerSignIn } from './sign-in/provide-qits-bearer-sign-in';
 import { QITS_SIGN_IN_FETCH, QitsTokens } from './sign-in/qits-tokens';
-import { QITS_AGENT_AUDIO_ENGINE_FACTORY, type AgentAudioEngine } from './voice/agent-audio-engine';
-import { QitsAgentVoiceService } from './voice/agent-voice.service';
-import { QITS_AUDIO_WEB_SOCKET, type AudioWebSocketLike } from './voice/audio-socket';
+import {
+  QitsAgentVoiceService,
+  resetVoiceRuntimeLoaderForTesting,
+  setVoiceRuntimeLoaderForTesting,
+} from './voice/agent-voice.service';
+import {
+  QITS_AGENT_AUDIO_ENGINE_FACTORY,
+  QITS_AUDIO_WEB_SOCKET,
+  type AgentAudioEngine,
+  type AudioWebSocketLike,
+} from './voice/voice-tokens';
 
 @Component({
   selector: 'qits-browser-test-shell',
@@ -204,11 +216,18 @@ describe('QitsCaptureButton Agents dock in Chromium (qits-6140)', () => {
       dockRef.destroy();
       dockRef = null;
     }
+    resetAgentsVoicePopoverLoaderForTesting();
+    resetVoiceRuntimeLoaderForTesting();
     TestBed.resetTestingModule();
     resetCaptureForTesting();
   });
 
-  it('positions Agents above camera, starts/mutes/stops Voice Live, and persists across SPA route navigation', async () => {
+  it('lazy-loads popover and voice runtime on click, starts/mutes/stops Voice Live, persists across SPA navigation, and reopens synchronously', async () => {
+    const popoverLoader = vi.fn(() => import('./voice/agents-voice-popover.component'));
+    const runtimeLoader = vi.fn(() => import('./voice/voice-runtime'));
+    setAgentsVoicePopoverLoaderForTesting(popoverLoader);
+    setVoiceRuntimeLoaderForTesting(runtimeLoader);
+
     const shellFixture = TestBed.createComponent(TestShell);
     const router = TestBed.inject(Router);
     await router.navigateByUrl('/alpha');
@@ -238,10 +257,14 @@ describe('QitsCaptureButton Agents dock in Chromium (qits-6140)', () => {
     const cameraRect = cameraBtn.getBoundingClientRect();
     expect(agentsRect.bottom).toBeLessThanOrEqual(cameraRect.top);
     expect(Math.abs(agentsRect.left - cameraRect.left)).toBeLessThan(2);
+    expect(popoverLoader).not.toHaveBeenCalled();
+    expect(runtimeLoader).not.toHaveBeenCalled();
 
     const urlBefore = router.url;
     agentsBtn.click();
     dockRef.changeDetectorRef.detectChanges();
+    expect(popoverLoader).toHaveBeenCalledTimes(1);
+    expect(runtimeLoader).toHaveBeenCalledTimes(1);
 
     await vi.waitFor(() => {
       dockRef!.changeDetectorRef.detectChanges();
@@ -284,9 +307,11 @@ describe('QitsCaptureButton Agents dock in Chromium (qits-6140)', () => {
     expect(engines[0].disposed).toBe(false);
     expect(dockEl.querySelector('.qits-agents-badge')).not.toBeNull();
 
-    // Reopen popover on the new route, mute/unmute, and stop cleanly.
+    // Reopen popover synchronously on the new route (0 extra loader calls), mute, and stop cleanly.
     agentsBtn.click();
     dockRef.changeDetectorRef.detectChanges();
+    expect(popoverLoader).toHaveBeenCalledTimes(1);
+    expect(runtimeLoader).toHaveBeenCalledTimes(1);
     dockEl.querySelector<HTMLButtonElement>('button.qits-agents-mute')!.click();
     dockRef.changeDetectorRef.detectChanges();
     expect(voice.muted()).toBe(true);

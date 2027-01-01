@@ -1,6 +1,10 @@
 import { DOCUMENT, PLATFORM_ID, type EnvironmentProviders, type Provider } from '@angular/core';
 import { TestBed, type ComponentFixture } from '@angular/core/testing';
-import { QitsCaptureButton } from './capture-button.component';
+import {
+  QitsCaptureButton,
+  resetAgentsVoicePopoverLoaderForTesting,
+  setAgentsVoicePopoverLoaderForTesting,
+} from './capture-button.component';
 import { resetCaptureForTesting, setCaptureRelay } from './capture-config';
 import { QitsBearerFetch } from './sign-in/bearer-fetch';
 import {
@@ -12,9 +16,17 @@ import {
 } from './sign-in/bearer-web-socket';
 import { provideQitsBearerSignIn } from './sign-in/provide-qits-bearer-sign-in';
 import { QITS_SIGN_IN_FETCH, QitsTokens } from './sign-in/qits-tokens';
-import { QITS_AGENT_AUDIO_ENGINE_FACTORY, type AgentAudioEngine } from './voice/agent-audio-engine';
-import { QitsAgentVoiceService } from './voice/agent-voice.service';
-import { QITS_AUDIO_WEB_SOCKET, type AudioWebSocketLike } from './voice/audio-socket';
+import {
+  QitsAgentVoiceService,
+  resetVoiceRuntimeLoaderForTesting,
+  setVoiceRuntimeLoaderForTesting,
+} from './voice/agent-voice.service';
+import {
+  QITS_AGENT_AUDIO_ENGINE_FACTORY,
+  QITS_AUDIO_WEB_SOCKET,
+  type AgentAudioEngine,
+  type AudioWebSocketLike,
+} from './voice/voice-tokens';
 
 class MockAudioSocket implements AudioWebSocketLike {
   binaryType: BinaryType = 'arraybuffer';
@@ -149,6 +161,8 @@ describe('QitsCaptureButton Agents Voice Live dock', () => {
   afterEach(() => {
     fixture?.destroy();
     fixture = null;
+    resetAgentsVoicePopoverLoaderForTesting();
+    resetVoiceRuntimeLoaderForTesting();
     TestBed.resetTestingModule();
     resetCaptureForTesting();
   });
@@ -263,7 +277,12 @@ describe('QitsCaptureButton Agents Voice Live dock', () => {
     }
   });
 
-  it('opens the popover on a private sibling subdomain, fetches with bearer + omit credentials, starts Voice Live, mutes, and stops', async () => {
+  it('lazy-loads popover and voice runtime on first click, unlocks synchronously, and reopens synchronously with 0 extra loader calls', async () => {
+    const popoverLoader = vi.fn(() => import('./voice/agents-voice-popover.component'));
+    const runtimeLoader = vi.fn(() => import('./voice/voice-runtime'));
+    setAgentsVoicePopoverLoaderForTesting(popoverLoader);
+    setVoiceRuntimeLoaderForTesting(runtimeLoader);
+
     mount({ pageHref: 'https://app.myproj.example.org/work' });
 
     const agentsBtn = rootEl().querySelector<HTMLButtonElement>('button.qits-agents-button')!;
@@ -271,10 +290,15 @@ describe('QitsCaptureButton Agents Voice Live dock', () => {
     expect(agentsBtn.classList.contains('qits-capture-button')).toBe(false);
     expect(rootEl().querySelectorAll('button.qits-capture-button')).toHaveLength(1);
     expect(agentsBtn.getAttribute('aria-expanded')).toBe('false');
+    // Zero lazy chunks loaded on initial mount.
+    expect(popoverLoader).not.toHaveBeenCalled();
+    expect(runtimeLoader).not.toHaveBeenCalled();
 
     agentsBtn.click();
     fixture!.detectChanges();
     expect(agentsBtn.getAttribute('aria-expanded')).toBe('true');
+    expect(popoverLoader).toHaveBeenCalledTimes(1);
+    expect(runtimeLoader).toHaveBeenCalledTimes(1);
 
     await vi.waitFor(() => {
       fixture!.detectChanges();
@@ -294,7 +318,7 @@ describe('QitsCaptureButton Agents Voice Live dock', () => {
     expect(items[1].textContent).toContain('qits-6140');
     expect(items[1].textContent).toContain('CLAUDE · qits · Working');
 
-    // Start Voice Live synchronously on AGY agent.
+    // Start Voice Live synchronously on AGY agent (warm path: engine.unlock runs inside click gesture).
     items[0].click();
     expect(engines[0].unlocked).toBe(true);
     await vi.waitFor(() => expect(audioSockets).toHaveLength(1));
@@ -323,15 +347,21 @@ describe('QitsCaptureButton Agents Voice Live dock', () => {
     expect(muteBtn.getAttribute('aria-pressed')).toBe('true');
     expect(muteBtn.textContent?.trim()).toBe('Unmute');
 
-    // Close popover via Escape — live badge remains on Agents button.
+    // Close popover via Escape — live muted badge remains reactive on Agents button.
     document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }));
     fixture!.detectChanges();
     expect(rootEl().querySelector('.qits-agents-popover')).toBeNull();
     expect(rootEl().querySelector('.qits-agents-badge')).not.toBeNull();
+    expect(rootEl().querySelector('.qits-agents-badge-muted')).not.toBeNull();
+    voice.setMuted(false);
+    fixture!.detectChanges();
+    expect(rootEl().querySelector('.qits-agents-badge-muted')).toBeNull();
 
-    // Reopen and stop.
+    // Reopen synchronously from cache with zero extra loader calls and stop immediately.
     agentsBtn.click();
     fixture!.detectChanges();
+    expect(popoverLoader).toHaveBeenCalledTimes(1);
+    expect(runtimeLoader).toHaveBeenCalledTimes(1);
     rootEl().querySelector<HTMLButtonElement>('button.qits-agents-stop')!.click();
     fixture!.detectChanges();
     expect(voice.active()).toBe(false);
@@ -341,6 +371,51 @@ describe('QitsCaptureButton Agents Voice Live dock', () => {
     expect(terminalSockets[1].sent).toEqual([
       JSON.stringify({ type: 'data', data: '/voice stop\r' }),
     ]);
+  });
+
+  it('shows loading shell and retryable error state when a lazy voice chunk fails to load', async () => {
+    let rejectPopover!: (err: Error) => void;
+    const popoverLoader = vi
+      .fn<() => Promise<typeof import('./voice/agents-voice-popover.component')>>()
+      .mockImplementationOnce(
+        () =>
+          new Promise((_resolve, reject) => {
+            rejectPopover = reject;
+          }),
+      )
+      .mockImplementationOnce(() => import('./voice/agents-voice-popover.component'));
+    const runtimeLoader = vi.fn(() => import('./voice/voice-runtime'));
+    setAgentsVoicePopoverLoaderForTesting(popoverLoader);
+    setVoiceRuntimeLoaderForTesting(runtimeLoader);
+
+    mount({});
+    const agentsBtn = rootEl().querySelector<HTMLButtonElement>('button.qits-agents-button')!;
+    agentsBtn.click();
+    fixture!.detectChanges();
+
+    // Pending loading shell preserves data-qits-pick-overlay and Loading status.
+    const shell = rootEl().querySelector<HTMLElement>('.qits-agents-popover')!;
+    expect(shell).not.toBeNull();
+    expect(shell.hasAttribute('data-qits-pick-overlay')).toBe(true);
+    expect(shell.querySelector('.qits-agents-status')?.textContent).toContain('Loading agents');
+
+    // Reject popover chunk -> retryable error UI.
+    rejectPopover(new Error('Chunk load failed'));
+    await vi.waitFor(() => {
+      fixture!.detectChanges();
+      expect(rootEl().querySelector('.qits-agents-error')?.textContent).toContain(
+        'Chunk load failed',
+      );
+    });
+
+    // Retry succeeds and loads the real popover + agent list.
+    rootEl().querySelector<HTMLButtonElement>('button.qits-agents-retry')!.click();
+    await vi.waitFor(() => {
+      fixture!.detectChanges();
+      expect(rootEl().querySelectorAll('button.qits-agent-item')).toHaveLength(2);
+    });
+    expect(popoverLoader).toHaveBeenCalledTimes(2);
+    expect(runtimeLoader).toHaveBeenCalledTimes(1);
   });
 
   it('shows retryable error state when active agents fetch fails', async () => {

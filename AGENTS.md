@@ -87,12 +87,39 @@ style:
   `window.fetch` resolved at call time (specs replace it); the button passes `QitsBearerFetch`.
 - `with-feature-capture.ts` / `capture-button.component.ts` — the button mounts via
   `APP_BOOTSTRAP_LISTENER` (an app initializer cannot inject the still-under-construction
-  `ApplicationRef`), `createComponent` + `appRef.attachView` + append to `document.body`. The
-  button host carries `data-qits-pick-overlay`: excluded from its own freeze, from its own picker,
-  _and_ from qits' element picker. The press is a two-step gesture: `idle → picking` (arms
-  `pickElement`) → on pick `busy` (`captureNow(target, bearerFetch)` → `filed` toast naming the ticket; nothing navigates), on Escape/right-click back to
-  `idle`. `captureNow(target?)` stays public and target-optional — a `renderButton: false` trigger
-  can capture with no pick (whole-body snapshot, no `selection`).
+  `ApplicationRef`), dynamically importing `capture-button.component.ts` **only after**
+  `captureApiAvailable()` returns `true` (qits-6144), then `createComponent` +
+  `appRef.attachView` + append to `document.body`. Dark/standalone and `renderButton: false` apps
+  never download the capture dock chunk. The button host carries `data-qits-pick-overlay`: excluded
+  from its own freeze, from its own picker, _and_ from qits' element picker. The press is a
+  two-step gesture: `idle → picking` (arms `pickElement`) → on pick `busy`
+  (`captureNow(target, bearerFetch)` → `filed` toast naming the ticket; nothing navigates), on
+  Escape/right-click back to `idle`. `captureNow(target?)` stays public and target-optional — a
+  `renderButton: false` trigger can capture with no pick (whole-body snapshot, no `selection`).
+
+Voice Live lazy chunk boundaries (`qits-6144`, enforced by `scripts/check-exports.mjs`):
+
+- **`public-api.ts` bundler invariant:** ng-packagr bundles `src/public-api.ts` into
+  `fesm2022/qits-angular.mjs` (plus statically imported shared chunks). Any runtime symbol that is
+  both statically exported from `public-api.ts` and referenced by a lazy chunk is hoisted into the
+  eager bundle and stays in every consumer's initial bundle. Keep `public-api.ts` limited to the
+  lightweight eager `QitsAgentVoiceService` signal facade, the factory-less override tokens in
+  `voice/voice-tokens.ts` (`QITS_AGENT_AUDIO_ENGINE_FACTORY`, `AGENT_AUDIO_ENGINE_FACTORY`,
+  `QITS_AUDIO_WEB_SOCKET` — bare `new InjectionToken(...)` with no default `factory`), and
+  compile-time `export type` declarations. Never statically export `QitsCaptureButton`,
+  `QitsAgentsVoicePopover`, `AgentVoiceBridge`, `BrowserAgentAudioEngine`, `Pcm16kResampler`,
+  `MicwireSpeakerParser`, `BearerBinaryWebSocket`, or `sendAgentTerminalCommand` from
+  `public-api.ts`.
+- **Four lazy FESM chunks:** `telemetry-sdk.ts` (loaded by `init-qits-integration.ts` when
+  telemetry is lit), `capture-button.component.ts` (loaded by `with-feature-capture.ts` after the
+  OPTIONS probe succeeds), `voice/voice-runtime.ts` (loaded by `QitsAgentVoiceService.ensureLoaded()`
+  or cold `start()`), and `voice/agents-voice-popover.component.ts` (loaded by `QitsCaptureButton`
+  in parallel with `voice.ensureLoaded()` on first click of `button.qits-agents-button`, so the
+  second click on an agent runs `voice.start()` → `engine.unlock()` synchronously inside the user
+  click gesture, and closing/reopening mounts the cached popover synchronously). `pnpm
+check-exports` walks `fesm2022/qits-angular.mjs` and its static import closure and fails the
+  build if any forbidden lazy symbol leaks into the eager graph or any of the four lazy chunks is
+  missing.
 
 State snapshots (qits' `docs/features/2026-07-14_capture-state-snapshot.md`):
 

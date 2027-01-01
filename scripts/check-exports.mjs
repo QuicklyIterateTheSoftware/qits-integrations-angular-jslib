@@ -74,10 +74,86 @@ for (const subpath of ['./testing', './testing/browser', './pwa']) {
 }
 const mainBundle = dist.exports?.['.']?.default;
 if (mainBundle && existsSync(join(DIST, mainBundle))) {
-  if (readFileSync(join(DIST, mainBundle), 'utf8').includes('@angular/service-worker')) {
+  const mainBundlePath = join(DIST, mainBundle);
+  const mainText = readFileSync(mainBundlePath, 'utf8');
+  if (mainText.includes('@angular/service-worker')) {
     fail(
       `${mainBundle} imports @angular/service-worker — only the ./pwa entry may; the app provides it`,
     );
+  }
+
+  // qits-6144: enforce FESM chunk separation so the eager main entry (and every chunk it
+  // statically imports) never pulls in the Voice Live runtime, Agents popover, or capture dock.
+  const eagerFiles = new Set();
+  const dynamicChunks = new Set();
+  const visitEager = (file) => {
+    if (eagerFiles.has(file) || !existsSync(file)) return;
+    eagerFiles.add(file);
+    const text = readFileSync(file, 'utf8');
+    for (const m of text.matchAll(/\bfrom\s*['"](\.\/[^'"]+\.mjs)['"]/g)) {
+      visitEager(join(dirname(file), m[1]));
+    }
+    for (const m of text.matchAll(/\bimport\s*\(\s*['"](\.\/qits-angular-[^'"]+\.mjs)['"]\s*\)/g)) {
+      dynamicChunks.add(join(dirname(file), m[1]));
+    }
+  };
+  visitEager(mainBundlePath);
+
+  // Also follow nested dynamic imports (e.g. capture-button -> agents-voice-popover) to verify
+  // every expected lazy chunk exists in fesm2022/.
+  const visitedDynamic = new Set();
+  const visitDynamic = (file) => {
+    if (visitedDynamic.has(file) || !existsSync(file)) return;
+    visitedDynamic.add(file);
+    const text = readFileSync(file, 'utf8');
+    for (const m of text.matchAll(/\bimport\s*\(\s*['"](\.\/qits-angular-[^'"]+\.mjs)['"]\s*\)/g)) {
+      const target = join(dirname(file), m[1]);
+      dynamicChunks.add(target);
+      visitDynamic(target);
+    }
+  };
+  for (const chunk of [...dynamicChunks]) {
+    visitDynamic(chunk);
+  }
+
+  const forbiddenInEager = [
+    'QitsMicPcm16kProcessor',
+    'MIC_WORKLET_PROCESSOR_SOURCE',
+    'BrowserAgentAudioEngine',
+    'AgentVoiceBridge',
+    'MicwireSpeakerParser',
+    'BearerBinaryWebSocket',
+    'QitsAgentsVoicePopover',
+    'QitsCaptureButton',
+  ];
+  for (const file of eagerFiles) {
+    const text = readFileSync(file, 'utf8');
+    for (const symbol of forbiddenInEager) {
+      if (text.includes(symbol)) {
+        fail(
+          `${file} references "${symbol}" — it must stay out of the eager entry and live only in a lazy FESM chunk (qits-6144)`,
+        );
+      }
+    }
+  }
+
+  const requiredLazyChunks = [
+    { label: 'telemetry SDK', pattern: /\/qits-angular-telemetry-sdk-[^/]+\.mjs$/ },
+    { label: 'capture button', pattern: /\/qits-angular-capture-button[^/]*\.mjs$/ },
+    { label: 'voice runtime', pattern: /\/qits-angular-voice-runtime-[^/]+\.mjs$/ },
+    { label: 'agents voice popover', pattern: /\/qits-angular-agents-voice-popover[^/]*\.mjs$/ },
+  ];
+  for (const { label, pattern } of requiredLazyChunks) {
+    const match = [...dynamicChunks].find((chunk) => pattern.test(chunk));
+    if (!match) {
+      fail(
+        `missing lazy FESM chunk for ${label} — expected a dynamic import("./qits-angular-...") chunk (qits-6144)`,
+      );
+    } else if (!existsSync(match)) {
+      fail(`lazy FESM chunk for ${label} (${match}) does not exist on disk`);
+    } else if (eagerFiles.has(match)) {
+      fail(`lazy FESM chunk for ${label} (${match}) is also statically imported by ${mainBundle}`);
+    }
   }
 }
 

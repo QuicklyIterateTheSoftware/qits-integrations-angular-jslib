@@ -21,6 +21,7 @@ import { pendingKey, QITS_SIGN_IN_FETCH } from './sign-in/qits-tokens';
 import {
   mountCaptureButton,
   resetCaptureButtonMountForTesting,
+  setCaptureButtonLoaderForTesting,
   withFeatureCapture,
 } from './with-feature-capture';
 
@@ -158,6 +159,90 @@ describe('withFeatureCapture', () => {
     setCaptureRelay(RELAY);
     TestBed.configureTestingModule({ providers: [provideQitsIntegration(withFeatureCapture())] });
     await mount();
+    expect(document.querySelector('qits-capture-button')).toBeNull();
+  });
+
+  it('never loads the capture button chunk when dark, renderButton is false, or the probe fails', async () => {
+    const loader = vi.fn(() => import('./capture-button.component'));
+    setCaptureButtonLoaderForTesting(loader);
+
+    // Dark (no relay)
+    stubProbe(204);
+    TestBed.configureTestingModule({ providers: [provideQitsIntegration(withFeatureCapture())] });
+    await mount();
+    expect(loader).not.toHaveBeenCalled();
+
+    // renderButton: false
+    TestBed.resetTestingModule();
+    setCaptureRelay(RELAY);
+    TestBed.configureTestingModule({
+      providers: [provideQitsIntegration(withFeatureCapture({ renderButton: false }))],
+    });
+    TestBed.inject(EnvironmentInjector);
+    await mount();
+    expect(loader).not.toHaveBeenCalled();
+
+    // Probe failures (401, 404, network error)
+    for (const status of [401, 404, new Error('offline')] as const) {
+      TestBed.resetTestingModule();
+      setCaptureRelay(RELAY);
+      stubProbe(status);
+      TestBed.configureTestingModule({ providers: [provideQitsIntegration(withFeatureCapture())] });
+      await mount();
+      expect(loader).not.toHaveBeenCalled();
+    }
+  });
+
+  it('loads the capture button chunk once on 204 even under concurrent calls, and degrades cleanly on chunk failure', async () => {
+    let rejectFirst!: (err: Error) => void;
+    const loader = vi
+      .fn<() => Promise<typeof import('./capture-button.component')>>()
+      .mockImplementationOnce(
+        () =>
+          new Promise((_resolve, reject) => {
+            rejectFirst = reject;
+          }),
+      )
+      .mockImplementationOnce(() => import('./capture-button.component'));
+    setCaptureButtonLoaderForTesting(loader);
+    stubProbe(204);
+    setCaptureRelay(RELAY);
+    TestBed.configureTestingModule({ providers: [provideQitsIntegration(withFeatureCapture())] });
+
+    // Concurrent calls while first mount is in flight deduplicate via the mounting guard.
+    const first = mount();
+    const second = mount();
+    await vi.waitFor(() => expect(loader).toHaveBeenCalledTimes(1));
+    rejectFirst(new Error('chunk network error'));
+    await expect(Promise.all([first, second])).resolves.toBeDefined();
+    expect(document.querySelector('qits-capture-button')).toBeNull();
+
+    // Retry after failed chunk load succeeds cleanly.
+    await mount();
+    TestBed.inject(ApplicationRef).tick();
+    expect(loader).toHaveBeenCalledTimes(2);
+    expect(document.querySelectorAll('qits-capture-button')).toHaveLength(1);
+  });
+
+  it('aborts cleanly if the environment injector is destroyed while the capture button chunk is loading', async () => {
+    let resolveChunk!: (mod: typeof import('./capture-button.component')) => void;
+    const loader = vi.fn(
+      () =>
+        new Promise<typeof import('./capture-button.component')>((resolve) => {
+          resolveChunk = resolve;
+        }),
+    );
+    setCaptureButtonLoaderForTesting(loader);
+    stubProbe(204);
+    setCaptureRelay(RELAY);
+    TestBed.configureTestingModule({ providers: [provideQitsIntegration(withFeatureCapture())] });
+
+    const pending = mount();
+    await vi.waitFor(() => expect(loader).toHaveBeenCalledTimes(1));
+    const realMod = await import('./capture-button.component');
+    TestBed.resetTestingModule();
+    resolveChunk(realMod);
+    await pending;
     expect(document.querySelector('qits-capture-button')).toBeNull();
   });
 });

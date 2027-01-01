@@ -20,11 +20,14 @@ import {
   matchesMicwirePrefix,
   MicwireSpeakerParser,
 } from './audio-bridge-protocol';
-import type { AudioWebSocketFactory, AudioWebSocketLike } from './audio-socket';
+import type {
+  AudioWebSocketFactory,
+  AudioWebSocketLike,
+  VoiceBridgeState,
+  VoiceLiveHarness,
+} from './voice-tokens';
 
-export type VoiceBridgeState = 'idle' | 'requesting-mic' | 'connecting' | 'live' | 'error';
-
-export type VoiceLiveHarness = 'AGY' | 'CLAUDE';
+export type { VoiceBridgeState, VoiceLiveHarness } from './voice-tokens';
 
 export function isVoiceLiveHarness(
   harness: string | null | undefined,

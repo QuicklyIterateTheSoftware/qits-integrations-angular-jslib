@@ -1,4 +1,4 @@
-import { isVoiceLiveHarness, type VoiceLiveHarness } from './agent-voice-bridge';
+import type { VoiceLiveHarness } from './voice-tokens';
 
 /** Minimal shape consumed from `GET /workspaces/api/agents?state=ACTIVE`. */
 export interface QitsListedVoiceAgent {
@@ -41,7 +41,7 @@ export function filterVoiceLiveAgents(
     if (!agentId) continue;
     if (agent.workspaceRowId == null) continue;
     if (agent.runState !== 'RUNNING') continue;
-    if (!isVoiceLiveHarness(agent.harness)) continue;
+    if (!isSupportedVoiceHarness(agent.harness)) continue;
     if (agent.adhoc === true && agent.phase === 'QUEUED') continue;
 
     const title =
@@ -59,6 +59,10 @@ export function filterVoiceLiveAgents(
     });
   }
   return result;
+}
+
+function isSupportedVoiceHarness(harness: string | null | undefined): harness is VoiceLiveHarness {
+  return harness === 'AGY' || harness === 'CLAUDE';
 }
 
 function nonEmptyString(value: unknown): string | null {

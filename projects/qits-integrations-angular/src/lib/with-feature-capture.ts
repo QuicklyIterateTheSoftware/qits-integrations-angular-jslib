@@ -8,7 +8,6 @@ import {
   provideEnvironmentInitializer,
 } from '@angular/core';
 import { NavigationEnd, Router, ROUTES } from '@angular/router';
-import { QitsCaptureButton } from './capture-button.component';
 import { captureOptions, captureRelay, setCaptureOptions } from './capture-config';
 import type { CaptureFeatureOptions } from './capture-config';
 import { captureApiAvailable, type CaptureFetch } from './capture-transport';
@@ -83,11 +82,26 @@ function onceOffCallback(injector: EnvironmentInjector, action: () => void): voi
   const forget = injector.get(DestroyRef).onDestroy(() => events.unsubscribe());
 }
 
+type CaptureButtonModule = typeof import('./capture-button.component');
+
+// The one place QitsCaptureButton is imported. Dynamic on purpose: ng-packagr splits it into a
+// lazy FESM chunk so dark/standalone and `renderButton: false` apps never download the dock UI
+// (qits-6144).
+const defaultCaptureButtonLoader = (): Promise<CaptureButtonModule> =>
+  import('./capture-button.component');
+let captureButtonLoader: () => Promise<CaptureButtonModule> = defaultCaptureButtonLoader;
+
+/** Test seam: replace the capture button loader to count calls or simulate a failed chunk load. */
+export function setCaptureButtonLoaderForTesting(loader: () => Promise<CaptureButtonModule>): void {
+  captureButtonLoader = loader;
+}
+
 let mounted = false;
+let mounting = false;
 
 /** Whether there is a button to probe for: capture is lit, the app wants one, and none is there. */
 function buttonWanted(): boolean {
-  return !mounted && !!captureRelay() && captureOptions().renderButton;
+  return !mounted && !mounting && !!captureRelay() && captureOptions().renderButton;
 }
 
 /** Exported for specs; not part of the public API. */
@@ -100,19 +114,38 @@ export async function mountCaptureButton(
   if (!relay || !buttonWanted()) {
     return;
   }
-  // The relay proves intent; the OPTIONS probe proves the ingest exists AND is reachable from
-  // this browser (a 404-ing or unreachable target keeps the button hidden instead of doomed).
-  if (!(await captureApiAvailable(relay, fetchFn)) || mounted) {
-    return;
+  mounting = true;
+  try {
+    // The relay proves intent; the OPTIONS probe proves the ingest exists AND is reachable from
+    // this browser (a 404-ing or unreachable target keeps the button hidden instead of doomed).
+    if (!(await captureApiAvailable(relay, fetchFn)) || mounted) {
+      return;
+    }
+    if (appRef.destroyed || environmentInjector.destroyed) {
+      return;
+    }
+    let mod: CaptureButtonModule;
+    try {
+      mod = await captureButtonLoader();
+    } catch {
+      return;
+    }
+    if (mounted || appRef.destroyed || environmentInjector.destroyed) {
+      return;
+    }
+    mounted = true;
+    const ref = createComponent(mod.default, { environmentInjector });
+    // An attached view participates in appRef.tick() — signals + OnPush keep it zoneless-correct.
+    appRef.attachView(ref.hostView);
+    document.body.appendChild(ref.location.nativeElement);
+  } finally {
+    mounting = false;
   }
-  mounted = true;
-  const ref = createComponent(QitsCaptureButton, { environmentInjector });
-  // An attached view participates in appRef.tick() — signals + OnPush keep it zoneless-correct.
-  appRef.attachView(ref.hostView);
-  document.body.appendChild(ref.location.nativeElement);
 }
 
-/** Test seam: the module-level mounted flag would otherwise leak across specs. */
+/** Test seam: the module-level mount guards and loader would otherwise leak across specs. */
 export function resetCaptureButtonMountForTesting(): void {
   mounted = false;
+  mounting = false;
+  captureButtonLoader = defaultCaptureButtonLoader;
 }

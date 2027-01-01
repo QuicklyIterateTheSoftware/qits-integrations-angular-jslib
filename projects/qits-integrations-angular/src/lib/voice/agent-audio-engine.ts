@@ -1,20 +1,20 @@
-import { InjectionToken } from '@angular/core';
 import { MIC_WORKLET_NAME, MIC_WORKLET_PROCESSOR_SOURCE } from './pcm-resampler';
+import type {
+  AgentAudioEngine,
+  AgentAudioErrorDetails,
+  AgentAudioErrorKind,
+  ClassifyMediaErrorOptions,
+} from './voice-tokens';
 
-/** Categorized audio setup/runtime error surfaced by {@link AgentAudioEngine}. */
-export type AgentAudioErrorKind =
-  'unsupported' | 'mic-denied' | 'mic-not-found' | 'mic-failed' | 'playback-failed';
-
-export interface AgentAudioErrorDetails {
-  /** Sanitized browser/DOMException error name (e.g. `NotReadableError`). */
-  readonly errorName?: string;
-  /** Whether `startCapture` retried with plain `{ audio: true }` constraints. */
-  readonly fallbackAttempted?: boolean;
-  /** Voice Live audio stage where the failure occurred. */
-  readonly stage?: string;
-  /** Underlying caught error, if any. */
-  readonly cause?: unknown;
-}
+export {
+  AGENT_AUDIO_ENGINE_FACTORY,
+  QITS_AGENT_AUDIO_ENGINE_FACTORY,
+  type AgentAudioEngine,
+  type AgentAudioEngineFactory,
+  type AgentAudioErrorDetails,
+  type AgentAudioErrorKind,
+  type ClassifyMediaErrorOptions,
+} from './voice-tokens';
 
 export class AgentAudioError extends Error {
   readonly errorName?: string;
@@ -33,39 +33,6 @@ export class AgentAudioError extends Error {
     this.stage = details?.stage;
   }
 }
-
-/** Browser microphone capture + speaker PCM playback engine for one Voice Live session. */
-export interface AgentAudioEngine {
-  /**
-   * Creates and resumes the shared `AudioContext` synchronously inside the button click gesture
-   * so autoplay policies allow immediate speaker playback.
-   */
-  unlock(): void;
-  /** Acquires the browser microphone and starts streaming 16 kHz mono s16le PCM chunks. */
-  startCapture(onChunk: (pcm16kS16Le: Uint8Array) => void): Promise<void>;
-  /** Toggles microphone capture mute without tearing down `AudioContext` or speaker playback. */
-  setMuted?(muted: boolean): void;
-  /** Schedules mono Float32 PCM samples at `sampleRate` Hz for gapless Web Audio playback. */
-  playPcm(samples: Float32Array, sampleRate: number): void;
-  /** Immediately stops and disconnects all queued/playing speaker audio (barge-in clear). */
-  clearPlayback(): void;
-  /** Releases microphone tracks, disconnects audio graph nodes, and closes the `AudioContext`. */
-  dispose(): void;
-}
-
-export type AgentAudioEngineFactory = () => AgentAudioEngine;
-
-/** Injectable factory for {@link AgentAudioEngine}, overridden in jsdom unit specs. */
-export const QITS_AGENT_AUDIO_ENGINE_FACTORY = new InjectionToken<AgentAudioEngineFactory>(
-  'QITS_AGENT_AUDIO_ENGINE_FACTORY',
-  {
-    providedIn: 'root',
-    factory: () => () => new BrowserAgentAudioEngine(),
-  },
-);
-
-/** Alias of {@link QITS_AGENT_AUDIO_ENGINE_FACTORY} for consumers migrating from app-local tokens. */
-export const AGENT_AUDIO_ENGINE_FACTORY = QITS_AGENT_AUDIO_ENGINE_FACTORY;
 
 /** Preferred `getUserMedia` constraints: mono with hardware AEC/NS/AGC at native sample rate. */
 export const PREFERRED_AUDIO_CONSTRAINTS: MediaStreamConstraints = {
@@ -155,10 +122,6 @@ function formatMediaDiagnostic(rawName: string, rawMessage: string): string {
 function isFallbackRetryableError(error: unknown): boolean {
   const name = normalizeDiagnosticText(readErrorStringField(error, 'name'));
   return FALLBACK_RETRYABLE_ERROR_NAMES.has(name);
-}
-
-export interface ClassifyMediaErrorOptions {
-  readonly fallbackAttempted?: boolean;
 }
 
 /**

@@ -1,4 +1,4 @@
-import { DOCUMENT, inject, InjectionToken } from '@angular/core';
+import { DOCUMENT, type Injector } from '@angular/core';
 import {
   BEARER_PROTOCOL,
   WEB_SOCKET_CLOSED,
@@ -6,27 +6,13 @@ import {
 } from '../sign-in/bearer-web-socket';
 import { QitsTokens } from '../sign-in/qits-tokens';
 import { isPlatformSocketUrl, QITS_SIGN_IN } from '../sign-in/sign-in-settings';
+import type { AudioWebSocketFactory, AudioWebSocketLike } from './voice-tokens';
 
-/**
- * Binary WebSocket seam for the agent voice audio bridge (qits-6046, qits-6140). `WebSocketLike` /
- * `BearerWebSocket` only forwards string frames and does not set `binaryType` on its
- * asynchronously constructed browser `WebSocket`, so the audio bridge uses this binary-aware
- * socket factory instead.
- */
-export interface AudioWebSocketLike {
-  readonly url: string;
-  binaryType: BinaryType;
-  onopen: ((event: Event) => void) | null;
-  onmessage: ((event: MessageEvent) => void) | null;
-  onclose: ((event: CloseEvent) => void) | null;
-  onerror: ((event: Event) => void) | null;
-  readonly readyState: number;
-  send(data: BufferSource): void;
-  close(code?: number, reason?: string): void;
-}
-
-/** Opens a binary WebSocket at an absolute `ws://` or `wss://` URL. */
-export type AudioWebSocketFactory = (url: string, protocols?: string[]) => AudioWebSocketLike;
+export {
+  QITS_AUDIO_WEB_SOCKET,
+  type AudioWebSocketFactory,
+  type AudioWebSocketLike,
+} from './voice-tokens';
 
 /**
  * Binary WebSocket that authenticates with the bearer token via `Sec-WebSocket-Protocol:
@@ -115,30 +101,24 @@ function openNativeBinarySocket(url: string, protocols?: string[]): AudioWebSock
 }
 
 /**
- * Injectable factory for binary agent audio bridge WebSockets (qits-6046, qits-6140). When bearer
- * sign-in is configured (`provideQitsBearerSignIn`), opens a {@link BearerBinaryWebSocket} that
- * offers `['qits.bearer', <accessToken>]` on trusted platform URLs and configures
- * `binaryType = 'arraybuffer'`.
+ * Constructs the default binary agent audio bridge WebSocket factory (qits-6046, qits-6140,
+ * qits-6144). When bearer sign-in is configured (`provideQitsBearerSignIn`), opens a
+ * {@link BearerBinaryWebSocket} that offers `['qits.bearer', <accessToken>]` on trusted platform
+ * URLs and configures `binaryType = 'arraybuffer'`; otherwise falls back to native `WebSocket`.
  */
-export const QITS_AUDIO_WEB_SOCKET = new InjectionToken<AudioWebSocketFactory>(
-  'QITS_AUDIO_WEB_SOCKET',
-  {
-    providedIn: 'root',
-    factory: () => {
-      const signIn = inject(QITS_SIGN_IN, { optional: true });
-      const tokens = signIn ? inject(QitsTokens, { optional: true }) : null;
-      if (!signIn || !tokens) return openNativeBinarySocket;
-      const doc = inject(DOCUMENT);
-      return (url, protocols) =>
-        new BearerBinaryWebSocket(
-          url,
-          async () =>
-            isPlatformSocketUrl(url, doc.location?.href ?? '', signIn.platformDomain)
-              ? tokens.accessToken()
-              : null,
-          openNativeBinarySocket,
-          protocols,
-        );
-    },
-  },
-);
+export function createDefaultAudioSocketFactory(injector: Injector): AudioWebSocketFactory {
+  const signIn = injector.get(QITS_SIGN_IN, null);
+  const tokens = signIn ? injector.get(QitsTokens, null) : null;
+  if (!signIn || !tokens) return openNativeBinarySocket;
+  const doc = injector.get(DOCUMENT);
+  return (url, protocols) =>
+    new BearerBinaryWebSocket(
+      url,
+      async () =>
+        isPlatformSocketUrl(url, doc.location?.href ?? '', signIn.platformDomain)
+          ? tokens.accessToken()
+          : null,
+      openNativeBinarySocket,
+      protocols,
+    );
+}

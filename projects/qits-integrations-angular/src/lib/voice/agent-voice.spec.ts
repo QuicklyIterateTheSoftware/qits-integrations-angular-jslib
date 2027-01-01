@@ -1,4 +1,4 @@
-import { DOCUMENT, PLATFORM_ID } from '@angular/core';
+import { DOCUMENT, Injector, PLATFORM_ID } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import {
   BEARER_PROTOCOL,
@@ -25,7 +25,11 @@ import {
   SUPERSEDED_ERROR,
   voiceLiveCommands,
 } from './agent-voice-bridge';
-import { QitsAgentVoiceService } from './agent-voice.service';
+import {
+  QitsAgentVoiceService,
+  resetVoiceRuntimeLoaderForTesting,
+  setVoiceRuntimeLoaderForTesting,
+} from './agent-voice.service';
 import {
   AUDIO_FRAME_DATA,
   AUDIO_FRAME_OPEN,
@@ -37,6 +41,7 @@ import {
 } from './audio-bridge-protocol';
 import {
   BearerBinaryWebSocket,
+  createDefaultAudioSocketFactory,
   QITS_AUDIO_WEB_SOCKET,
   type AudioWebSocketLike,
 } from './audio-socket';
@@ -358,7 +363,7 @@ describe('BrowserAgentAudioEngine.setMuted', () => {
   });
 });
 
-describe('QITS_AUDIO_WEB_SOCKET on private sibling subdomains', () => {
+describe('createDefaultAudioSocketFactory on private sibling subdomains', () => {
   const opened: { url: string; protocols?: string[]; binaryType: BinaryType }[] = [];
 
   beforeEach(() => {
@@ -406,8 +411,11 @@ describe('QITS_AUDIO_WEB_SOCKET on private sibling subdomains', () => {
     TestBed.resetTestingModule();
   });
 
-  it('opens a BearerBinaryWebSocket to workspaces.qits.<domain> and rejects untrusted origins', async () => {
-    const open = TestBed.inject(QITS_AUDIO_WEB_SOCKET);
+  it('keeps voice override tokens factory-less and opens BearerBinaryWebSocket via createDefaultAudioSocketFactory', async () => {
+    expect(TestBed.inject(QITS_AUDIO_WEB_SOCKET, null)).toBeNull();
+    expect(TestBed.inject(QITS_AGENT_AUDIO_ENGINE_FACTORY, null)).toBeNull();
+
+    const open = createDefaultAudioSocketFactory(TestBed.inject(Injector));
     const trusted = open('wss://workspaces.qits.example.org/workspaces/agent/a1/audio');
     expect(trusted).toBeInstanceOf(BearerBinaryWebSocket);
     await vi.waitFor(() => expect(opened).toHaveLength(1));
@@ -469,11 +477,44 @@ describe('QitsAgentVoiceService', () => {
 
   afterEach(() => {
     service.stop({ sendStopCommand: false });
+    resetVoiceRuntimeLoaderForTesting();
     TestBed.resetTestingModule();
     vi.useRealTimers();
   });
 
-  it('starts from dock using no-resize terminal command, supports mute, switches agents cleanly, and falls back on detached terminal stop', async () => {
+  it('never loads the runtime chunk on injection, signal reads, mute no-ops, idle stop, or destroy', () => {
+    const loader = vi.fn(() => import('./voice-runtime'));
+    setVoiceRuntimeLoaderForTesting(loader);
+
+    expect(service.isLoaded()).toBe(false);
+    expect(service.state()).toBe('idle');
+    expect(service.active()).toBe(false);
+    expect(service.live()).toBe(false);
+    expect(service.muted()).toBe(false);
+    expect(service.error()).toBeNull();
+    expect(service.hint()).toBeNull();
+    expect(service.activeAgentId()).toBeNull();
+    expect(service.activeAgentLabel()).toBeNull();
+    expect(service.activeHarness()).toBeNull();
+    expect(service.sessionOrigin()).toBeNull();
+    expect(service.lastAgentId()).toBeNull();
+
+    service.setMuted(true);
+    service.toggleMute();
+    service.stop({ sendStopCommand: true });
+    TestBed.resetTestingModule();
+
+    expect(loader).not.toHaveBeenCalled();
+  });
+
+  it('deduplicates ensureLoaded, unlocks synchronously on warm start, switches agents cleanly, and falls back on detached terminal stop', async () => {
+    const loader = vi.fn(() => import('./voice-runtime'));
+    setVoiceRuntimeLoaderForTesting(loader);
+
+    await Promise.all([service.ensureLoaded(), service.ensureLoaded()]);
+    expect(loader).toHaveBeenCalledTimes(1);
+    expect(service.isLoaded()).toBe(true);
+
     const startA = service.start({
       workspacesOrigin: 'https://workspaces.qits.example.org',
       agentId: 'agent-a',
@@ -556,6 +597,70 @@ describe('QitsAgentVoiceService', () => {
     expect(terminalSockets[2].sent).toEqual([
       JSON.stringify({ type: 'data', data: '/voice hangup\r' }),
     ]);
+    expect(loader).toHaveBeenCalledTimes(1);
+  });
+
+  it('supports cold lazy start, cancels cleanly if stop runs during chunk load, and retries after chunk failure', async () => {
+    let resolveLoad!: (mod: typeof import('./voice-runtime')) => void;
+    let rejectLoad!: (err: Error) => void;
+    const loader = vi
+      .fn<() => Promise<typeof import('./voice-runtime')>>()
+      .mockImplementationOnce(
+        () =>
+          new Promise((_resolve, reject) => {
+            rejectLoad = reject;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveLoad = resolve;
+          }),
+      );
+    setVoiceRuntimeLoaderForTesting(loader);
+
+    // 1. Cold start fails when runtime chunk rejects -> surfaces on state() / error() / lastAgentId().
+    const failedStart = service.start({
+      workspacesOrigin: 'https://workspaces.qits.example.org',
+      agentId: 'agent-fail',
+      harness: 'AGY',
+      sessionOrigin: 'terminal',
+    });
+    rejectLoad(new Error('offline chunk'));
+    await failedStart;
+    expect(service.state()).toBe('error');
+    expect(service.error()).toBe('offline chunk');
+    expect(service.lastAgentId()).toBe('agent-fail');
+    expect(service.isLoaded()).toBe(false);
+
+    // 2. Retry cold start, then cancel via stop() while chunk is still in flight.
+    const cancelledStart = service.start({
+      workspacesOrigin: 'https://workspaces.qits.example.org',
+      agentId: 'agent-cancelled',
+      harness: 'AGY',
+      sessionOrigin: 'terminal',
+    });
+    service.stop({ sendStopCommand: true });
+    resolveLoad(await import('./voice-runtime'));
+    await cancelledStart;
+    expect(service.isLoaded()).toBe(true);
+    expect(service.state()).toBe('idle');
+    expect(service.active()).toBe(false);
+    expect(engines).toHaveLength(0);
+    expect(audioSockets).toHaveLength(0);
+
+    // 3. Subsequent start runs synchronously on the now-loaded runtime.
+    const okStart = service.start({
+      workspacesOrigin: 'https://workspaces.qits.example.org',
+      agentId: 'agent-ok',
+      harness: 'CLAUDE',
+      sessionOrigin: 'terminal',
+    });
+    expect(engines).toHaveLength(1);
+    expect(engines[0].unlocked).toBe(true);
+    await okStart;
+    expect(audioSockets).toHaveLength(1);
+    expect(loader).toHaveBeenCalledTimes(2);
   });
 });
 

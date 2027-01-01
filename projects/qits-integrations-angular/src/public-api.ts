@@ -180,95 +180,32 @@ export { QitsEntityList } from './lib/data-marks/qits-entity-list.directive';
 export { QitsEntity } from './lib/data-marks/qits-entity.directive';
 export { QitsField } from './lib/data-marks/qits-field.directive';
 export {
-  floatToInt16,
-  MIC_CHUNK_BYTES,
-  MIC_CHUNK_SAMPLES,
-  MIC_TARGET_SAMPLE_RATE,
-  MIC_WORKLET_NAME,
-  MIC_WORKLET_PROCESSOR_SOURCE,
-  Pcm16kResampler,
-} from './lib/voice/pcm-resampler';
-export {
-  AUDIO_FRAME_CLOSE,
-  AUDIO_FRAME_DATA,
-  AUDIO_FRAME_OPEN,
-  AUDIO_FRAME_RESET,
-  AUDIO_MAX_CONCURRENT_STREAMS,
-  AUDIO_MAX_DATA_PAYLOAD,
-  AUDIO_MAX_RESET_REASON_BYTES,
-  AUDIO_OUTER_HEADER_BYTES,
-  decodeOuterFrame,
-  decodeS16LeToFloat32,
-  encodeMicwireErr,
-  encodeMicwireFrame,
-  encodeMicwireOk,
-  encodeOuterDataChunks,
-  encodeOuterFrame,
-  encodeOuterReset,
-  matchesMicwirePrefix,
-  MICWIRE_FRAME_AUDIO,
-  MICWIRE_FRAME_CLEAR,
-  MICWIRE_HEADER_BYTES,
-  MICWIRE_MAX_ERR_REASON_BYTES,
-  MICWIRE_MAX_FRAME_PAYLOAD,
-  MICWIRE_MAX_HELLO_LINE_BYTES,
-  MICWIRE_MAX_RATE,
-  MICWIRE_MIN_RATE,
-  MICWIRE_PREFIX,
-  MICWIRE_PROTOCOL,
-  MicwireSpeakerParser,
-  parseSpeakerHello,
-  truncateUtf8,
-} from './lib/voice/audio-bridge-protocol';
+  AGENT_AUDIO_ENGINE_FACTORY,
+  QITS_AGENT_AUDIO_ENGINE_FACTORY,
+  QITS_AUDIO_WEB_SOCKET,
+} from './lib/voice/voice-tokens';
+export type {
+  AgentAudioEngine,
+  AgentAudioEngineFactory,
+  AgentAudioErrorDetails,
+  AgentAudioErrorKind,
+  AudioWebSocketFactory,
+  AudioWebSocketLike,
+  ClassifyMediaErrorOptions,
+  VoiceBridgeState,
+  VoiceLiveHarness,
+} from './lib/voice/voice-tokens';
 export type {
   MicwireSpeakerEvent,
   OuterAudioFrame,
   OuterAudioFrameKind,
   SpeakerHelloResult,
 } from './lib/voice/audio-bridge-protocol';
-export {
-  AGENT_AUDIO_ENGINE_FACTORY,
-  AgentAudioError,
-  BrowserAgentAudioEngine,
-  classifyMediaError,
-  FALLBACK_AUDIO_CONSTRAINTS,
-  PREFERRED_AUDIO_CONSTRAINTS,
-  QITS_AGENT_AUDIO_ENGINE_FACTORY,
-} from './lib/voice/agent-audio-engine';
-export type {
-  AgentAudioEngine,
-  AgentAudioEngineFactory,
-  AgentAudioErrorDetails,
-  AgentAudioErrorKind,
-  ClassifyMediaErrorOptions,
-} from './lib/voice/agent-audio-engine';
-export { BearerBinaryWebSocket, QITS_AUDIO_WEB_SOCKET } from './lib/voice/audio-socket';
-export type { AudioWebSocketFactory, AudioWebSocketLike } from './lib/voice/audio-socket';
-export {
-  agentAudioSocketUrl,
-  AgentVoiceBridge,
-  CLAUDE_NO_OPEN_HINT,
-  isVoiceLiveHarness,
-  MIC_CLASSIFICATION_DELAY_MS,
-  NO_OPEN_HINT,
-  NO_OPEN_HINT_DELAY_MS,
-  SUPERSEDED_ERROR,
-  VOICE_LIVE_TRACER_NAME,
-  voiceLiveCommands,
-} from './lib/voice/agent-voice-bridge';
 export type {
   VoiceBridgeStartOptions,
-  VoiceBridgeState,
   VoiceBridgeStopOptions,
   VoiceLiveCommands,
-  VoiceLiveHarness,
 } from './lib/voice/agent-voice-bridge';
-export {
-  agentRawTerminalSocketUrl,
-  sendAgentTerminalCommand,
-  TERMINAL_COMMAND_CLOSE_DELAY_MS,
-  TERMINAL_COMMAND_TIMEOUT_MS,
-} from './lib/voice/terminal-command';
 export type { SendAgentTerminalCommandOptions } from './lib/voice/terminal-command';
 export { QitsAgentVoiceService } from './lib/voice/agent-voice.service';
 export type {
@@ -276,5 +213,4 @@ export type {
   QitsVoiceStartOptions,
   QitsVoiceStopOptions,
 } from './lib/voice/agent-voice.service';
-export { filterVoiceLiveAgents } from './lib/voice/voice-agents';
 export type { QitsListedVoiceAgent, QitsVoiceAgent } from './lib/voice/voice-agents';
