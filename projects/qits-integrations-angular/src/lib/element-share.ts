@@ -7,7 +7,7 @@ export interface QitsElementShareTarget {
   readonly detail?: string;
 }
 
-/** An element-only PNG screenshot produced by {@link captureElementScreenshot}. */
+/** An element-only PNG screenshot (and optional frozen HTML snapshot) produced by {@link captureElementScreenshot}. */
 export interface QitsElementScreenshot {
   readonly mimeType: 'image/png';
   readonly dataBase64: string;
@@ -17,6 +17,12 @@ export interface QitsElementScreenshot {
   readonly tag: string;
   readonly selector: string;
   readonly url: string;
+  /** Self-contained, redacted, scriptless HTML5 document wrapping the normalized frozen element. */
+  readonly html?: string;
+  /** Resolved opaque ancestor backdrop CSS color (fallback `#ffffff`). */
+  readonly backdropColor?: string;
+  /** Resolved color scheme from computed `color-scheme` or backdrop luminance. */
+  readonly colorScheme?: 'light' | 'dark';
 }
 
 /** Payload passed to {@link QitsElementShareHandler.send} when the user confirms the preview. */

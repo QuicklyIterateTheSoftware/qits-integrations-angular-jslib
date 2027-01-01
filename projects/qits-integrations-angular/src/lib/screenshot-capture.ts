@@ -1,5 +1,6 @@
+import { DEFAULT_MAX_DOM_BYTES } from './capture-config';
 import type { CaptureScreenshot } from './capture-payload';
-import { DATA_QITS_CAPTURE_REDACT, freezeDocument } from './document-freeze';
+import { DATA_QITS_CAPTURE_REDACT, freezeDocument, freezeElementClone } from './document-freeze';
 import { selectorFor } from './element-selector';
 import type { QitsElementScreenshot } from './element-share';
 
@@ -7,7 +8,33 @@ const SVG_NS = 'http://www.w3.org/2000/svg';
 const XHTML_NS = 'http://www.w3.org/1999/xhtml';
 const PNG_DATA_URL_PREFIX = 'data:image/png;base64,';
 const MAX_ELEMENT_EDGE_PX = 4096;
+const MAX_ELEMENT_HTML_BYTES = 4 * 1024 * 1024;
 const CSS_IMPORT_RULE = 3;
+
+const BLOCKED_HTML_TAGS = new Set([
+  'script',
+  'noscript',
+  'iframe',
+  'frame',
+  'frameset',
+  'object',
+  'embed',
+  'applet',
+  'base',
+  'style',
+  'link',
+  'meta',
+]);
+const URL_ATTRIBUTES = new Set([
+  'href',
+  'src',
+  'xlink:href',
+  'action',
+  'formaction',
+  'poster',
+  'data',
+]);
+const TABLE_SECTION_TAGS = new Set(['thead', 'tbody', 'tfoot', 'caption', 'colgroup']);
 
 const REDACT_SELECTOR = `[${DATA_QITS_CAPTURE_REDACT}]`;
 const REDACTED_PLACEHOLDER = '[redacted]';
@@ -198,7 +225,6 @@ export async function captureElementScreenshot(
   element: Element,
   options?: { maxBytes?: number },
 ): Promise<QitsElementScreenshot | undefined> {
-  void options;
   const doc = element.ownerDocument;
   const view = doc?.defaultView;
   if (!view || !doc.body || !doc.documentElement) {
@@ -332,7 +358,8 @@ export async function captureElementScreenshot(
     }
     ctx.scale(dpr, dpr);
 
-    for (const bg of collectBackdropColors(element, view)) {
+    const backdropLayers = collectBackdropColors(element, view);
+    for (const bg of backdropLayers) {
       ctx.fillStyle = bg;
       ctx.fillRect(0, 0, cssWidth, cssHeight);
     }
@@ -346,6 +373,13 @@ export async function captureElementScreenshot(
     if (!dataBase64) {
       return undefined;
     }
+    const { color: backdropColor, rgb: backdropRgb } = resolveBackdropColor(backdropLayers, doc);
+    const colorScheme = resolveColorScheme(element, view, backdropRgb);
+    const html = buildFrozenElementHtml(element, {
+      maxBytes: options?.maxBytes,
+      backdropColor,
+      colorScheme,
+    });
     return {
       mimeType: 'image/png',
       dataBase64,
@@ -355,6 +389,9 @@ export async function captureElementScreenshot(
       tag: element.tagName.toLowerCase(),
       selector: selectorFor(element),
       url: view.location?.href ?? doc.URL ?? '',
+      ...(html !== undefined ? { html } : {}),
+      backdropColor,
+      colorScheme,
     };
   } catch (err) {
     console.warn('qits capture: element screenshot rendering failed', err);
@@ -1035,4 +1072,475 @@ function base64ToBlob(base64: string, mimeType: string): Blob {
     bytes[i] = binary.charCodeAt(i);
   }
   return new Blob([bytes], { type: mimeType });
+}
+
+function buildFrozenElementHtml(
+  element: Element,
+  options: {
+    maxBytes?: number;
+    backdropColor: string;
+    colorScheme: 'light' | 'dark';
+  },
+): string | undefined {
+  const maxBytes =
+    options.maxBytes !== undefined && Number.isFinite(options.maxBytes) && options.maxBytes > 0
+      ? Math.min(Math.floor(options.maxBytes), MAX_ELEMENT_HTML_BYTES)
+      : Math.min(DEFAULT_MAX_DOM_BYTES, MAX_ELEMENT_HTML_BYTES);
+
+  const headPrefix =
+    `<!doctype html><html style="color-scheme: ${options.colorScheme};">` +
+    `<head><meta charset="utf-8"><style>html,body{margin:0;padding:0;background:${options.backdropColor};}</style></head>`;
+  const suffix = '</body></html>';
+  const encoder = new TextEncoder();
+  const wrapperBytes = encoder.encode(`${headPrefix}<body>${suffix}`).length;
+  const freezeBudget = Math.max(0, maxBytes - wrapperBytes);
+  if (freezeBudget <= 0) {
+    return undefined;
+  }
+
+  const frozen = freezeElementClone(element, { maxBytes: freezeBudget });
+  if (!frozen) {
+    return undefined;
+  }
+  if (!sanitizeFrozenElementClone(frozen.element)) {
+    return undefined;
+  }
+  const { bodyStyle, bodyHtml } = serializeFrozenElementForBody(frozen.element);
+  const openBody = bodyStyle ? `<body style="${escapeHtmlAttr(bodyStyle)}">` : '<body>';
+  const html = `${headPrefix}${openBody}${bodyHtml}${suffix}`;
+  if (encoder.encode(html).length > MAX_ELEMENT_HTML_BYTES) {
+    return undefined;
+  }
+  return html;
+}
+
+function sanitizeFrozenElementClone(root: Element): boolean {
+  if (BLOCKED_HTML_TAGS.has(root.localName.toLowerCase())) {
+    return false;
+  }
+  sanitizeElementNode(root, true);
+  return true;
+}
+
+function sanitizeElementNode(el: Element, isRoot: boolean): void {
+  if (!isRoot && BLOCKED_HTML_TAGS.has(el.localName.toLowerCase())) {
+    el.remove();
+    return;
+  }
+  for (const attr of Array.from(el.attributes)) {
+    const name = attr.name.toLowerCase();
+    const local = attr.localName.toLowerCase();
+    if (
+      name.startsWith('on') ||
+      local.startsWith('on') ||
+      name === 'srcdoc' ||
+      local === 'srcdoc'
+    ) {
+      removeAttributeEverywhere(el, attr);
+      continue;
+    }
+    if (name === 'srcset' || local === 'srcset') {
+      if (!isSafeSrcset(attr.value)) {
+        removeAttributeEverywhere(el, attr);
+      }
+      continue;
+    }
+    if (URL_ATTRIBUTES.has(name) || URL_ATTRIBUTES.has(local)) {
+      if (!isSafeSnapshotUrl(attr.value)) {
+        removeAttributeEverywhere(el, attr);
+      }
+      continue;
+    }
+    if (name === 'style') {
+      const sanitized = sanitizeInlineStyle(attr.value);
+      if (sanitized) {
+        el.setAttribute('style', sanitized);
+      } else {
+        el.removeAttribute('style');
+      }
+    }
+  }
+  for (const child of Array.from(el.children)) {
+    sanitizeElementNode(child, false);
+  }
+}
+
+function removeAttributeEverywhere(el: Element, attr: Attr): void {
+  if (attr.namespaceURI) {
+    el.removeAttributeNS(attr.namespaceURI, attr.localName);
+  }
+  el.removeAttribute(attr.name);
+}
+
+function isSafeSnapshotUrl(raw: string): boolean {
+  // Strip ASCII control characters and whitespace that browsers ignore inside URI schemes.
+  let compact = '';
+  for (let i = 0; i < raw.length; i++) {
+    if (raw.charCodeAt(i) > 0x20) {
+      compact += raw[i];
+    }
+  }
+  if (!compact) {
+    return false;
+  }
+  const lower = compact.toLowerCase();
+  if (lower.startsWith('#')) {
+    return true;
+  }
+  return (
+    /^data:image\/(?:png|jpeg|webp|gif);/.test(lower) || /^data:font\/[a-z0-9.+-]+;/.test(lower)
+  );
+}
+
+function isSafeSrcset(raw: string): boolean {
+  let rest = raw.trim();
+  if (!rest) {
+    return false;
+  }
+  while (rest.length > 0) {
+    const match = /^(data:[^,\s]+,[^\s,]+|[^\s,]+)(?:\s+[^\s,]+)?(?:\s*,\s*|$)/i.exec(rest);
+    if (!match) {
+      return false;
+    }
+    if (!isSafeSnapshotUrl(match[1])) {
+      return false;
+    }
+    rest = rest.slice(match[0].length);
+  }
+  return true;
+}
+
+function sanitizeInlineStyle(raw: string): string {
+  const decls = splitCssDeclarations(raw);
+  const kept: string[] = [];
+  for (const decl of decls) {
+    const cleaned = stripCssComments(decl).trim();
+    if (!cleaned) {
+      continue;
+    }
+    if (
+      /@import\b/i.test(cleaned) ||
+      /expression\s*\(/i.test(cleaned) ||
+      /-moz-binding\b/i.test(cleaned) ||
+      /\b(?:javascript|vbscript)\s*:/i.test(cleaned)
+    ) {
+      continue;
+    }
+    const safeDecl = sanitizeCssUrls(cleaned);
+    if (safeDecl !== null) {
+      kept.push(safeDecl);
+    }
+  }
+  return kept.join('; ');
+}
+
+function sanitizeCssUrls(decl: string): string | null {
+  let out = '';
+  let i = 0;
+  let quote: '"' | "'" | null = null;
+  let escaped = false;
+  while (i < decl.length) {
+    const ch = decl[i];
+    if (escaped) {
+      out += ch;
+      escaped = false;
+      i++;
+      continue;
+    }
+    if (ch === '\\') {
+      out += ch;
+      escaped = true;
+      i++;
+      continue;
+    }
+    if (quote) {
+      out += ch;
+      if (ch === quote) {
+        quote = null;
+      }
+      i++;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      out += ch;
+      i++;
+      continue;
+    }
+    const urlHead = /^url\s*\(/i.exec(decl.slice(i));
+    if (urlHead) {
+      const start = i;
+      let cursor = i + urlHead[0].length;
+      let depth = 1;
+      let innerQuote: '"' | "'" | null = null;
+      let innerEscaped = false;
+      while (cursor < decl.length && depth > 0) {
+        const c = decl[cursor];
+        if (innerEscaped) {
+          innerEscaped = false;
+        } else if (c === '\\') {
+          innerEscaped = true;
+        } else if (innerQuote) {
+          if (c === innerQuote) {
+            innerQuote = null;
+          }
+        } else if (c === '"' || c === "'") {
+          innerQuote = c;
+        } else if (c === '(') {
+          depth++;
+        } else if (c === ')') {
+          depth--;
+        }
+        cursor++;
+      }
+      if (depth !== 0) {
+        return null;
+      }
+      const rawInner = decl.slice(i + urlHead[0].length, cursor - 1).trim();
+      const unquoted =
+        (rawInner.startsWith('"') && rawInner.endsWith('"')) ||
+        (rawInner.startsWith("'") && rawInner.endsWith("'"))
+          ? rawInner.slice(1, -1)
+          : rawInner;
+      out += isSafeSnapshotUrl(unquoted) ? decl.slice(start, cursor) : 'none';
+      i = cursor;
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
+function splitCssDeclarations(css: string): string[] {
+  const parts: string[] = [];
+  let start = 0;
+  let quote: '"' | "'" | null = null;
+  let parenDepth = 0;
+  let escaped = false;
+  for (let i = 0; i < css.length; i++) {
+    const ch = css[i];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\') {
+      escaped = true;
+      continue;
+    }
+    if (quote) {
+      if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === '(') {
+      parenDepth++;
+    } else if (ch === ')' && parenDepth > 0) {
+      parenDepth--;
+    } else if (ch === ';' && parenDepth === 0) {
+      parts.push(css.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(css.slice(start));
+  return parts;
+}
+
+function stripCssComments(css: string): string {
+  let out = '';
+  let quote: '"' | "'" | null = null;
+  let escaped = false;
+  for (let i = 0; i < css.length; i++) {
+    const ch = css[i];
+    if (escaped) {
+      out += ch;
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\') {
+      out += ch;
+      escaped = true;
+      continue;
+    }
+    if (quote) {
+      out += ch;
+      if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      out += ch;
+      continue;
+    }
+    if (ch === '/' && css[i + 1] === '*') {
+      const end = css.indexOf('*/', i + 2);
+      if (end === -1) {
+        break;
+      }
+      i = end + 1;
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+function serializeFrozenElementForBody(el: Element): { bodyStyle?: string; bodyHtml: string } {
+  if (el.namespaceURI === SVG_NS && el.localName !== 'svg') {
+    return { bodyHtml: `<svg xmlns="${SVG_NS}">${el.outerHTML}</svg>` };
+  }
+  const tag = el.localName.toLowerCase();
+  if (tag === 'td' || tag === 'th') {
+    return { bodyHtml: `<table><tbody><tr>${el.outerHTML}</tr></tbody></table>` };
+  }
+  if (tag === 'tr') {
+    if (el.children.length === 0 && el.hasAttribute(DATA_QITS_CAPTURE_REDACT)) {
+      const cell = el.ownerDocument.createElement('td');
+      cell.textContent = el.textContent ?? REDACTED_PLACEHOLDER;
+      el.textContent = '';
+      el.appendChild(cell);
+    }
+    return { bodyHtml: `<table><tbody>${el.outerHTML}</tbody></table>` };
+  }
+  if (TABLE_SECTION_TAGS.has(tag)) {
+    return { bodyHtml: `<table>${el.outerHTML}</table>` };
+  }
+  if (tag === 'col') {
+    return { bodyHtml: `<table><colgroup>${el.outerHTML}</colgroup></table>` };
+  }
+  if (tag === 'body') {
+    return {
+      bodyStyle: el.getAttribute('style') ?? undefined,
+      bodyHtml: el.innerHTML,
+    };
+  }
+  if (tag === 'html') {
+    const body = Array.from(el.children).find((c) => c.localName.toLowerCase() === 'body');
+    return {
+      bodyStyle: body?.getAttribute('style') ?? undefined,
+      bodyHtml: body ? body.innerHTML : el.innerHTML,
+    };
+  }
+  return { bodyHtml: el.outerHTML };
+}
+
+function escapeHtmlAttr(value: string): string {
+  return value.replace(/&/g, '&amp;').replace(/"/g, '&quot;');
+}
+
+function resolveBackdropColor(
+  backdropLayers: readonly string[],
+  doc: Document,
+): { color: string; rgb: [number, number, number] } {
+  if (backdropLayers.length === 0) {
+    return { color: '#ffffff', rgb: [255, 255, 255] };
+  }
+  if (backdropLayers.length === 1) {
+    const single = backdropLayers[0].trim();
+    const rgb = parseRgbColor(single);
+    if (rgb && isSafeCssColorLiteral(single)) {
+      return { color: single, rgb };
+    }
+  }
+  try {
+    const sample = doc.createElement('canvas');
+    sample.width = 1;
+    sample.height = 1;
+    const sctx = sample.getContext('2d');
+    if (sctx && typeof sctx.getImageData === 'function') {
+      for (const layer of backdropLayers) {
+        sctx.fillStyle = layer;
+        sctx.fillRect(0, 0, 1, 1);
+      }
+      const data = sctx.getImageData(0, 0, 1, 1).data;
+      if (data.length >= 4 && data[3] > 0) {
+        const rgb: [number, number, number] = [data[0], data[1], data[2]];
+        return { color: `rgb(${rgb[0]}, ${rgb[1]}, ${rgb[2]})`, rgb };
+      }
+    }
+  } catch {
+    // Fall back to the base opaque layer below.
+  }
+  const base = backdropLayers[0].trim();
+  const baseRgb = parseRgbColor(base);
+  if (baseRgb && isSafeCssColorLiteral(base)) {
+    return { color: base, rgb: baseRgb };
+  }
+  return { color: '#ffffff', rgb: [255, 255, 255] };
+}
+
+function isSafeCssColorLiteral(color: string): boolean {
+  return (
+    color.length > 0 && !/[;{}<>\\]|url\s*\(|@import|expression\s*\(|-moz-binding/i.test(color)
+  );
+}
+
+function parseRgbColor(color: string): [number, number, number] | null {
+  const normalized = color.trim().toLowerCase();
+  const hexMatch = /^#([0-9a-f]{3}|[0-9a-f]{6})$/.exec(normalized);
+  if (hexMatch) {
+    const hex = hexMatch[1];
+    if (hex.length === 3) {
+      return [
+        parseInt(hex[0] + hex[0], 16),
+        parseInt(hex[1] + hex[1], 16),
+        parseInt(hex[2] + hex[2], 16),
+      ];
+    }
+    return [
+      parseInt(hex.slice(0, 2), 16),
+      parseInt(hex.slice(2, 4), 16),
+      parseInt(hex.slice(4, 6), 16),
+    ];
+  }
+  const rgbMatch =
+    /^rgba?\(\s*(\d+(?:\.\d+)?)\s*[,\s]\s*(\d+(?:\.\d+)?)\s*[,\s]\s*(\d+(?:\.\d+)?)(?:\s*[,/]\s*[\d.%]+)?\s*\)$/.exec(
+      normalized,
+    );
+  if (rgbMatch) {
+    return [
+      Math.max(0, Math.min(255, Math.round(parseFloat(rgbMatch[1])))),
+      Math.max(0, Math.min(255, Math.round(parseFloat(rgbMatch[2])))),
+      Math.max(0, Math.min(255, Math.round(parseFloat(rgbMatch[3])))),
+    ];
+  }
+  return null;
+}
+
+function resolveColorScheme(
+  element: Element,
+  view: Window,
+  backdropRgb: readonly [number, number, number],
+): 'light' | 'dark' {
+  const computedScheme =
+    view.getComputedStyle(element).getPropertyValue('color-scheme').trim().toLowerCase() ||
+    view.getComputedStyle(element).colorScheme?.trim().toLowerCase() ||
+    '';
+  if (computedScheme) {
+    const tokens = computedScheme.split(/\s+/).filter((t) => t !== 'only');
+    const hasDark = tokens.includes('dark');
+    const hasLight = tokens.includes('light');
+    if (hasDark && !hasLight) {
+      return 'dark';
+    }
+    if (hasLight && !hasDark) {
+      return 'light';
+    }
+  }
+  return relativeLuminance(backdropRgb[0], backdropRgb[1], backdropRgb[2]) < 0.179
+    ? 'dark'
+    : 'light';
+}
+
+function relativeLuminance(r: number, g: number, b: number): number {
+  const toLinear = (c: number): number => {
+    const s = c / 255;
+    return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+  };
+  return 0.2126 * toLinear(r) + 0.7152 * toLinear(g) + 0.0722 * toLinear(b);
 }

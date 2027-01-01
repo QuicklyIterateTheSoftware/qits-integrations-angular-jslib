@@ -657,4 +657,117 @@ describe('captureElementScreenshot', () => {
     expect(shot).toBeUndefined();
     expect(warn).toHaveBeenCalledTimes(1);
   });
+
+  it('returns redacted, scriptless frozen HTML with backdropColor and colorScheme matching the rendered element', async () => {
+    const iframe = await frameWith(
+      '<!doctype html><html data-theme="dark"><head><style>' +
+        'body { margin: 0; background: rgb(16, 24, 40); padding: 12px; color: rgb(248, 250, 252); }' +
+        '#card { width: 180px; padding: 10px; background: rgb(30, 41, 59); border-radius: 6px; }' +
+        '.accent { color: rgb(96, 165, 250); font-weight: 700; }' +
+        '</style></head><body>' +
+        '<div id="card" onclick="window.__ran = true">' +
+        '  <script>window.__ran = true;</script>' +
+        '  <span class="accent">Pitchable</span>' +
+        '  <a id="bad-js" href="javascript:alert(1)">JS</a>' +
+        '  <a id="bad-vbs" href="vbscript:msgbox(1)">VBS</a>' +
+        '  <a id="bad-html" href="data:text/html,<script>alert(1)</script>">HTML</a>' +
+        '  <a id="ok-frag" href="#section-1">Frag</a>' +
+        '  <svg width="16" height="16" onload="alert(1)"><a xlink:href="javascript:alert(2)"><rect width="16" height="16" /></a></svg>' +
+        '</div></body></html>',
+    );
+    const card = iframe.contentDocument!.getElementById('card')!;
+
+    const shot = await captureElementScreenshot(card);
+    expect(shot).toBeDefined();
+    expect(shot!.backdropColor).toBe('rgb(16, 24, 40)');
+    expect(shot!.colorScheme).toBe('dark');
+    expect(shot!.html).toBeDefined();
+
+    const html = shot!.html!;
+    expect(html.startsWith('<!doctype html><html style="color-scheme: dark;">')).toBe(true);
+    expect(html).toContain('background:rgb(16, 24, 40);');
+    expect(html).not.toMatch(/<script/i);
+    expect(html).not.toMatch(/\son[a-z]+\s*=/i);
+    expect(html).not.toMatch(/javascript:/i);
+    expect(html).not.toMatch(/vbscript:/i);
+    expect(html).not.toMatch(/data:text\/html/i);
+
+    // Round-trip render inside a stylesheet-free iframe to verify inline frozen styles survive.
+    const rendered = await frameWith(html);
+    const rdoc = rendered.contentDocument!;
+    const rview = rdoc.defaultView!;
+    expect(rview.getComputedStyle(rdoc.body).backgroundColor).toBe('rgb(16, 24, 40)');
+    const accent = rdoc.querySelector('.accent')!;
+    expect(rview.getComputedStyle(accent).color).toBe('rgb(96, 165, 250)');
+    expect(rview.getComputedStyle(accent).fontWeight).toBe('700');
+    expect(rdoc.getElementById('bad-js')?.hasAttribute('href')).toBe(false);
+    expect(rdoc.getElementById('bad-vbs')?.hasAttribute('href')).toBe(false);
+    expect(rdoc.getElementById('bad-html')?.hasAttribute('href')).toBe(false);
+    expect(rdoc.getElementById('ok-frag')?.getAttribute('href')).toBe('#section-1');
+    expect(rdoc.querySelector('script')).toBeNull();
+  });
+
+  it('redacts data-qits-capture-redact on self, ancestors, and descendants in frozen HTML', async () => {
+    const secretSelf = ['self', 'tok', '101'].join('-');
+    const secretDesc = ['desc', 'tok', '202'].join('-');
+    const secretAnc = ['anc', 'tok', '303'].join('-');
+    const iframe = await frameWith(
+      '<style>' +
+        'body { margin: 0; background: rgb(255, 255, 255); }' +
+        '.box { width: 140px; height: 40px; color: rgb(15, 23, 42); }' +
+        '</style>' +
+        `<div id="self-r" class="box" data-raw="${secretSelf}" ${DATA_QITS_CAPTURE_REDACT}><code>${secretSelf}</code></div>` +
+        `<div id="host-r" class="box"><span>Safe</span><span data-raw="${secretDesc}" ${DATA_QITS_CAPTURE_REDACT}>${secretDesc}</span></div>` +
+        `<div ${DATA_QITS_CAPTURE_REDACT}><div id="anc-r" class="box" title="${secretAnc}">${secretAnc}</div></div>`,
+    );
+    const doc = iframe.contentDocument!;
+
+    for (const [id, secret] of [
+      ['self-r', secretSelf],
+      ['host-r', secretDesc],
+      ['anc-r', secretAnc],
+    ] as const) {
+      const shot = await captureElementScreenshot(doc.getElementById(id)!);
+      expect(shot).toBeDefined();
+      expect(shot!.html).toBeDefined();
+      expect(shot!.html).not.toContain(secret);
+      expect(shot!.html).toContain(DATA_QITS_CAPTURE_REDACT);
+      expect(shot!.html).toContain('[redacted]');
+    }
+
+    const hostShot = await captureElementScreenshot(doc.getElementById('host-r')!);
+    expect(hostShot!.html).toContain('Safe');
+  });
+
+  it('wraps <tr>, <td>, and <th> frozen HTML roots in <table><tbody>...</tbody></table> so HTML5 parsing preserves them', async () => {
+    const iframe = await frameWith(
+      '<style>' +
+        'body { margin: 0; background: rgb(255, 255, 255); }' +
+        'table { border-collapse: collapse; }' +
+        'th, td { width: 80px; height: 32px; background: rgb(22, 163, 74); color: rgb(255, 255, 255); }' +
+        '</style>' +
+        '<table><tbody><tr id="row"><th id="hdr">H</th><td id="cell">OK</td></tr></tbody></table>',
+    );
+    const doc = iframe.contentDocument!;
+
+    for (const [id, selector] of [
+      ['row', 'table > tbody > tr#row'],
+      ['hdr', 'table > tbody > tr > th#hdr'],
+      ['cell', 'table > tbody > tr > td#cell'],
+    ] as const) {
+      const shot = await captureElementScreenshot(doc.getElementById(id)!);
+      expect(shot).toBeDefined();
+      expect(shot!.html).toBeDefined();
+      expect(shot!.html).toContain('<table><tbody>');
+      expect(shot!.html).toContain('</tbody></table>');
+
+      const rendered = await frameWith(shot!.html!);
+      const rdoc = rendered.contentDocument!;
+      const el = rdoc.body.querySelector(selector);
+      expect(el).not.toBeNull();
+      if (id !== 'row') {
+        expect(rdoc.defaultView!.getComputedStyle(el!).backgroundColor).toBe('rgb(22, 163, 74)');
+      }
+    }
+  });
 });
