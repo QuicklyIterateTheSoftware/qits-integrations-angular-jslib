@@ -1,6 +1,14 @@
 export const REFINER_ASSIGNEE = 'refiner';
 
 const CLOSED_STATUSES = new Set(['DONE', 'DROPPED', 'RESOLVED']);
+const ACTIVE_WORKER_STATES = new Set(['STARTED', 'WORKING']);
+const ACTIVE_WORKER_RUN_STATES = new Set(['RUNNING', 'QUEUED']);
+
+export interface QitsActiveWorker {
+  readonly id: string | null;
+  readonly name: string;
+  readonly createdAt: string | null;
+}
 
 export interface QitsRefinerWorkSummary {
   readonly qualifiedId: string;
@@ -194,6 +202,106 @@ export function formatReleaseToast(qualifiedId: string, status?: string | null):
     return `Released ${qualifiedId} to Ready for Dev`;
   }
   return `Unassigned Refiner from ${qualifiedId}`;
+}
+
+export function formatAssignToast(qualifiedId: string, workerName: string): string {
+  return `Assigned ${qualifiedId} to ${workerName}`;
+}
+
+interface RawPlatformWorker {
+  readonly id?: unknown;
+  readonly name?: unknown;
+  readonly state?: unknown;
+  readonly runState?: unknown;
+  readonly createdAt?: unknown;
+  readonly endingAt?: unknown;
+  readonly startRefusal?: unknown;
+}
+
+interface CandidateWorker extends QitsActiveWorker {
+  readonly createdAtMs: number | null;
+}
+
+function parseTimestampMs(value: string | null): number | null {
+  if (!value) {
+    return null;
+  }
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+function compareWorkerNamesDesc(a: string, b: string): number {
+  const matchA = /^worker-(\d+)$/i.exec(a);
+  const matchB = /^worker-(\d+)$/i.exec(b);
+  if (matchA && matchB) {
+    const diff = Number(matchB[1]) - Number(matchA[1]);
+    if (diff !== 0) {
+      return diff;
+    }
+  }
+  return b.localeCompare(a, undefined, { numeric: true, sensitivity: 'base' });
+}
+
+function compareCandidatesNewestFirst(a: CandidateWorker, b: CandidateWorker): number {
+  if (a.createdAtMs !== null && b.createdAtMs !== null && a.createdAtMs !== b.createdAtMs) {
+    return b.createdAtMs - a.createdAtMs;
+  }
+  return compareWorkerNamesDesc(a.name, b.name);
+}
+
+/**
+ * Parses `GET /projects/api/workers` responses and selects the newest active non-ending worker
+ * (state `STARTED` or `WORKING`, not `STOPPED`, no `endingAt`, no `startRefusal`), ordered by
+ * `createdAt` descending with natural numeric worker-name tie-breaking.
+ */
+export function parseLatestActiveWorker(body: unknown): QitsActiveWorker | null {
+  const rawWorkers =
+    body && typeof body === 'object' && Array.isArray((body as { workers?: unknown }).workers)
+      ? ((body as { workers: readonly RawPlatformWorker[] }).workers ?? [])
+      : [];
+
+  const candidates: CandidateWorker[] = [];
+  for (const raw of rawWorkers) {
+    if (!raw || typeof raw !== 'object') {
+      continue;
+    }
+    const name = nonEmptyString(raw.name);
+    if (!name) {
+      continue;
+    }
+    const state = nonEmptyString(raw.state)?.toUpperCase() ?? null;
+    if (!state || !ACTIVE_WORKER_STATES.has(state)) {
+      continue;
+    }
+    if (nonEmptyString(raw.endingAt) !== null) {
+      continue;
+    }
+    const runState = nonEmptyString(raw.runState)?.toUpperCase() ?? null;
+    if (runState !== null && !ACTIVE_WORKER_RUN_STATES.has(runState)) {
+      continue;
+    }
+    if (nonEmptyString(raw.startRefusal) !== null) {
+      continue;
+    }
+    const createdAt = nonEmptyString(raw.createdAt);
+    candidates.push({
+      id: nonEmptyString(raw.id),
+      name,
+      createdAt,
+      createdAtMs: parseTimestampMs(createdAt),
+    });
+  }
+
+  if (candidates.length === 0) {
+    return null;
+  }
+  candidates.sort(compareCandidatesNewestFirst);
+  const newest = candidates[0];
+  return {
+    id: newest.id,
+    name: newest.name,
+    createdAt: newest.createdAt,
+  };
 }
 
 export async function readWorkResponseError(response: Response, fallback: string): Promise<string> {

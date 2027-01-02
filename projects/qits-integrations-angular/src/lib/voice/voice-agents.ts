@@ -45,10 +45,14 @@ export interface QitsDockAdhocAgent {
   readonly raw: QitsListedVoiceAgent;
 }
 
-export type QitsRefinerStatus = 'running' | 'unsupported' | 'starting' | 'stopped';
+export type QitsProjectAgentStatus = 'running' | 'unsupported' | 'starting' | 'stopped';
 
-export interface QitsDockRefiner {
-  readonly status: QitsRefinerStatus;
+export type QitsDeliveryDeskStatus = QitsProjectAgentStatus;
+
+export type QitsRefinerStatus = QitsProjectAgentStatus;
+
+export interface QitsDockProjectAgent {
+  readonly status: QitsProjectAgentStatus;
   readonly title: string;
   readonly detail?: string;
   readonly agentId: string | null;
@@ -56,9 +60,14 @@ export interface QitsDockRefiner {
   readonly raw: QitsListedVoiceAgent | null;
 }
 
+export type QitsDockDeliveryDesk = QitsDockProjectAgent;
+
+export type QitsDockRefiner = QitsDockProjectAgent;
+
 export interface QitsDockAgentsPartition {
   readonly adhocAgents: readonly QitsDockAdhocAgent[];
   readonly hasAvailableAdhoc: boolean;
+  readonly deliveryDesk: QitsDockDeliveryDesk;
   readonly refiner: QitsDockRefiner;
   readonly allActiveAgents: readonly QitsVoiceAgent[];
 }
@@ -99,15 +108,17 @@ export function filterVoiceLiveAgents(
 
 /**
  * Partitions raw `GET /workspaces/api/agents?state=ACTIVE` rows for the Capture dock Agents menu
- * (qits-6151, qits-6195):
+ * (qits-6151, qits-6181, qits-6195):
  * 1. `adhocAgents`: active Ad Hoc agents (`kind === 'ADHOC' || adhoc === true`), classified as
  *    `available` (green bubble + Voice), `unsupported` (yellow bubble + Unsupported for running
  *    agents without Voice Live support), or `offline` (gray bubble + Offline for stopped/unreachable
  *    agents), sorted available -> unsupported -> offline while preserving API order within each
  *    group.
- * 2. `refiner`: always-present singular Refiner entry (`running`, `unsupported`, `starting`, or
+ * 2. `deliveryDesk`: always-present singular Delivery Desk entry (`running`, `unsupported`,
+ *    `starting`, or `stopped`).
+ * 3. `refiner`: always-present singular Refiner entry (`running`, `unsupported`, `starting`, or
  *    `stopped`).
- * 3. `allActiveAgents`: full active running voice-capable list (`filterVoiceLiveAgents`) for the
+ * 4. `allActiveAgents`: full active running voice-capable list (`filterVoiceLiveAgents`) for the
  *    `All agents` submenu.
  */
 export function partitionDockAgents(
@@ -117,6 +128,7 @@ export function partitionDockAgents(
   const availableAdhoc: QitsDockAdhocAgent[] = [];
   const unsupportedAdhoc: QitsDockAdhocAgent[] = [];
   const offlineAdhoc: QitsDockAdhocAgent[] = [];
+  const deliveryDeskCandidates: QitsListedVoiceAgent[] = [];
   const refinerCandidates: QitsListedVoiceAgent[] = [];
 
   for (const agent of rows) {
@@ -159,6 +171,11 @@ export function partitionDockAgents(
       continue;
     }
 
+    if (isDeliveryDeskRow(agent)) {
+      deliveryDeskCandidates.push(agent);
+      continue;
+    }
+
     if (isRefinerRow(agent)) {
       refinerCandidates.push(agent);
     }
@@ -167,7 +184,8 @@ export function partitionDockAgents(
   return {
     adhocAgents: [...availableAdhoc, ...unsupportedAdhoc, ...offlineAdhoc],
     hasAvailableAdhoc: availableAdhoc.length > 0,
-    refiner: resolveRefiner(refinerCandidates),
+    deliveryDesk: resolveNamedProjectAgent(deliveryDeskCandidates, 'Delivery Desk'),
+    refiner: resolveNamedProjectAgent(refinerCandidates, 'Refiner'),
     allActiveAgents: filterVoiceLiveAgents(rows),
   };
 }
@@ -176,10 +194,23 @@ function isAdhocRow(agent: QitsListedVoiceAgent): boolean {
   return agent.kind === 'ADHOC' || agent.adhoc === true;
 }
 
+function isDeliveryDeskRow(agent: QitsListedVoiceAgent): boolean {
+  const kindMatches = agent.kind === 'PROJECT' || agent.kind == null;
+  if (!kindMatches) return false;
+  return agent.name === 'desk' || agent.surface === 'project.work';
+}
+
 function isRefinerRow(agent: QitsListedVoiceAgent): boolean {
   const kindMatches = agent.kind === 'PROJECT' || agent.kind == null;
   if (!kindMatches) return false;
   return agent.name === 'refiner' || agent.surface === 'project.refiner';
+}
+
+function isQitsProjectRow(agent: QitsListedVoiceAgent): boolean {
+  return (
+    nonEmptyString(agent.projectSlug) === 'qits' ||
+    nonEmptyString(agent.repositoryProjectSlug) === 'qits'
+  );
 }
 
 function isReachableRunningAgent(agent: QitsListedVoiceAgent): boolean {
@@ -212,11 +243,19 @@ function isStartingAgent(agent: QitsListedVoiceAgent): boolean {
   );
 }
 
-function resolveRefiner(candidates: readonly QitsListedVoiceAgent[]): QitsDockRefiner {
-  let best: { rank: number; status: QitsRefinerStatus; agent: QitsListedVoiceAgent } | null = null;
+function resolveNamedProjectAgent(
+  candidates: readonly QitsListedVoiceAgent[],
+  title: string,
+): QitsDockProjectAgent {
+  let best: {
+    rank: number;
+    isQits: boolean;
+    status: QitsProjectAgentStatus;
+    agent: QitsListedVoiceAgent;
+  } | null = null;
 
   for (const agent of candidates) {
-    let status: QitsRefinerStatus = 'stopped';
+    let status: QitsProjectAgentStatus = 'stopped';
     let rank = 1;
     if (isAvailableVoiceAgent(agent) && nonEmptyString(agent.agentId)) {
       status = 'running';
@@ -228,15 +267,16 @@ function resolveRefiner(candidates: readonly QitsListedVoiceAgent[]): QitsDockRe
       status = 'starting';
       rank = 2;
     }
-    if (!best || rank > best.rank) {
-      best = { rank, status, agent };
+    const isQits = isQitsProjectRow(agent);
+    if (!best || rank > best.rank || (rank === best.rank && isQits && !best.isQits)) {
+      best = { rank, isQits, status, agent };
     }
   }
 
   if (!best) {
     return {
       status: 'stopped',
-      title: 'Refiner',
+      title,
       detail: 'Desk workspace',
       agentId: null,
       voiceAgent: null,
@@ -246,7 +286,6 @@ function resolveRefiner(candidates: readonly QitsListedVoiceAgent[]): QitsDockRe
 
   const { status, agent } = best;
   const agentId = nonEmptyString(agent.agentId);
-  const title = 'Refiner';
 
   if (status === 'running' && agentId && isSupportedVoiceHarness(agent.harness)) {
     const voiceAgent = buildVoiceAgent(agent, agentId, agent.harness, title);
@@ -264,7 +303,7 @@ function resolveRefiner(candidates: readonly QitsListedVoiceAgent[]): QitsDockRe
     return {
       status: 'unsupported',
       title,
-      detail: buildRefinerUnsupportedDetail(agent),
+      detail: buildProjectAgentUnsupportedDetail(agent),
       agentId,
       voiceAgent: null,
       raw: agent,
@@ -325,7 +364,7 @@ function buildAdhocRunningDetail(agent: QitsListedVoiceAgent): string | undefine
   return parts.length > 0 ? parts.join(' · ') : undefined;
 }
 
-function buildRefinerUnsupportedDetail(agent: QitsListedVoiceAgent): string {
+function buildProjectAgentUnsupportedDetail(agent: QitsListedVoiceAgent): string {
   const project = firstNonEmpty(agent.projectSlug, agent.repositoryProjectSlug);
   const activity = formatEnumLabel(agent.activity);
   const parts = [nonEmptyString(agent.harness), project, activity].filter((part): part is string =>

@@ -119,8 +119,8 @@ class MockAudioEngine implements AgentAudioEngine {
   }
 }
 
-describe('partitionDockAgents (qits-6151)', () => {
-  it('partitions Ad Hoc available/offline, singular Refiner, and allActiveAgents', () => {
+describe('partitionDockAgents (qits-6151, qits-6181)', () => {
+  it('partitions Ad Hoc available/offline, singular Delivery Desk, singular Refiner, and allActiveAgents', () => {
     const raw: QitsListedVoiceAgent[] = [
       {
         agentId: 'adhoc-offline-away',
@@ -177,11 +177,36 @@ describe('partitionDockAgents (qits-6151)', () => {
         agentId: 'worker-1',
         workspaceRowId: 20,
         runState: 'RUNNING',
-        kind: 'WORK',
+        kind: 'WORKER',
+        surface: 'project.agent',
         harness: 'AGY',
         entityId: 'qits-6151',
         projectSlug: 'qits',
         activity: 'WORKING',
+      },
+      {
+        agentId: 'refinement-room-1',
+        workspaceRowId: 25,
+        runState: 'RUNNING',
+        kind: 'PROJECT',
+        name: 'epic-chat',
+        surface: 'epic.chat',
+        harness: 'AGY',
+        phase: 'READY',
+        projectSlug: 'qits',
+      },
+      {
+        agentId: 'desk-1',
+        workspaceRowId: 29,
+        runState: 'RUNNING',
+        kind: 'PROJECT',
+        name: 'desk',
+        surface: 'project.work',
+        sessionName: 'desk',
+        harness: 'AGY',
+        phase: 'READY',
+        projectSlug: 'qits',
+        activity: 'IDLE',
       },
       {
         agentId: 'refiner-1',
@@ -208,27 +233,50 @@ describe('partitionDockAgents (qits-6151)', () => {
     expect(part.adhocAgents[0].detail).toContain('ws-proof');
     expect(part.adhocAgents[2].detail).toContain('node away: workstation');
 
+    expect(part.deliveryDesk.status).toBe('running');
+    expect(part.deliveryDesk.title).toBe('Delivery Desk');
+    expect(part.deliveryDesk.agentId).toBe('desk-1');
+    expect(part.deliveryDesk.voiceAgent?.agentId).toBe('desk-1');
+    expect(part.deliveryDesk.voiceAgent?.title).toBe('Delivery Desk');
+
     expect(part.refiner.status).toBe('running');
+    expect(part.refiner.title).toBe('Refiner');
     expect(part.refiner.agentId).toBe('refiner-1');
     expect(part.refiner.voiceAgent?.agentId).toBe('refiner-1');
+    expect(part.refiner.voiceAgent?.title).toBe('Refiner');
 
     expect(part.allActiveAgents.map((a) => a.agentId)).toEqual([
       'adhoc-ready-1',
       'adhoc-ready-2',
       'worker-1',
+      'refinement-room-1',
+      'desk-1',
       'refiner-1',
     ]);
   });
 
-  it('always returns a stopped Refiner when missing or node-away, and starting while provisioning', () => {
+  it('always returns stopped Delivery Desk and Refiner when missing or node-away, starting while provisioning, and tie-breaks on qits project', () => {
     const empty = partitionDockAgents([]);
     expect(empty.hasAvailableAdhoc).toBe(false);
     expect(empty.adhocAgents).toEqual([]);
+    expect(empty.deliveryDesk.status).toBe('stopped');
+    expect(empty.deliveryDesk.title).toBe('Delivery Desk');
+    expect(empty.deliveryDesk.detail).toBe('Desk workspace');
     expect(empty.refiner.status).toBe('stopped');
     expect(empty.refiner.title).toBe('Refiner');
+    expect(empty.refiner.detail).toBe('Desk workspace');
     expect(empty.allActiveAgents).toEqual([]);
 
     const starting = partitionDockAgents([
+      {
+        agentId: 'desk-start',
+        workspaceRowId: 30,
+        runState: 'RUNNING',
+        kind: 'PROJECT',
+        surface: 'project.work',
+        harness: 'AGY',
+        phase: 'PROVISIONING',
+      },
       {
         agentId: 'refiner-start',
         workspaceRowId: 31,
@@ -239,9 +287,22 @@ describe('partitionDockAgents (qits-6151)', () => {
         phase: 'PROVISIONING',
       },
     ]);
+    expect(starting.deliveryDesk.status).toBe('starting');
+    expect(starting.deliveryDesk.detail).toBe('Desk workspace · Provisioning');
     expect(starting.refiner.status).toBe('starting');
+    expect(starting.refiner.detail).toBe('Desk workspace · Provisioning');
 
     const away = partitionDockAgents([
+      {
+        agentId: 'desk-away',
+        workspaceRowId: 30,
+        runState: 'RUNNING',
+        kind: 'PROJECT',
+        name: 'desk',
+        harness: 'AGY',
+        phase: 'PROVISIONING',
+        phaseDetail: 'node away: desk-node',
+      },
       {
         agentId: 'refiner-away',
         workspaceRowId: 31,
@@ -253,7 +314,61 @@ describe('partitionDockAgents (qits-6151)', () => {
         phaseDetail: 'node away: desk-node',
       },
     ]);
+    expect(away.deliveryDesk.status).toBe('stopped');
+    expect(away.deliveryDesk.detail).toBe('node away: desk-node');
     expect(away.refiner.status).toBe('stopped');
+    expect(away.refiner.detail).toBe('node away: desk-node');
+
+    const tieBreak = partitionDockAgents([
+      {
+        agentId: 'desk-shop',
+        workspaceRowId: 40,
+        runState: 'RUNNING',
+        kind: 'PROJECT',
+        name: 'desk',
+        surface: 'project.work',
+        harness: 'AGY',
+        phase: 'READY',
+        projectSlug: 'shop',
+      },
+      {
+        agentId: 'desk-qits',
+        workspaceRowId: 41,
+        runState: 'RUNNING',
+        kind: 'PROJECT',
+        name: 'desk',
+        surface: 'project.work',
+        harness: 'CLAUDE',
+        phase: 'READY',
+        repositoryProjectSlug: 'qits',
+      },
+      {
+        agentId: 'refiner-qits-starting',
+        workspaceRowId: 42,
+        runState: 'RUNNING',
+        kind: 'PROJECT',
+        name: 'refiner',
+        harness: 'AGY',
+        phase: 'PROVISIONING',
+        projectSlug: 'qits',
+      },
+      {
+        agentId: 'refiner-shop-running',
+        workspaceRowId: 43,
+        runState: 'RUNNING',
+        kind: 'PROJECT',
+        name: 'refiner',
+        harness: 'AGY',
+        phase: 'READY',
+        projectSlug: 'shop',
+      },
+    ]);
+    expect(tieBreak.deliveryDesk.status).toBe('running');
+    expect(tieBreak.deliveryDesk.agentId).toBe('desk-qits');
+    expect(tieBreak.deliveryDesk.voiceAgent?.title).toBe('Delivery Desk');
+    // Higher rank (running) beats lower rank (starting) even when lower rank is qits.
+    expect(tieBreak.refiner.status).toBe('running');
+    expect(tieBreak.refiner.agentId).toBe('refiner-shop-running');
   });
 
   it('classifies running non-voice agents as unsupported, keeps offline/stopped gray, and does not treat already-running agents as starting (qits-6195)', () => {
@@ -326,6 +441,18 @@ describe('partitionDockAgents (qits-6151)', () => {
         displayName: 'Running Agy',
       },
       {
+        agentId: 'desk-codex',
+        workspaceRowId: 29,
+        runState: 'RUNNING',
+        kind: 'PROJECT',
+        name: 'desk',
+        surface: 'project.work',
+        harness: 'CODEX',
+        phase: 'STARTING',
+        projectSlug: 'qits',
+        activity: 'IDLE',
+      },
+      {
         agentId: 'refiner-codex',
         workspaceRowId: 30,
         runState: 'RUNNING',
@@ -357,14 +484,31 @@ describe('partitionDockAgents (qits-6151)', () => {
     expect(part.adhocAgents[2].detail).not.toContain('Starting');
     expect(part.adhocAgents[5].detail).not.toContain('Starting');
 
+    expect(part.deliveryDesk.status).toBe('unsupported');
+    expect(part.deliveryDesk.agentId).toBe('desk-codex');
+    expect(part.deliveryDesk.voiceAgent).toBeNull();
+    expect(part.deliveryDesk.detail).toBe('CODEX · qits · Idle');
+    expect(part.deliveryDesk.detail).not.toContain('Starting');
+
     expect(part.refiner.status).toBe('unsupported');
     expect(part.refiner.agentId).toBe('refiner-codex');
     expect(part.refiner.voiceAgent).toBeNull();
     expect(part.refiner.detail).toBe('CODEX · qits · Idle');
     expect(part.refiner.detail).not.toContain('Starting');
 
-    // Running voice-capable Refiner with phase === 'STARTING' is already running, not starting.
-    const runningRefiner = partitionDockAgents([
+    // Running voice-capable Delivery Desk and Refiner with phase === 'STARTING' are already running, not starting.
+    const runningNamedAgents = partitionDockAgents([
+      {
+        agentId: 'desk-running',
+        workspaceRowId: 30,
+        runState: 'RUNNING',
+        kind: 'PROJECT',
+        name: 'desk',
+        surface: 'project.work',
+        harness: 'AGY',
+        phase: 'STARTING',
+        projectSlug: 'qits',
+      },
       {
         agentId: 'refiner-running',
         workspaceRowId: 31,
@@ -376,11 +520,23 @@ describe('partitionDockAgents (qits-6151)', () => {
         projectSlug: 'qits',
       },
     ]);
-    expect(runningRefiner.refiner.status).toBe('running');
-    expect(runningRefiner.refiner.voiceAgent?.agentId).toBe('refiner-running');
+    expect(runningNamedAgents.deliveryDesk.status).toBe('running');
+    expect(runningNamedAgents.deliveryDesk.voiceAgent?.agentId).toBe('desk-running');
+    expect(runningNamedAgents.refiner.status).toBe('running');
+    expect(runningNamedAgents.refiner.voiceAgent?.agentId).toBe('refiner-running');
 
-    // Genuinely queued Refiner (not yet RUNNING) stays starting.
-    const queuedRefiner = partitionDockAgents([
+    // Genuinely queued Delivery Desk and Refiner (not yet RUNNING) stay starting.
+    const queuedNamedAgents = partitionDockAgents([
+      {
+        agentId: 'desk-queued',
+        workspaceRowId: null,
+        runState: 'QUEUED',
+        kind: 'PROJECT',
+        name: 'desk',
+        surface: 'project.work',
+        harness: 'AGY',
+        phase: 'STARTING',
+      },
       {
         agentId: 'refiner-queued',
         workspaceRowId: null,
@@ -391,7 +547,8 @@ describe('partitionDockAgents (qits-6151)', () => {
         phase: 'STARTING',
       },
     ]);
-    expect(queuedRefiner.refiner.status).toBe('starting');
+    expect(queuedNamedAgents.deliveryDesk.status).toBe('starting');
+    expect(queuedNamedAgents.refiner.status).toBe('starting');
 
     // Only unsupported Ad Hoc present => hasAvailableAdhoc stays false.
     const onlyUnsupported = partitionDockAgents([
@@ -638,11 +795,22 @@ describe('QitsCaptureButton Agents Voice Live dock', () => {
     expect(fetchCalls[0].init.credentials).toBe('omit');
     expect(new Headers(fetchCalls[0].init.headers).get('authorization')).toBe('Bearer tok-1');
 
-    // Top-level shows offline Ad Hoc (gray + Offline), red Ad Hoc creation entry, and red Refiner;
-    // workers (Alpha Session, qits-6140) are NOT at the top level.
+    // Top-level shows offline Ad Hoc (gray + Offline), red Ad Hoc creation entry, red Delivery
+    // Desk, and red Refiner in that exact order; workers (Alpha Session, qits-6140) are NOT at the
+    // top level.
     const primaryList = rootEl().querySelector('.qits-agents-primary-list')!;
     expect(primaryList.textContent).not.toContain('Alpha Session');
     expect(primaryList.textContent).not.toContain('qits-6140');
+
+    const primaryButtons = Array.from(
+      primaryList.querySelectorAll<HTMLButtonElement>('button.qits-agent-item'),
+    );
+    expect(primaryButtons.map((btn) => btn.className)).toEqual([
+      expect.stringContaining('qits-agent-item-offline'),
+      expect.stringContaining('qits-agent-item-adhoc-create'),
+      expect.stringContaining('qits-agent-item-delivery-desk'),
+      expect.stringContaining('qits-agent-item-refiner'),
+    ]);
 
     const offlineAdhoc = primaryList.querySelector<HTMLButtonElement>(
       'button.qits-agent-item-offline',
@@ -658,6 +826,15 @@ describe('QitsCaptureButton Agents Voice Live dock', () => {
     )!;
     expect(createAdhocBtn).not.toBeNull();
     expect(createAdhocBtn.querySelector('.qits-status-bubble-red')).not.toBeNull();
+
+    const deliveryDeskBtn = primaryList.querySelector<HTMLButtonElement>(
+      'button.qits-agent-item-delivery-desk',
+    )!;
+    expect(deliveryDeskBtn).not.toBeNull();
+    expect(deliveryDeskBtn.textContent).toContain('Delivery Desk');
+    expect(deliveryDeskBtn.textContent).toContain('Start');
+    expect(deliveryDeskBtn.getAttribute('aria-label')).toBe('Start Delivery Desk');
+    expect(deliveryDeskBtn.querySelector('.qits-status-bubble-red')).not.toBeNull();
 
     const refinerBtn = primaryList.querySelector<HTMLButtonElement>(
       'button.qits-agent-item-refiner',
@@ -760,6 +937,205 @@ describe('QitsCaptureButton Agents Voice Live dock', () => {
     expect(terminalSockets[1].sent).toEqual([
       JSON.stringify({ type: 'data', data: '/voice stop\r' }),
     ]);
+  });
+
+  it('shows running Delivery Desk with green glass bubble before Refiner and starts Voice Live synchronously', async () => {
+    fetchHandler = async () =>
+      jsonResponse({
+        agents: [
+          {
+            agentId: 'adhoc-live-1',
+            workspaceRowId: 10,
+            runState: 'RUNNING',
+            kind: 'ADHOC',
+            adhoc: true,
+            harness: 'AGY',
+            phase: 'READY',
+            sessionName: 'Live AdHoc',
+            projectSlug: 'qits',
+          },
+          {
+            agentId: 'desk-live-1',
+            workspaceRowId: 20,
+            runState: 'RUNNING',
+            kind: 'PROJECT',
+            name: 'desk',
+            surface: 'project.work',
+            harness: 'AGY',
+            phase: 'READY',
+            projectSlug: 'qits',
+            activity: 'IDLE',
+          },
+          {
+            agentId: 'refiner-live-1',
+            workspaceRowId: 30,
+            runState: 'RUNNING',
+            kind: 'PROJECT',
+            name: 'refiner',
+            surface: 'project.refiner',
+            harness: 'AGY',
+            phase: 'READY',
+            projectSlug: 'qits',
+          },
+          {
+            agentId: 'worker-live-1',
+            workspaceRowId: 40,
+            runState: 'RUNNING',
+            kind: 'WORKER',
+            surface: 'project.agent',
+            harness: 'AGY',
+            entityId: 'qits-6181',
+            projectSlug: 'qits',
+          },
+        ],
+      });
+
+    mount({ pageHref: 'https://qits.example.org/' });
+    await openPopover();
+
+    const primaryButtons = Array.from(
+      rootEl().querySelectorAll<HTMLButtonElement>(
+        '.qits-agents-primary-list button.qits-agent-item',
+      ),
+    );
+    expect(primaryButtons.map((btn) => btn.className)).toEqual([
+      expect.stringContaining('qits-agent-item-adhoc'),
+      expect.stringContaining('qits-agent-item-delivery-desk'),
+      expect.stringContaining('qits-agent-item-refiner'),
+    ]);
+    expect(rootEl().querySelector('.qits-agents-primary-list')?.textContent).not.toContain(
+      'qits-6181',
+    );
+
+    const deskBtn = rootEl().querySelector<HTMLButtonElement>(
+      'button.qits-agent-item-delivery-desk',
+    )!;
+    expect(deskBtn.disabled).toBe(false);
+    expect(deskBtn.getAttribute('aria-label')).toBe('Delivery Desk — running');
+    expect(deskBtn.querySelector('.qits-status-bubble-green')?.getAttribute('data-status')).toBe(
+      'green',
+    );
+    expect(deskBtn.textContent).toContain('Delivery Desk');
+    expect(deskBtn.textContent).toContain('Voice');
+
+    // Clicking green Delivery Desk starts Voice Live synchronously inside click gesture.
+    deskBtn.click();
+    expect(engines[0].unlocked).toBe(true);
+    await vi.waitFor(() => expect(audioSockets).toHaveLength(1));
+    audioSockets[0].open();
+    fixture!.detectChanges();
+
+    const voice = TestBed.inject(QitsAgentVoiceService);
+    expect(voice.activeAgentId()).toBe('desk-live-1');
+    expect(voice.activeAgentLabel()).toBe('Delivery Desk');
+    expect(deskBtn.classList.contains('qits-agent-item-active')).toBe(true);
+    expect(deskBtn.getAttribute('aria-current')).toBe('true');
+    expect(deskBtn.textContent).toContain('Live');
+  });
+
+  it('starts stopped Delivery Desk via sibling projectsOrigin, shows starting feedback, prevents double-clicks, polls until green, then starts Voice Live', async () => {
+    let pollCount = 0;
+    let resolveStartPost!: (res: Response) => void;
+    fetchHandler = async (url, init) => {
+      if (url.endsWith('/projects/api/projects/qits/agents/desk/start')) {
+        expect(init.method).toBe('POST');
+        expect(init.credentials).toBe('omit');
+        expect(new Headers(init.headers).get('authorization')).toBe('Bearer tok-1');
+        return new Promise<Response>((resolve) => {
+          resolveStartPost = resolve;
+        });
+      }
+      pollCount++;
+      if (pollCount === 1) {
+        return jsonResponse({ agents: [] });
+      }
+      if (pollCount === 2) {
+        return jsonResponse({
+          agents: [
+            {
+              agentId: 'desk-1',
+              workspaceRowId: 76,
+              runState: 'RUNNING',
+              kind: 'PROJECT',
+              name: 'desk',
+              surface: 'project.work',
+              harness: 'AGY',
+              phase: 'PROVISIONING',
+              projectSlug: 'qits',
+            },
+          ],
+        });
+      }
+      return jsonResponse({
+        agents: [
+          {
+            agentId: 'desk-1',
+            workspaceRowId: 76,
+            runState: 'RUNNING',
+            kind: 'PROJECT',
+            name: 'desk',
+            surface: 'project.work',
+            harness: 'AGY',
+            phase: 'READY',
+            projectSlug: 'qits',
+            activity: 'IDLE',
+          },
+        ],
+      });
+    };
+
+    mount({ pageHref: 'https://shop.example.org/orders', pollIntervalMs: 15 });
+    await openPopover();
+
+    const deskBtn = rootEl().querySelector<HTMLButtonElement>(
+      'button.qits-agent-item-delivery-desk',
+    )!;
+    expect(deskBtn.querySelector('.qits-status-bubble-red')?.getAttribute('data-status')).toBe(
+      'red',
+    );
+    expect(deskBtn.getAttribute('aria-label')).toBe('Start Delivery Desk');
+    expect(deskBtn.textContent).toContain('Start');
+
+    // Click twice rapidly — only one POST is sent.
+    deskBtn.click();
+    fixture!.detectChanges();
+    expect(deskBtn.disabled).toBe(true);
+    expect(deskBtn.getAttribute('aria-busy')).toBe('true');
+    expect(deskBtn.getAttribute('aria-label')).toBe('Delivery Desk — starting');
+    expect(deskBtn.textContent).toContain('Starting…');
+    expect(deskBtn.querySelector('.qits-status-bubble-starting')?.getAttribute('data-status')).toBe(
+      'starting',
+    );
+    deskBtn.click();
+
+    await vi.waitFor(() => {
+      expect(fetchCalls.filter((c) => c.url.includes('/desk/start'))).toHaveLength(1);
+    });
+    const startCalls = fetchCalls.filter((c) => c.url.includes('/desk/start'));
+    expect(startCalls[0].url).toBe(
+      'https://projects.qits.example.org/projects/api/projects/qits/agents/desk/start',
+    );
+
+    resolveStartPost(jsonResponse({ name: 'desk', state: 'RUNNING' }));
+
+    await vi.waitFor(() => {
+      fixture!.detectChanges();
+      expect(deskBtn.querySelector('.qits-status-bubble-green')).not.toBeNull();
+    });
+    expect(deskBtn.disabled).toBe(false);
+    expect(deskBtn.getAttribute('aria-busy')).toBeNull();
+    expect(deskBtn.getAttribute('aria-label')).toBe('Delivery Desk — running');
+    expect(deskBtn.textContent).toContain('Voice');
+
+    // Clicking green Delivery Desk starts Voice Live synchronously.
+    deskBtn.click();
+    expect(engines[0].unlocked).toBe(true);
+    await vi.waitFor(() => expect(audioSockets).toHaveLength(1));
+    audioSockets[0].open();
+    fixture!.detectChanges();
+    const voice = TestBed.inject(QitsAgentVoiceService);
+    expect(voice.activeAgentId()).toBe('desk-1');
+    expect(voice.activeAgentLabel()).toBe('Delivery Desk');
   });
 
   it('starts stopped Refiner via sibling projectsOrigin, shows starting feedback, prevents double-clicks, polls until green, then starts Voice Live', async () => {
@@ -973,6 +1349,189 @@ describe('QitsCaptureButton Agents Voice Live dock', () => {
     expect(availableAdhoc.textContent).toContain('Voice');
   });
 
+  it('shows actual cluster node name in Starting on <node> once known from poll, with clean fallback before assignment (qits-6192)', async () => {
+    let pollStage = 0;
+    let resolvePoll2!: (res: Response) => void;
+    let resolvePoll3!: (res: Response) => void;
+    fetchHandler = async (url) => {
+      if (url.endsWith('/workspaces/api/adhoc/agents')) {
+        return jsonResponse({ agentId: 'adhoc-node-poll', host: '   ', workspace: { host: null } });
+      }
+      pollStage++;
+      if (pollStage === 1) {
+        return jsonResponse({ agents: [] });
+      }
+      if (pollStage === 2) {
+        return new Promise<Response>((resolve) => {
+          resolvePoll2 = resolve;
+        });
+      }
+      if (pollStage === 3) {
+        return new Promise<Response>((resolve) => {
+          resolvePoll3 = resolve;
+        });
+      }
+      return jsonResponse({
+        agents: [
+          {
+            agentId: 'adhoc-node-poll',
+            workspaceRowId: 90,
+            runState: 'RUNNING',
+            kind: 'ADHOC',
+            adhoc: true,
+            harness: 'AGY',
+            phase: 'READY',
+            host: 'ws-proof',
+            projectSlug: 'qits',
+            displayName: 'Ad hoc 1',
+          },
+        ],
+      });
+    };
+
+    mount({ pageHref: 'https://qits.example.org/', pollIntervalMs: 15 });
+    await openPopover();
+
+    const createBtn = rootEl().querySelector<HTMLButtonElement>(
+      'button.qits-agent-item-adhoc-create',
+    )!;
+    createBtn.click();
+
+    // Before placement node is assigned (blank host in create response), fallback stays clean.
+    await vi.waitFor(() => {
+      fixture!.detectChanges();
+      expect(pollStage).toBe(2);
+    });
+    const detailEl = () => createBtn.querySelector('.qits-agent-detail')?.textContent?.trim();
+    expect(detailEl()).toBe('Starting on cluster node…');
+    expect(detailEl()).not.toContain('undefined');
+    expect(createBtn.getAttribute('aria-label')).toBe('Ad Hoc agent — starting');
+
+    // Poll reports assigned placement node while still PROVISIONING -> updates to 'Starting on ws-proof…'.
+    resolvePoll2(
+      jsonResponse({
+        agents: [
+          {
+            agentId: 'adhoc-node-poll',
+            workspaceRowId: 90,
+            runState: 'RUNNING',
+            kind: 'ADHOC',
+            adhoc: true,
+            harness: 'AGY',
+            phase: 'PROVISIONING',
+            host: 'ws-proof',
+            projectSlug: 'qits',
+            displayName: 'Ad hoc 1',
+          },
+        ],
+      }),
+    );
+
+    await vi.waitFor(() => {
+      fixture!.detectChanges();
+      expect(detailEl()).toBe('Starting on ws-proof…');
+    });
+    expect(createBtn.getAttribute('aria-label')).toBe('Ad Hoc agent — starting on ws-proof');
+
+    // Once poll reports READY, creation row disappears and available Ad Hoc row renders.
+    await vi.waitFor(() => expect(pollStage).toBe(3));
+    resolvePoll3(
+      jsonResponse({
+        agents: [
+          {
+            agentId: 'adhoc-node-poll',
+            workspaceRowId: 90,
+            runState: 'RUNNING',
+            kind: 'ADHOC',
+            adhoc: true,
+            harness: 'AGY',
+            phase: 'READY',
+            host: 'ws-proof',
+            projectSlug: 'qits',
+            displayName: 'Ad hoc 1',
+          },
+        ],
+      }),
+    );
+    await vi.waitFor(() => {
+      fixture!.detectChanges();
+      expect(rootEl().querySelector('button.qits-agent-item-adhoc-create')).toBeNull();
+    });
+  });
+
+  it('shows Starting on <node> immediately from create response host/workspace.host and clears stale node on failure (qits-6192)', async () => {
+    let createAttempt = 0;
+    let resolveNextPoll: ((res: Response) => void) | null = null;
+    fetchHandler = async (url) => {
+      if (url.endsWith('/workspaces/api/adhoc/agents')) {
+        createAttempt++;
+        if (createAttempt === 1) {
+          return jsonResponse({
+            agentId: 'adhoc-node-1',
+            workspace: { id: 101, workspaceId: 'ws-101', host: '  ws-proof  ' },
+          });
+        }
+        return jsonResponse({ agentId: 'adhoc-node-2' });
+      }
+      if (createAttempt === 0) {
+        return jsonResponse({ agents: [] });
+      }
+      return new Promise<Response>((resolve) => {
+        resolveNextPoll = resolve;
+      });
+    };
+
+    mount({ pageHref: 'https://qits.example.org/', pollIntervalMs: 15 });
+    await openPopover();
+
+    const createBtn = rootEl().querySelector<HTMLButtonElement>(
+      'button.qits-agent-item-adhoc-create',
+    )!;
+    createBtn.click();
+
+    // Immediately displays trimmed node name from create response before poll settles.
+    await vi.waitFor(() => {
+      fixture!.detectChanges();
+      expect(createBtn.querySelector('.qits-agent-detail')?.textContent?.trim()).toBe(
+        'Starting on ws-proof…',
+      );
+    });
+    expect(createBtn.getAttribute('aria-label')).toBe('Ad Hoc agent — starting on ws-proof');
+
+    // First attempt fails -> clears pending node state so second attempt without a node falls back cleanly.
+    await vi.waitFor(() => expect(resolveNextPoll).not.toBeNull());
+    resolveNextPoll!(
+      jsonResponse({
+        agents: [
+          {
+            agentId: 'adhoc-node-1',
+            workspaceRowId: 101,
+            runState: 'FAILED',
+            kind: 'ADHOC',
+            adhoc: true,
+            harness: 'AGY',
+            phaseDetail: 'node crashed',
+          },
+        ],
+      }),
+    );
+    resolveNextPoll = null;
+
+    await vi.waitFor(() => {
+      fixture!.detectChanges();
+      expect(createBtn.disabled).toBe(false);
+    });
+
+    createBtn.click();
+    await vi.waitFor(() => {
+      fixture!.detectChanges();
+      expect(createBtn.querySelector('.qits-agent-detail')?.textContent?.trim()).toBe(
+        'Starting on cluster node…',
+      );
+    });
+    expect(createBtn.textContent).not.toContain('ws-proof');
+  });
+
   it('supports All agents submenu via hover (with leave delay) and keyboard ArrowRight / ArrowLeft / Escape', async () => {
     mount({ pageHref: 'https://qits.example.org/' });
     await openPopover();
@@ -1008,8 +1567,11 @@ describe('QitsCaptureButton Agents Voice Live dock', () => {
     expect(trigger.getAttribute('aria-expanded')).toBe('false');
   });
 
-  it('surfaces inline error alerts on Refiner / Ad Hoc start failures, re-enables buttons, and stops polling on close', async () => {
+  it('surfaces inline error alerts on Delivery Desk / Refiner / Ad Hoc start failures, re-enables buttons, and stops polling on close', async () => {
     fetchHandler = async (url) => {
+      if (url.endsWith('/desk/start')) {
+        return jsonResponse({ message: 'Desk agent start refused' }, 409);
+      }
       if (url.endsWith('/refiner/start')) {
         return jsonResponse({ message: 'Desk workspace quota exceeded' }, 409);
       }
@@ -1021,6 +1583,19 @@ describe('QitsCaptureButton Agents Voice Live dock', () => {
 
     mount({ pageHref: 'https://qits.example.org/', pollIntervalMs: 15 });
     await openPopover();
+
+    const deskBtn = rootEl().querySelector<HTMLButtonElement>(
+      'button.qits-agent-item-delivery-desk',
+    )!;
+    deskBtn.click();
+    await vi.waitFor(() => {
+      fixture!.detectChanges();
+      expect(rootEl().querySelector('.qits-agents-action-error')?.textContent).toContain(
+        'Desk agent start refused',
+      );
+    });
+    expect(deskBtn.disabled).toBe(false);
+    expect(deskBtn.querySelector('.qits-status-bubble-red')).not.toBeNull();
 
     const refinerBtn = rootEl().querySelector<HTMLButtonElement>('button.qits-agent-item-refiner')!;
     refinerBtn.click();
@@ -1046,19 +1621,51 @@ describe('QitsCaptureButton Agents Voice Live dock', () => {
     expect(createBtn.disabled).toBe(false);
     expect(createBtn.querySelector('.qits-status-bubble-red')).not.toBeNull();
 
-    // Now start polling for a starting Refiner, then close the popover and verify polling stops.
+    // Verify startRefusal during Delivery Desk polling surfaces inline error and re-enables button.
     fetchHandler = async (url) => {
-      if (url.endsWith('/refiner/start')) {
-        return jsonResponse({ name: 'refiner' });
+      if (url.endsWith('/desk/start')) {
+        return jsonResponse({ name: 'desk' });
       }
       return jsonResponse({
         agents: [
           {
-            agentId: 'refiner-slow',
+            agentId: 'desk-refused',
+            workspaceRowId: 98,
+            runState: 'STOPPED',
+            kind: 'PROJECT',
+            name: 'desk',
+            surface: 'project.work',
+            harness: 'AGY',
+            startRefusal: 'Host memory exhausted',
+          },
+        ],
+      });
+    };
+
+    deskBtn.click();
+    await vi.waitFor(() => {
+      fixture!.detectChanges();
+      expect(rootEl().querySelector('.qits-agents-action-error')?.textContent).toContain(
+        'Host memory exhausted',
+      );
+    });
+    expect(deskBtn.disabled).toBe(false);
+    expect(deskBtn.querySelector('.qits-status-bubble-red')).not.toBeNull();
+
+    // Now start polling for a starting Delivery Desk, then close the popover and verify polling stops.
+    fetchHandler = async (url) => {
+      if (url.endsWith('/desk/start')) {
+        return jsonResponse({ name: 'desk' });
+      }
+      return jsonResponse({
+        agents: [
+          {
+            agentId: 'desk-slow',
             workspaceRowId: 99,
             runState: 'RUNNING',
             kind: 'PROJECT',
-            name: 'refiner',
+            name: 'desk',
+            surface: 'project.work',
             harness: 'AGY',
             phase: 'PROVISIONING',
           },
@@ -1066,10 +1673,10 @@ describe('QitsCaptureButton Agents Voice Live dock', () => {
       });
     };
 
-    refinerBtn.click();
+    deskBtn.click();
     await vi.waitFor(() => {
       fixture!.detectChanges();
-      expect(refinerBtn.textContent).toContain('Starting…');
+      expect(deskBtn.textContent).toContain('Starting…');
     });
 
     // Close popover — polling timer must be cleared immediately.
@@ -1127,7 +1734,7 @@ describe('QitsCaptureButton Agents Voice Live dock', () => {
     expect(runtimeLoader).toHaveBeenCalledTimes(1);
   });
 
-  it('shows retryable error state when active agents fetch fails and shows Ad Hoc + Refiner even when empty', async () => {
+  it('shows retryable error state when active agents fetch fails and shows Ad Hoc + Delivery Desk + Refiner even when empty', async () => {
     fetchHandler = async () => new Response('boom', { status: 503 });
     mount({});
     const bearerFetch = TestBed.inject(QitsBearerFetch);
@@ -1144,9 +1751,27 @@ describe('QitsCaptureButton Agents Voice Live dock', () => {
     await vi.waitFor(() => {
       fixture!.detectChanges();
       expect(rootEl().querySelector('button.qits-agent-item-adhoc-create')).not.toBeNull();
+      expect(rootEl().querySelector('button.qits-agent-item-delivery-desk')).not.toBeNull();
       expect(rootEl().querySelector('button.qits-agent-item-refiner')).not.toBeNull();
     });
+    const primaryButtons = Array.from(
+      rootEl().querySelectorAll<HTMLButtonElement>(
+        '.qits-agents-primary-list button.qits-agent-item',
+      ),
+    );
+    expect(primaryButtons.map((btn) => btn.className)).toEqual([
+      expect.stringContaining('qits-agent-item-adhoc-create'),
+      expect.stringContaining('qits-agent-item-delivery-desk'),
+      expect.stringContaining('qits-agent-item-refiner'),
+    ]);
     expect(rootEl().querySelector('.qits-all-agents-count')?.textContent?.trim()).toBe('0');
+
+    // Opening All agents submenu when empty renders clean empty state.
+    rootEl().querySelector<HTMLButtonElement>('button.qits-all-agents-trigger')!.click();
+    fixture!.detectChanges();
+    expect(rootEl().querySelector('.qits-agents-empty')?.textContent?.trim()).toBe(
+      'No active running agents',
+    );
   });
 
   it('delegates dock Voice Live start, mute, and stop to the Android WebView bridge without loading browser audio runtime', async () => {
@@ -1295,6 +1920,18 @@ describe('QitsCaptureButton Agents Voice Live dock', () => {
             displayName: 'Away AdHoc',
           },
           {
+            agentId: 'desk-codex',
+            workspaceRowId: 24,
+            runState: 'RUNNING',
+            kind: 'PROJECT',
+            name: 'desk',
+            surface: 'project.work',
+            harness: 'CODEX',
+            phase: 'STARTING',
+            projectSlug: 'qits',
+            activity: 'IDLE',
+          },
+          {
             agentId: 'refiner-codex',
             workspaceRowId: 25,
             runState: 'RUNNING',
@@ -1351,6 +1988,20 @@ describe('QitsCaptureButton Agents Voice Live dock', () => {
       expect(btn.textContent).toContain('Offline');
     }
 
+    // Running CODEX Delivery Desk shows yellow bubble + Unsupported, disabled, never Starting or Start.
+    const deskBtn = rootEl().querySelector<HTMLButtonElement>(
+      'button.qits-agent-item-delivery-desk',
+    )!;
+    expect(deskBtn.disabled).toBe(true);
+    expect(deskBtn.classList.contains('qits-agent-item-unsupported')).toBe(true);
+    expect(deskBtn.getAttribute('aria-label')).toBe('Delivery Desk — unsupported');
+    expect(
+      deskBtn.querySelector('.qits-status-bubble-yellow[data-status="yellow"]'),
+    ).not.toBeNull();
+    expect(deskBtn.textContent).toContain('Unsupported');
+    expect(deskBtn.textContent).not.toContain('Starting');
+    expect(deskBtn.textContent).not.toContain('Start');
+
     // Running CODEX Refiner shows yellow bubble + Unsupported, disabled, never Starting or Start.
     const refinerBtn = rootEl().querySelector<HTMLButtonElement>('button.qits-agent-item-refiner')!;
     expect(refinerBtn.disabled).toBe(true);
@@ -1363,17 +2014,22 @@ describe('QitsCaptureButton Agents Voice Live dock', () => {
     expect(refinerBtn.textContent).not.toContain('Starting');
     expect(refinerBtn.textContent).not.toContain('Start');
 
-    // Clicking disabled unsupported buttons triggers neither Voice Live nor Refiner start.
+    // Clicking disabled unsupported buttons triggers neither Voice Live nor Delivery Desk / Refiner start.
     unsupportedAdhoc.click();
+    deskBtn.click();
     refinerBtn.click();
     fixture!.detectChanges();
     expect(audioSockets).toHaveLength(0);
+    expect(fetchCalls.filter((c) => c.url.includes('/desk/start'))).toHaveLength(0);
     expect(fetchCalls.filter((c) => c.url.includes('/refiner/start'))).toHaveLength(0);
   });
 
-  it('clears Starting state and switches to yellow Unsupported when a started Refiner comes up running on an unsupported harness (qits-6195)', async () => {
+  it('clears Starting state and switches to yellow Unsupported when a started Delivery Desk or Refiner comes up running on an unsupported harness (qits-6195)', async () => {
     let pollCount = 0;
     fetchHandler = async (url) => {
+      if (url.endsWith('/projects/api/projects/qits/agents/desk/start')) {
+        return jsonResponse({ name: 'desk' });
+      }
       if (url.endsWith('/projects/api/projects/qits/agents/refiner/start')) {
         return jsonResponse({ name: 'refiner' });
       }
@@ -1384,6 +2040,17 @@ describe('QitsCaptureButton Agents Voice Live dock', () => {
       if (pollCount === 2) {
         return jsonResponse({
           agents: [
+            {
+              agentId: 'desk-codex-start',
+              workspaceRowId: 43,
+              runState: 'RUNNING',
+              kind: 'PROJECT',
+              name: 'desk',
+              surface: 'project.work',
+              harness: 'CODEX',
+              phase: 'PROVISIONING',
+              projectSlug: 'qits',
+            },
             {
               agentId: 'refiner-codex-start',
               workspaceRowId: 44,
@@ -1399,6 +2066,18 @@ describe('QitsCaptureButton Agents Voice Live dock', () => {
       }
       return jsonResponse({
         agents: [
+          {
+            agentId: 'desk-codex-start',
+            workspaceRowId: 43,
+            runState: 'RUNNING',
+            kind: 'PROJECT',
+            name: 'desk',
+            surface: 'project.work',
+            harness: 'CODEX',
+            phase: 'READY',
+            projectSlug: 'qits',
+            activity: 'IDLE',
+          },
           {
             agentId: 'refiner-codex-start',
             workspaceRowId: 44,
@@ -1417,19 +2096,33 @@ describe('QitsCaptureButton Agents Voice Live dock', () => {
     mount({ pageHref: 'https://qits.example.org/', pollIntervalMs: 15 });
     await openPopover();
 
+    const deskBtn = rootEl().querySelector<HTMLButtonElement>(
+      'button.qits-agent-item-delivery-desk',
+    )!;
     const refinerBtn = rootEl().querySelector<HTMLButtonElement>('button.qits-agent-item-refiner')!;
+    expect(deskBtn.querySelector('.qits-status-bubble-red')).not.toBeNull();
     expect(refinerBtn.querySelector('.qits-status-bubble-red')).not.toBeNull();
+
+    deskBtn.click();
     refinerBtn.click();
     fixture!.detectChanges();
+    expect(deskBtn.textContent).toContain('Starting…');
+    expect(deskBtn.querySelector('.qits-status-bubble-starting')).not.toBeNull();
     expect(refinerBtn.textContent).toContain('Starting…');
     expect(refinerBtn.querySelector('.qits-status-bubble-starting')).not.toBeNull();
 
     await vi.waitFor(() => {
       fixture!.detectChanges();
       expect(
+        deskBtn.querySelector('.qits-status-bubble-yellow[data-status="yellow"]'),
+      ).not.toBeNull();
+      expect(
         refinerBtn.querySelector('.qits-status-bubble-yellow[data-status="yellow"]'),
       ).not.toBeNull();
     });
+    expect(deskBtn.disabled).toBe(true);
+    expect(deskBtn.textContent).toContain('Unsupported');
+    expect(deskBtn.textContent).not.toContain('Starting');
     expect(refinerBtn.disabled).toBe(true);
     expect(refinerBtn.textContent).toContain('Unsupported');
     expect(refinerBtn.textContent).not.toContain('Starting');

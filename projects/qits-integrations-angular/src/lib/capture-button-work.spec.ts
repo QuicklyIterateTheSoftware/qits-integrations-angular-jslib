@@ -17,9 +17,11 @@ import {
   setVoiceRuntimeLoaderForTesting,
 } from './voice/agent-voice.service';
 import {
+  formatAssignToast,
   formatReleaseToast,
   formatWorkKind,
   formatWorkStatus,
+  parseLatestActiveWorker,
   parseRefinerWorkDetail,
   parseRefinerWorkList,
 } from './work/refiner-work';
@@ -105,6 +107,91 @@ describe('refiner-work helpers (qits-6152)', () => {
     expect(detail.acceptanceCriteria).toEqual(['Criterion A', 'Criterion B']);
     expect(detail.impetus).toBe('Owner request');
     expect(detail.description).toBe('Details here');
+  });
+
+  it('selects newest active non-ending worker and formats assign toast copy (qits-6191)', () => {
+    expect(formatAssignToast('qits-6191', 'worker-46')).toBe('Assigned qits-6191 to worker-46');
+
+    expect(
+      parseLatestActiveWorker({
+        enabled: true,
+        workers: [
+          {
+            id: 'w-44',
+            name: 'worker-44',
+            state: 'WORKING',
+            runState: 'RUNNING',
+            createdAt: '2027-01-02T06:00:00Z',
+          },
+          {
+            id: 'w-47',
+            name: 'worker-47',
+            state: 'ENDING',
+            runState: 'RUNNING',
+            createdAt: '2027-01-02T09:00:00Z',
+          },
+          {
+            id: 'w-48',
+            name: 'worker-48',
+            state: 'WORKING',
+            runState: 'STOPPED',
+            createdAt: '2027-01-02T09:05:00Z',
+          },
+          {
+            id: 'w-49',
+            name: 'worker-49',
+            state: 'STARTED',
+            runState: 'QUEUED',
+            startRefusal: 'No node has room',
+            createdAt: '2027-01-02T09:10:00Z',
+          },
+          {
+            id: 'w-50',
+            name: 'worker-50',
+            state: 'WORKING',
+            runState: 'RUNNING',
+            endingAt: '2027-01-02T09:12:00Z',
+            createdAt: '2027-01-02T09:11:00Z',
+          },
+          {
+            id: 'w-46',
+            name: 'worker-46',
+            state: 'WORKING',
+            runState: 'RUNNING',
+            createdAt: '2027-01-02T08:03:12Z',
+          },
+        ],
+      }),
+    ).toEqual({
+      id: 'w-46',
+      name: 'worker-46',
+      createdAt: '2027-01-02T08:03:12Z',
+    });
+
+    // Natural numeric tie-breaker when timestamps match or are omitted.
+    expect(
+      parseLatestActiveWorker({
+        enabled: true,
+        workers: [
+          { name: 'worker-9', state: 'WORKING', runState: 'RUNNING' },
+          { name: 'worker-10', state: 'STARTED', runState: 'QUEUED' },
+        ],
+      })?.name,
+    ).toBe('worker-10');
+
+    // Returns null when no active non-ending workers exist or response is malformed.
+    expect(parseLatestActiveWorker(null)).toBeNull();
+    expect(parseLatestActiveWorker({ enabled: false, workers: [] })).toBeNull();
+    expect(
+      parseLatestActiveWorker({
+        enabled: true,
+        workers: [
+          { name: 'worker-45', state: 'ENDED', runState: 'STOPPED' },
+          { name: 'worker-46', state: 'ENDING', runState: 'RUNNING' },
+          { name: '   ', state: 'WORKING', runState: 'RUNNING' },
+        ],
+      }),
+    ).toBeNull();
   });
 });
 
@@ -697,5 +784,410 @@ describe('QitsCaptureButton Refiner Work dock (qits-6152)', () => {
     document.body.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
     fixture!.detectChanges();
     expect(rootEl().querySelector('.qits-work-popover')).toBeNull();
+  });
+
+  it('discovers latest active worker, assigns directly via PATCH with mutual exclusion, updates list, and shows toast (qits-6191)', async () => {
+    let assigned = false;
+    let resolvePatch!: (res: Response) => void;
+    let patchBody: unknown = null;
+
+    fetchHandler = async (url, init) => {
+      if (url.endsWith('/projects/api/workers')) {
+        expect(init.credentials).toBe('omit');
+        expect(new Headers(init.headers).get('authorization')).toBe('Bearer tok-work');
+        return jsonResponse({
+          enabled: true,
+          workers: [
+            {
+              id: 'w-44',
+              name: 'worker-44',
+              state: 'WORKING',
+              runState: 'RUNNING',
+              createdAt: '2027-01-02T06:00:00Z',
+            },
+            {
+              id: 'w-46',
+              name: 'worker-46',
+              state: 'WORKING',
+              runState: 'RUNNING',
+              createdAt: '2027-01-02T08:03:12Z',
+            },
+            {
+              id: 'w-47',
+              name: 'worker-47',
+              state: 'ENDING',
+              runState: 'RUNNING',
+              createdAt: '2027-01-02T09:00:00Z',
+            },
+          ],
+        });
+      }
+      if (url.endsWith('/projects/api/work/shop-15') && init.method === 'PATCH') {
+        expect(init.credentials).toBe('omit');
+        expect(new Headers(init.headers).get('authorization')).toBe('Bearer tok-work');
+        expect(new Headers(init.headers).get('content-type')).toBe('application/json');
+        patchBody = JSON.parse(String(init.body));
+        return new Promise<Response>((resolve) => {
+          resolvePatch = resolve;
+        });
+      }
+      if (url.includes('/work?assignee=refiner&active=true')) {
+        return jsonResponse({
+          entities: assigned
+            ? []
+            : [
+                {
+                  qualifiedId: 'shop-15',
+                  title: 'Add coupon validation',
+                  archetype: 'TICKET',
+                  ticketType: 'IMPROVEMENT',
+                  status: 'REPORTED',
+                  assignee: 'refiner',
+                  projectSlug: 'shop',
+                },
+              ],
+        });
+      }
+      if (url.endsWith('/projects/api/work/shop-15')) {
+        return jsonResponse({
+          qualifiedId: 'shop-15',
+          title: 'Add coupon validation',
+          archetype: 'TICKET',
+          ticketType: 'IMPROVEMENT',
+          status: 'REPORTED',
+          assignee: 'refiner',
+          description: 'Validate coupon codes before checkout.',
+          acceptanceCriteria: [],
+        });
+      }
+      return jsonResponse({}, 404);
+    };
+
+    mount({ pageHref: 'https://app.shop.example.org/orders', toastTimeoutMs: 0 });
+    await openWorkPopover();
+
+    rootEl().querySelector<HTMLButtonElement>('button.qits-work-item')!.click();
+    await vi.waitFor(() => {
+      fixture!.detectChanges();
+      expect(rootEl().querySelector('.qits-work-dialog-description')).not.toBeNull();
+      expect(rootEl().querySelector('button.qits-work-dialog-assign')).not.toBeNull();
+    });
+
+    const footerButtons = Array.from(
+      rootEl().querySelectorAll<HTMLButtonElement>('.qits-work-dialog-actions button'),
+    );
+    expect(footerButtons.map((b) => b.textContent?.trim())).toEqual([
+      'Close',
+      'Assign to worker-46',
+      'Unassign Refiner',
+    ]);
+
+    const closeBtn = footerButtons[0];
+    const assignBtn = footerButtons[1];
+    const unassignBtn = footerButtons[2];
+
+    // Click Assign -> disables all three footer buttons and ignores concurrent/double clicks & Escape.
+    assignBtn.click();
+    fixture!.detectChanges();
+    expect(assignBtn.disabled).toBe(true);
+    expect(unassignBtn.disabled).toBe(true);
+    expect(closeBtn.disabled).toBe(true);
+    expect(assignBtn.textContent?.trim()).toBe('Assigning…');
+
+    assignBtn.click();
+    unassignBtn.click();
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }));
+    fixture!.detectChanges();
+    expect(rootEl().querySelector('.qits-work-dialog-backdrop')).not.toBeNull();
+
+    await vi.waitFor(() => {
+      expect(patchBody).not.toBeNull();
+    });
+    expect(patchBody).toEqual({
+      assignee: 'worker-46',
+      expectedAssignee: 'refiner',
+    });
+    expect(fetchCalls.filter((c) => c.init.method === 'PATCH')).toHaveLength(1);
+
+    // Resolve 200 OK -> removes item, closes dialog, refreshes list, shows confirmation toast.
+    assigned = true;
+    resolvePatch(
+      jsonResponse({
+        qualifiedId: 'shop-15',
+        status: 'REPORTED',
+        assignee: 'worker-46',
+      }),
+    );
+
+    await vi.waitFor(() => {
+      fixture!.detectChanges();
+      expect(rootEl().querySelector('.qits-work-dialog-backdrop')).toBeNull();
+      expect(rootEl().querySelector('.qits-work-empty')).not.toBeNull();
+    });
+
+    const toast = rootEl().querySelector('.qits-capture-toast')!;
+    expect(toast).not.toBeNull();
+    expect(toast.querySelector('.qits-capture-toast-message')?.textContent?.trim()).toBe(
+      'Assigned shop-15 to worker-46',
+    );
+  });
+
+  it('keeps dialog open and shows alert on 409 conflict or network error during direct worker assign (qits-6191)', async () => {
+    let attempt = 0;
+    fetchHandler = async (url, init) => {
+      if (url.endsWith('/projects/api/workers')) {
+        return jsonResponse({
+          enabled: true,
+          workers: [
+            {
+              id: 'w-46',
+              name: 'worker-46',
+              state: 'WORKING',
+              runState: 'RUNNING',
+              createdAt: '2027-01-02T08:03:12Z',
+            },
+          ],
+        });
+      }
+      if (url.endsWith('/projects/api/work/shop-12') && init.method === 'PATCH') {
+        attempt++;
+        if (attempt === 1) {
+          return jsonResponse({ message: 'Item is no longer assigned to refiner.' }, 409);
+        }
+        throw new Error('Network unreachable');
+      }
+      if (url.includes('/work?assignee=refiner&active=true')) {
+        return jsonResponse({
+          entities: [
+            {
+              qualifiedId: 'shop-12',
+              title: 'Checkout redesign',
+              archetype: 'EPIC',
+              status: 'REPORTED',
+              assignee: 'refiner',
+            },
+          ],
+        });
+      }
+      if (url.endsWith('/projects/api/work/shop-12')) {
+        return jsonResponse({
+          qualifiedId: 'shop-12',
+          title: 'Checkout redesign',
+          archetype: 'EPIC',
+          status: 'REPORTED',
+          assignee: 'refiner',
+          description: 'Needs worker review.',
+          acceptanceCriteria: [],
+        });
+      }
+      return jsonResponse({}, 404);
+    };
+
+    mount({ pageHref: 'https://shop.example.org/' });
+    await openWorkPopover();
+
+    rootEl().querySelector<HTMLButtonElement>('button.qits-work-item')!.click();
+    await vi.waitFor(() => {
+      fixture!.detectChanges();
+      expect(rootEl().querySelector('button.qits-work-dialog-assign')).not.toBeNull();
+    });
+
+    const assignBtn = rootEl().querySelector<HTMLButtonElement>('button.qits-work-dialog-assign')!;
+    assignBtn.click();
+    await vi.waitFor(() => {
+      fixture!.detectChanges();
+      expect(rootEl().querySelector('.qits-work-dialog-alert')?.textContent?.trim()).toBe(
+        'Item is no longer assigned to refiner.',
+      );
+    });
+    expect(rootEl().querySelector('.qits-work-dialog-backdrop')).not.toBeNull();
+    expect(assignBtn.disabled).toBe(false);
+    expect(assignBtn.textContent?.trim()).toBe('Assign to worker-46');
+    expect(rootEl().querySelector('.qits-capture-toast')).toBeNull();
+
+    // Network error also stays open and updates inline alert banner.
+    assignBtn.click();
+    await vi.waitFor(() => {
+      fixture!.detectChanges();
+      expect(rootEl().querySelector('.qits-work-dialog-alert')?.textContent?.trim()).toBe(
+        'Network unreachable',
+      );
+    });
+    expect(rootEl().querySelector('.qits-work-dialog-backdrop')).not.toBeNull();
+    expect(assignBtn.disabled).toBe(false);
+  });
+
+  it('hides direct-assign button cleanly without errors when no active worker runs or worker lookup fails (qits-6191)', async () => {
+    let workersFail = false;
+    fetchHandler = async (url) => {
+      if (url.endsWith('/projects/api/workers')) {
+        if (workersFail) {
+          throw new Error('workers endpoint down');
+        }
+        return jsonResponse({
+          enabled: true,
+          workers: [
+            {
+              id: 'w-45',
+              name: 'worker-45',
+              state: 'ENDING',
+              runState: 'RUNNING',
+              createdAt: '2027-01-02T07:00:00Z',
+            },
+            {
+              id: 'w-46',
+              name: 'worker-46',
+              state: 'WORKING',
+              runState: 'STOPPED',
+              createdAt: '2027-01-02T08:00:00Z',
+            },
+          ],
+        });
+      }
+      if (url.includes('/work?assignee=refiner&active=true')) {
+        return jsonResponse({
+          entities: [
+            {
+              qualifiedId: 'shop-12',
+              title: 'Checkout redesign',
+              archetype: 'EPIC',
+              status: 'REPORTED',
+              assignee: 'refiner',
+            },
+          ],
+        });
+      }
+      if (url.endsWith('/projects/api/work/shop-12')) {
+        return jsonResponse({
+          qualifiedId: 'shop-12',
+          title: 'Checkout redesign',
+          archetype: 'EPIC',
+          status: 'REPORTED',
+          assignee: 'refiner',
+          description: 'Ready for review.',
+          acceptanceCriteria: [],
+        });
+      }
+      return jsonResponse({}, 404);
+    };
+
+    mount({ pageHref: 'https://shop.example.org/' });
+    await openWorkPopover();
+
+    rootEl().querySelector<HTMLButtonElement>('button.qits-work-item')!.click();
+    await vi.waitFor(() => {
+      fixture!.detectChanges();
+      expect(rootEl().querySelector('.qits-work-dialog-description')).not.toBeNull();
+      expect(fetchCalls.some((c) => c.url.endsWith('/projects/api/workers'))).toBe(true);
+    });
+    fixture!.detectChanges();
+
+    expect(rootEl().querySelector('button.qits-work-dialog-assign')).toBeNull();
+    expect(rootEl().querySelector('.qits-work-dialog-alert')).toBeNull();
+    expect(
+      Array.from(rootEl().querySelectorAll('.qits-work-dialog-actions button')).map((b) =>
+        b.textContent?.trim(),
+      ),
+    ).toEqual(['Close', 'Unassign Refiner']);
+
+    // Close and reopen while worker lookup throws -> still hidden cleanly without errors.
+    rootEl().querySelector<HTMLButtonElement>('button.qits-work-dialog-close')!.click();
+    fixture!.detectChanges();
+    workersFail = true;
+    rootEl().querySelector<HTMLButtonElement>('button.qits-work-item')!.click();
+    await vi.waitFor(() => {
+      fixture!.detectChanges();
+      expect(rootEl().querySelector('.qits-work-dialog-description')).not.toBeNull();
+      expect(fetchCalls.filter((c) => c.url.endsWith('/projects/api/workers'))).toHaveLength(2);
+    });
+    fixture!.detectChanges();
+
+    expect(rootEl().querySelector('button.qits-work-dialog-assign')).toBeNull();
+    expect(rootEl().querySelector('.qits-work-dialog-alert')).toBeNull();
+  });
+
+  it('disables Assign to latest worker while Unassign Refiner is in flight (qits-6191)', async () => {
+    let resolvePatch!: (res: Response) => void;
+    fetchHandler = async (url, init) => {
+      if (url.endsWith('/projects/api/workers')) {
+        return jsonResponse({
+          enabled: true,
+          workers: [
+            {
+              id: 'w-46',
+              name: 'worker-46',
+              state: 'WORKING',
+              runState: 'RUNNING',
+              createdAt: '2027-01-02T08:03:12Z',
+            },
+          ],
+        });
+      }
+      if (url.endsWith('/projects/api/work/shop-12') && init.method === 'PATCH') {
+        return new Promise<Response>((resolve) => {
+          resolvePatch = resolve;
+        });
+      }
+      if (url.includes('/work?assignee=refiner&active=true')) {
+        return jsonResponse({
+          entities: [
+            {
+              qualifiedId: 'shop-12',
+              title: 'Checkout redesign',
+              archetype: 'EPIC',
+              status: 'REFINED',
+              assignee: 'refiner',
+            },
+          ],
+        });
+      }
+      if (url.endsWith('/projects/api/work/shop-12')) {
+        return jsonResponse({
+          qualifiedId: 'shop-12',
+          title: 'Checkout redesign',
+          archetype: 'EPIC',
+          status: 'REFINED',
+          assignee: 'refiner',
+          description: 'Desc',
+          acceptanceCriteria: ['AC 1'],
+        });
+      }
+      return jsonResponse({}, 404);
+    };
+
+    mount({ pageHref: 'https://shop.example.org/', toastTimeoutMs: 0 });
+    await openWorkPopover();
+
+    rootEl().querySelector<HTMLButtonElement>('button.qits-work-item')!.click();
+    await vi.waitFor(() => {
+      fixture!.detectChanges();
+      expect(rootEl().querySelector('button.qits-work-dialog-assign')).not.toBeNull();
+    });
+
+    const assignBtn = rootEl().querySelector<HTMLButtonElement>('button.qits-work-dialog-assign')!;
+    const unassignBtn = rootEl().querySelector<HTMLButtonElement>(
+      'button.qits-work-dialog-unassign',
+    )!;
+    unassignBtn.click();
+    fixture!.detectChanges();
+
+    expect(unassignBtn.disabled).toBe(true);
+    expect(assignBtn.disabled).toBe(true);
+    assignBtn.click();
+    await vi.waitFor(() => {
+      expect(fetchCalls.filter((c) => c.init.method === 'PATCH')).toHaveLength(1);
+    });
+    expect(
+      JSON.parse(String(fetchCalls.find((c) => c.init.method === 'PATCH')!.init.body)),
+    ).toEqual({
+      assignee: null,
+      expectedAssignee: 'refiner',
+    });
+
+    resolvePatch(jsonResponse({ qualifiedId: 'shop-12', status: 'READY_FOR_DEV', assignee: null }));
+    await vi.waitFor(() => {
+      fixture!.detectChanges();
+      expect(rootEl().querySelector('.qits-work-dialog-backdrop')).toBeNull();
+    });
   });
 });
