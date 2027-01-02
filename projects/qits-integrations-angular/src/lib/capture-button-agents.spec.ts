@@ -9,6 +9,11 @@ import {
   setAgentTerminalDialogLoaderForTesting,
 } from './capture-button.component';
 import { resetCaptureForTesting, setCaptureRelay } from './capture-config';
+import {
+  QITS_ELEMENT_SHARE,
+  type QitsElementShareHandler,
+  type QitsElementShareRequest,
+} from './element-share';
 import { QitsBearerFetch } from './sign-in/bearer-fetch';
 import {
   QITS_WEB_SOCKET,
@@ -668,6 +673,7 @@ describe('QitsCaptureButton Agents Voice Live dock', () => {
     resourceAttributes?: Record<string, string>;
     withBearer?: boolean;
     pollIntervalMs?: number;
+    elementShare?: QitsElementShareHandler;
   }): ComponentFixture<QitsCaptureButton> {
     const pageHref = options.pageHref ?? 'https://app.myproj.example.org/dashboard';
     const parsedPage = new URL(pageHref);
@@ -699,6 +705,9 @@ describe('QitsCaptureButton Agents Voice Live dock', () => {
       { provide: DOCUMENT, useValue: docProxy },
       { provide: QITS_AGENTS_POLL_INTERVAL_MS, useValue: options.pollIntervalMs ?? 20 },
     ];
+    if (options.elementShare) {
+      providers.push({ provide: QITS_ELEMENT_SHARE, useValue: options.elementShare });
+    }
 
     if (options.withBearer !== false) {
       providers.push(
@@ -1785,10 +1794,11 @@ describe('QitsCaptureButton Agents Voice Live dock', () => {
     agentsBtn.click();
     fixture!.detectChanges();
 
-    // Pending loading shell preserves data-qits-pick-overlay and Loading status.
+    // Pending loading shell carries data-qits-pickable (not data-qits-pick-overlay) and Loading status.
     const shell = rootEl().querySelector<HTMLElement>('.qits-agents-popover')!;
     expect(shell).not.toBeNull();
-    expect(shell.hasAttribute('data-qits-pick-overlay')).toBe(true);
+    expect(shell.hasAttribute('data-qits-pickable')).toBe(true);
+    expect(shell.hasAttribute('data-qits-pick-overlay')).toBe(false);
     expect(shell.querySelector('.qits-agents-status')?.textContent).toContain('Loading agents');
 
     // Reject popover chunk -> retryable error UI.
@@ -2392,6 +2402,187 @@ describe('QitsCaptureButton Agents Voice Live dock', () => {
     fixture!.detectChanges();
     expect(terminalLoader).toHaveBeenCalledTimes(2);
     expect(rootEl().querySelector('qits-agent-terminal-dialog')).not.toBeNull();
+  });
+
+  it('keeps Agents popover open on picker/camera start, picks agent & hover submenu rows without starting voice/agent, and protects submenu while capturing (qits-6202)', async () => {
+    const originalDecode = HTMLImageElement.prototype.decode;
+    const originalGetContext = HTMLCanvasElement.prototype.getContext;
+    const originalToDataURL = HTMLCanvasElement.prototype.toDataURL;
+    const originalCreateObjectURL = URL.createObjectURL;
+    const originalRevokeObjectURL = URL.revokeObjectURL;
+    let decodeHold: () => void = () => undefined;
+    let holdNextDecode = false;
+
+    HTMLImageElement.prototype.decode = vi.fn(() => {
+      if (holdNextDecode) {
+        holdNextDecode = false;
+        return new Promise<void>((resolve) => {
+          decodeHold = resolve;
+        });
+      }
+      return Promise.resolve();
+    });
+    HTMLCanvasElement.prototype.getContext = vi.fn().mockReturnValue({
+      scale: vi.fn(),
+      fillRect: vi.fn(),
+      drawImage: vi.fn(),
+      fillStyle: '',
+    }) as unknown as typeof HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.toDataURL = vi
+      .fn()
+      .mockReturnValue('data:image/png;base64,iVBORw0KGgo=');
+    URL.createObjectURL = vi.fn().mockReturnValue('blob:mock-agents-preview');
+    URL.revokeObjectURL = vi.fn();
+
+    const sentRequests: QitsElementShareRequest[] = [];
+    const elementShare: QitsElementShareHandler = {
+      listTargets: async () => [{ id: 'agy-1', label: 'Alpha Session' }],
+      preferredTargetId: () => 'agy-1',
+      send: async (req) => {
+        sentRequests.push(req);
+        return { summary: 'Sent to Alpha Session' };
+      },
+    };
+
+    try {
+      mount({ pageHref: 'https://qits.example.org/', elementShare });
+      await openPopover();
+
+      const popover = rootEl().querySelector<HTMLElement>('.qits-agents-popover')!;
+      expect(popover.hasAttribute('data-qits-pickable')).toBe(true);
+      expect(popover.hasAttribute('data-qits-pick-overlay')).toBe(false);
+
+      // Start element picker while Agents popover is open -> popover stays open.
+      const shareBtn = rootEl().querySelector<HTMLButtonElement>(
+        'button.qits-element-share-button',
+      )!;
+      shareBtn.click();
+      fixture!.detectChanges();
+      expect(rootEl().querySelector('.qits-agents-popover')).not.toBeNull();
+      expect(shareBtn.classList.contains('qits-capture-picking')).toBe(true);
+
+      // Dock buttons and picker hint cannot be picked.
+      const agentsBtn = rootEl().querySelector<HTMLButtonElement>('button.qits-agents-button')!;
+      agentsBtn.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+      fixture!.detectChanges();
+      expect(shareBtn.classList.contains('qits-capture-picking')).toBe(true);
+
+      // Pick the stopped Delivery Desk row: resolves without starting Delivery Desk or voice.
+      const deskRow = rootEl().querySelector<HTMLButtonElement>(
+        'button.qits-agent-item-delivery-desk',
+      )!;
+      deskRow.getBoundingClientRect = () =>
+        ({
+          left: 16,
+          top: 100,
+          right: 296,
+          bottom: 140,
+          width: 280,
+          height: 40,
+          x: 16,
+          y: 100,
+          toJSON: () => ({}),
+        }) as DOMRect;
+      deskRow.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+
+      await vi.waitFor(() => {
+        fixture!.detectChanges();
+        expect(rootEl().querySelector('[role="dialog"]')).not.toBeNull();
+      });
+      expect(audioSockets).toHaveLength(0);
+      expect(engines).toHaveLength(0);
+      expect(fetchCalls.filter((c) => c.url.includes('/desk/start'))).toHaveLength(0);
+      expect(fetchCalls.filter((c) => c.url.includes('/adhoc/agents'))).toHaveLength(0);
+
+      // Cancel preview dialog -> Agents popover is still open.
+      rootEl().querySelector<HTMLButtonElement>('button.qits-element-share-cancel')!.click();
+      fixture!.detectChanges();
+      expect(rootEl().querySelector('.qits-agents-popover')).not.toBeNull();
+
+      // Start picker again, hover-open "All agents" submenu while picking, and pick an entry
+      // while async capture is in flight so isCapturing prevents mouseleave from dismissing it.
+      holdNextDecode = true;
+      shareBtn.click();
+      fixture!.detectChanges();
+
+      const allAgentsGroup = rootEl().querySelector<HTMLElement>('.qits-all-agents-group')!;
+      allAgentsGroup.dispatchEvent(new MouseEvent('mouseenter'));
+      fixture!.detectChanges();
+      const submenu = rootEl().querySelector<HTMLElement>('#qits-all-agents-submenu')!;
+      expect(submenu).not.toBeNull();
+      expect(submenu.hasAttribute('data-qits-pick-overlay')).toBe(false);
+
+      const submenuMicBtn = submenu.querySelector<HTMLButtonElement>(
+        'div.qits-all-agent-item button.qits-agent-mic-btn',
+      )!;
+      submenuMicBtn.getBoundingClientRect = () =>
+        ({
+          left: 560,
+          top: 126,
+          right: 588,
+          bottom: 154,
+          width: 28,
+          height: 28,
+          x: 560,
+          y: 126,
+          toJSON: () => ({}),
+        }) as DOMRect;
+      submenuMicBtn.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+
+      await vi.waitFor(() => {
+        fixture!.detectChanges();
+        expect(shareBtn.classList.contains('qits-capture-busy')).toBe(true);
+      });
+      // Mouse leaves the submenu while capture is in flight -> isCapturing keeps submenu open.
+      allAgentsGroup.dispatchEvent(new MouseEvent('mouseleave'));
+      await new Promise((resolve) => setTimeout(resolve, 220));
+      fixture!.detectChanges();
+      expect(rootEl().querySelector('#qits-all-agents-submenu')).not.toBeNull();
+      expect(audioSockets).toHaveLength(0);
+      expect(engines).toHaveLength(0);
+      expect(rootEl().querySelector('.qits-terminal-dialog')).toBeNull();
+
+      decodeHold();
+      await vi.waitFor(() => {
+        fixture!.detectChanges();
+        expect(rootEl().querySelector('[role="dialog"]')).not.toBeNull();
+      });
+      rootEl().querySelector<HTMLButtonElement>('button.qits-element-share-cancel')!.click();
+      fixture!.detectChanges();
+      expect(sentRequests).toHaveLength(0);
+
+      // Camera capture also keeps the Agents popover open while picking, and Escape ends only the picker.
+      const cameraBtn = rootEl().querySelector<HTMLButtonElement>(
+        'button.qits-capture-button:not(.qits-element-share-button)',
+      )!;
+      cameraBtn.click();
+      fixture!.detectChanges();
+      expect(cameraBtn.classList.contains('qits-capture-picking')).toBe(true);
+      expect(rootEl().querySelector('.qits-agents-popover')).not.toBeNull();
+
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }));
+      await vi.waitFor(() => {
+        fixture!.detectChanges();
+        expect(cameraBtn.classList.contains('qits-capture-picking')).toBe(false);
+      });
+      expect(rootEl().querySelector('.qits-agents-popover')).not.toBeNull();
+
+      // Without a running picker, clicking outside still closes the Agents popover.
+      document.body.dispatchEvent(new Event('pointerdown', { bubbles: true, cancelable: true }));
+      fixture!.detectChanges();
+      expect(rootEl().querySelector('.qits-agents-popover')).toBeNull();
+    } finally {
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }));
+      if (originalDecode) {
+        HTMLImageElement.prototype.decode = originalDecode;
+      } else {
+        delete (HTMLImageElement.prototype as Partial<HTMLImageElement>).decode;
+      }
+      HTMLCanvasElement.prototype.getContext = originalGetContext;
+      HTMLCanvasElement.prototype.toDataURL = originalToDataURL;
+      URL.createObjectURL = originalCreateObjectURL;
+      URL.revokeObjectURL = originalRevokeObjectURL;
+    }
   });
 
   it('renders segmented harness quota left in the popover header, excludes counts: false, handles passed resetsAt and Not known, and refreshes on header Refresh (qits-6199)', async () => {

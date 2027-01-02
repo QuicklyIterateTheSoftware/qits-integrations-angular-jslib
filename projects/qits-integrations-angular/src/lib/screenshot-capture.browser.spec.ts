@@ -122,6 +122,61 @@ describe('captureScreenshot', () => {
     expect(shot).toBeUndefined();
     expect(warn).toHaveBeenCalledTimes(1);
   });
+
+  it('includes promoted [data-qits-pickable] popovers at exact viewport coordinates (including on scrolled pages) while excluding non-pickable overlay chrome (qits-6202)', async () => {
+    const iframe = await frameWith(
+      '<style>' +
+        'body { margin: 0; background: rgb(255, 255, 255); }' +
+        '.spacer { height: 600px; background: rgb(240, 244, 248); }' +
+        '.dock { position: fixed; left: 16px; bottom: 16px; z-index: 2147483000; display: flex; flex-direction: column; gap: 8px; }' +
+        '.dock-wrap { position: relative; }' +
+        '.popover { position: absolute; left: 0; bottom: 52px; width: 120px; height: 60px; background: rgb(37, 99, 235); }' +
+        '.submenu { position: absolute; left: 126px; bottom: 0; width: 80px; height: 40px; background: rgb(22, 163, 74); }' +
+        '.dock-btn { width: 44px; height: 44px; background: rgb(255, 0, 0); border: 0; }' +
+        '</style>' +
+        '<div class="spacer">Top</div>' +
+        '<div class="spacer">Bottom</div>' +
+        '<div class="dock" data-qits-pick-overlay="">' +
+        '  <div class="dock-wrap">' +
+        '    <div id="pop" class="popover" data-qits-pickable="">' +
+        '      <div id="sub" class="submenu"></div>' +
+        '    </div>' +
+        '    <button class="dock-btn">Dock</button>' +
+        '  </div>' +
+        '</div>',
+      { width: 400, height: 260 },
+    );
+    const doc = iframe.contentDocument!;
+    iframe.contentWindow!.scrollTo(0, 400);
+    expect(iframe.contentWindow!.scrollY).toBeGreaterThan(300);
+
+    const popRect = doc.getElementById('pop')!.getBoundingClientRect();
+    const subRect = doc.getElementById('sub')!.getBoundingClientRect();
+
+    const shot = await captureScreenshot(doc);
+    expect(shot).toBeDefined();
+    const img = await decodePngPixels(shot!.dataBase64);
+
+    // Promoted popover (blue) renders at its live viewport coordinates despite scrollY > 0.
+    const [pR, , pB, pA] = pixelAt(img, popRect.left + 20, popRect.top + 20);
+    expect(pA).toBe(255);
+    expect(pB).toBeGreaterThan(200);
+    expect(pR).toBeLessThan(80);
+
+    // Flyout submenu (green) inside the popover renders at its live viewport coordinates too.
+    const [sR, sG, sB, sA] = pixelAt(img, subRect.left + 20, subRect.top + 20);
+    expect(sA).toBe(255);
+    expect(sG).toBeGreaterThan(140);
+    expect(sR).toBeLessThan(60);
+    expect(sB).toBeLessThan(100);
+
+    // Non-pickable dock button (red) inside [data-qits-pick-overlay] is completely excluded.
+    const redPixels = countMatchingPixels(
+      img,
+      (r, g, b, a) => a > 200 && r > 220 && g < 30 && b < 30,
+    );
+    expect(redPixels).toBe(0);
+  });
 });
 
 describe('captureElementScreenshot', () => {
@@ -769,5 +824,49 @@ describe('captureElementScreenshot', () => {
         expect(rdoc.defaultView!.getComputedStyle(el!).backgroundColor).toBe('rgb(22, 163, 74)');
       }
     }
+  });
+
+  it('captures element screenshots inside flex-offset [data-qits-pickable] popovers and flyout submenus nested in [data-qits-pick-overlay] without geometry shift (qits-6202)', async () => {
+    const iframe = await frameWith(
+      '<style>' +
+        'body { margin: 0; background: rgb(255, 255, 255); }' +
+        '.dock { position: fixed; left: 16px; bottom: 16px; z-index: 2147483000; display: flex; flex-direction: column; gap: 8px; }' +
+        '.top-row { display: flex; align-items: center; gap: 8px; }' +
+        '.agents-dock, .work-dock { position: relative; display: flex; align-items: center; }' +
+        '.dock-btn { width: 44px; height: 44px; background: rgb(255, 0, 0); border: 0; }' +
+        '.work-popover { position: absolute; left: calc(100% + 8px); bottom: 0; width: 160px; padding: 8px; background: rgb(31, 41, 55); box-sizing: border-box; }' +
+        '.work-row { display: block; width: 100%; height: 32px; background: rgb(37, 99, 235); border: 0; }' +
+        '</style>' +
+        '<div class="dock" data-qits-pick-overlay="">' +
+        '  <div class="top-row">' +
+        '    <div class="agents-dock"><button class="dock-btn">A</button></div>' +
+        '    <div class="work-dock">' +
+        '      <div class="work-popover" data-qits-pickable="">' +
+        '        <button id="work-row" class="work-row">Item</button>' +
+        '      </div>' +
+        '      <button class="dock-btn">W</button>' +
+        '    </div>' +
+        '  </div>' +
+        '</div>',
+      { width: 400, height: 260 },
+    );
+    const row = iframe.contentDocument!.getElementById('work-row')!;
+
+    const shot = await captureElementScreenshot(row);
+    expect(shot).toBeDefined();
+    expect(shot!.width).toBe(144);
+    expect(shot!.height).toBe(32);
+    expect(shot!.backdropColor).toBe('rgb(31, 41, 55)');
+    expect(shot!.colorScheme).toBe('dark');
+
+    const img = await decodePngPixels(shot!.dataBase64);
+    const bluePixels = countMatchingPixels(img, (r, g, b, a) => a > 200 && b > 200 && r < 80);
+    const redPixels = countMatchingPixels(
+      img,
+      (r, g, b, a) => a > 200 && r > 220 && g < 30 && b < 30,
+    );
+    // Entire row is blue (no 52px horizontal shift from dropped .agents-dock) and zero red dock button bleed.
+    expect(bluePixels).toBeGreaterThan(img.width * img.height * 0.7);
+    expect(redPixels).toBe(0);
   });
 });

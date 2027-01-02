@@ -928,4 +928,98 @@ describe('QitsCaptureButton host menu and focus isolation (qits-6158)', () => {
       document.removeEventListener('pointerdown', hostPointerDown);
     }
   });
+
+  it('leaves open Agents popover open on Escape and outside pointerdown while picking or capturing, and preserves host Escape isolation (qits-6202)', async () => {
+    // Open Agents popover and All agents submenu.
+    rootEl().querySelector<HTMLButtonElement>('button.qits-agents-button')!.click();
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      expect(rootEl().querySelector('button.qits-all-agents-trigger')).not.toBeNull();
+    });
+    rootEl().querySelector<HTMLButtonElement>('button.qits-all-agents-trigger')!.click();
+    fixture.detectChanges();
+    expect(rootEl().querySelector('#qits-all-agents-submenu')).not.toBeNull();
+
+    // Start element picker -> popover and submenu stay open.
+    rootEl().querySelector<HTMLButtonElement>('button.qits-element-share-button')!.click();
+    fixture.detectChanges();
+    expect(rootEl().querySelector('.qits-agents-popover')).not.toBeNull();
+    expect(rootEl().querySelector('#qits-all-agents-submenu')).not.toBeNull();
+    expect(
+      rootEl()
+        .querySelector<HTMLButtonElement>('button.qits-element-share-button')!
+        .classList.contains('qits-capture-picking'),
+    ).toBe(true);
+
+    // Outside pointerdown while picking does NOT close the popover.
+    target.dispatchEvent(new Event('pointerdown', { bubbles: true, cancelable: true }));
+    fixture.detectChanges();
+    expect(rootEl().querySelector('.qits-agents-popover')).not.toBeNull();
+    expect(rootEl().querySelector('#qits-all-agents-submenu')).not.toBeNull();
+
+    // Escape while picking ends ONLY the picker, isolates host listeners, and leaves popover + submenu open.
+    const pickEsc = new KeyboardEvent('keydown', {
+      key: 'Escape',
+      bubbles: true,
+      cancelable: true,
+    });
+    hostInput.dispatchEvent(pickEsc);
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      expect(
+        rootEl()
+          .querySelector<HTMLButtonElement>('button.qits-element-share-button')!
+          .classList.contains('qits-capture-picking'),
+      ).toBe(false);
+    });
+    expect(pickEsc.defaultPrevented).toBe(true);
+    expect(hostInputEscape).not.toHaveBeenCalled();
+    expect(hostDocEscape).not.toHaveBeenCalled();
+    expect(rootEl().querySelector('.qits-agents-popover')).not.toBeNull();
+    expect(rootEl().querySelector('#qits-all-agents-submenu')).not.toBeNull();
+
+    // Also verify Escape during share-capturing is swallowed without closing the popover.
+    let resolveDecode!: () => void;
+    HTMLImageElement.prototype.decode = vi.fn(
+      () => new Promise<void>((resolve) => (resolveDecode = resolve)),
+    );
+    rootEl().querySelector<HTMLButtonElement>('button.qits-element-share-button')!.click();
+    fixture.detectChanges();
+    target.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      expect(
+        rootEl()
+          .querySelector<HTMLButtonElement>('button.qits-element-share-button')!
+          .classList.contains('qits-capture-busy'),
+      ).toBe(true);
+    });
+
+    const capturingEsc = new KeyboardEvent('keydown', {
+      key: 'Escape',
+      bubbles: true,
+      cancelable: true,
+    });
+    hostInput.dispatchEvent(capturingEsc);
+    fixture.detectChanges();
+    expect(capturingEsc.defaultPrevented).toBe(true);
+    expect(hostInputEscape).not.toHaveBeenCalled();
+    expect(hostDocEscape).not.toHaveBeenCalled();
+    expect(rootEl().querySelector('.qits-agents-popover')).not.toBeNull();
+    expect(rootEl().querySelector('#qits-all-agents-submenu')).not.toBeNull();
+
+    resolveDecode();
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      expect(rootEl().querySelector('[role="dialog"]')).not.toBeNull();
+    });
+    // Cancel share preview dialog -> back to idle; popover is still open, and outside click now closes it.
+    rootEl().querySelector<HTMLButtonElement>('button.qits-element-share-cancel')!.click();
+    fixture.detectChanges();
+    expect(rootEl().querySelector('.qits-agents-popover')).not.toBeNull();
+
+    target.dispatchEvent(new Event('pointerdown', { bubbles: true, cancelable: true }));
+    fixture.detectChanges();
+    expect(rootEl().querySelector('.qits-agents-popover')).toBeNull();
+  });
 });

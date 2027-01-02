@@ -16,6 +16,12 @@ import {
   setRefinerWorkPopoverLoaderForTesting,
 } from './capture-button.component';
 import { resetCaptureForTesting, setCaptureRelay } from './capture-config';
+import {
+  QITS_ELEMENT_SHARE,
+  type QitsElementShareHandler,
+  type QitsElementShareRequest,
+} from './element-share';
+import { captureScreenshot } from './screenshot-capture';
 import { provideQitsBearerSignIn } from './sign-in/provide-qits-bearer-sign-in';
 import { QITS_SIGN_IN_FETCH, QitsTokens } from './sign-in/qits-tokens';
 import {
@@ -41,6 +47,7 @@ describe('QitsCaptureButton Refiner Work dock in Chromium (qits-6152)', () => {
   let dockRef: ComponentRef<QitsCaptureButton> | null = null;
   let fetchHandler: (url: string, init: RequestInit) => Promise<Response>;
   let fetchCalls: { url: string; init: RequestInit }[];
+  let lastShareRequest: QitsElementShareRequest | null = null;
 
   function jsonResponse(body: unknown, status = 200): Response {
     return new Response(JSON.stringify(body), {
@@ -51,6 +58,7 @@ describe('QitsCaptureButton Refiner Work dock in Chromium (qits-6152)', () => {
 
   beforeEach(() => {
     fetchCalls = [];
+    lastShareRequest = null;
     setCaptureRelay({
       ingestUrl: INGEST_URL,
       resourceAttributes: { 'qits.project.slug': 'shop' },
@@ -69,6 +77,17 @@ describe('QitsCaptureButton Refiner Work dock in Chromium (qits-6152)', () => {
         {
           provide: QitsTokens,
           useValue: { accessToken: async () => 'tok-browser-work', retryToken: async () => null },
+        },
+        {
+          provide: QITS_ELEMENT_SHARE,
+          useValue: {
+            listTargets: async () => [{ id: 'agent-1', label: 'Alpha Agent' }],
+            preferredTargetId: () => 'agent-1',
+            send: async (req: QitsElementShareRequest) => {
+              lastShareRequest = req;
+              return { summary: 'Sent to Alpha Agent' };
+            },
+          } satisfies QitsElementShareHandler,
         },
         {
           provide: QITS_SIGN_IN_FETCH,
@@ -198,7 +217,8 @@ describe('QitsCaptureButton Refiner Work dock in Chromium (qits-6152)', () => {
     });
 
     const popover = dockEl.querySelector<HTMLElement>('.qits-work-popover')!;
-    expect(popover.hasAttribute('data-qits-pick-overlay')).toBe(true);
+    expect(popover.hasAttribute('data-qits-pickable')).toBe(true);
+    expect(popover.hasAttribute('data-qits-pick-overlay')).toBe(false);
     if (window.innerWidth >= 420) {
       const popoverRect = popover.getBoundingClientRect();
       expect(popoverRect.left).toBeGreaterThanOrEqual(workRect.right);
@@ -428,5 +448,120 @@ describe('QitsCaptureButton Refiner Work dock in Chromium (qits-6152)', () => {
     expect(dockEl.querySelector('.qits-capture-toast-message')?.textContent?.trim()).toBe(
       'Assigned shop-42 to worker-46',
     );
+  });
+
+  it('keeps Work popover open on picker start, captures accurate element screenshot without horizontal shift, and includes Work popover in full-page camera capture (qits-6202)', async () => {
+    fetchHandler = async (url) => {
+      if (url.includes('/projects/api/projects/shop/work?assignee=refiner&active=true')) {
+        return jsonResponse({
+          entities: [
+            {
+              qualifiedId: 'shop-42',
+              title: 'Refine checkout summary',
+              archetype: 'TICKET',
+              ticketType: 'IMPROVEMENT',
+              status: 'REFINED',
+              assignee: 'refiner',
+              projectSlug: 'shop',
+            },
+          ],
+        });
+      }
+      return jsonResponse({}, 404);
+    };
+
+    const decodePixels = async (base64: string) => {
+      const img = document.createElement('img');
+      img.src = `data:image/png;base64,${base64}`;
+      await img.decode();
+      const canvas = document.createElement('canvas');
+      canvas.width = img.naturalWidth;
+      canvas.height = img.naturalHeight;
+      const ctx = canvas.getContext('2d')!;
+      ctx.drawImage(img, 0, 0);
+      return {
+        width: canvas.width,
+        height: canvas.height,
+        data: ctx.getImageData(0, 0, canvas.width, canvas.height).data,
+      };
+    };
+
+    setRefinerWorkPopoverLoaderForTesting(() => import('./work/refiner-work-popover.component'));
+
+    const dockEl = mountDock();
+    dockEl.querySelector<HTMLButtonElement>('button.qits-work-button')!.click();
+    await vi.waitFor(() => {
+      dockRef!.changeDetectorRef.detectChanges();
+      expect(dockEl.querySelector('button.qits-work-item')).not.toBeNull();
+    });
+
+    const shareBtn = dockEl.querySelector<HTMLButtonElement>('button.qits-element-share-button')!;
+    shareBtn.click();
+    dockRef!.changeDetectorRef.detectChanges();
+    expect(dockEl.querySelector('.qits-work-popover')).not.toBeNull();
+
+    // Pick Work item -> no Work dialog opens; element-share preview renders accurate pixels.
+    const workItem = dockEl.querySelector<HTMLButtonElement>('button.qits-work-item')!;
+    workItem.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+    await vi.waitFor(() => {
+      dockRef!.changeDetectorRef.detectChanges();
+      expect(dockEl.querySelector('.qits-element-share-dialog')).not.toBeNull();
+    });
+    expect(dockEl.querySelector('.qits-work-dialog-backdrop')).toBeNull();
+
+    dockEl.querySelector<HTMLButtonElement>('button.qits-element-share-send')!.click();
+    await vi.waitFor(() => {
+      dockRef!.changeDetectorRef.detectChanges();
+      expect(lastShareRequest).not.toBeNull();
+    });
+
+    const itemImg = await decodePixels(lastShareRequest!.screenshot.dataBase64);
+    expect(itemImg.width).toBeGreaterThan(50);
+    expect(itemImg.height).toBeGreaterThan(20);
+    // Verify dark popover surface pixels and light text pixels both appear (not shifted blank white).
+    let darkSurface = 0;
+    let brightText = 0;
+    for (let i = 0; i < itemImg.data.length; i += 4) {
+      const [r, g, b, a] = [
+        itemImg.data[i],
+        itemImg.data[i + 1],
+        itemImg.data[i + 2],
+        itemImg.data[i + 3],
+      ];
+      if (a > 200 && r >= 20 && r <= 45 && g >= 30 && g <= 55 && b >= 45 && b <= 70) {
+        darkSurface++;
+      }
+      if (a > 200 && (r > 130 || g > 170 || b > 200)) {
+        brightText++;
+      }
+    }
+    expect(darkSurface).toBeGreaterThan(100);
+    expect(brightText).toBeGreaterThan(20);
+
+    // Full-page camera screenshot includes the open Work popover at its viewport position while
+    // excluding the dock buttons.
+    const popoverRect = dockEl
+      .querySelector<HTMLElement>('.qits-work-popover')!
+      .getBoundingClientRect();
+    const fullShot = await captureScreenshot(document);
+    expect(fullShot).toBeDefined();
+    const fullImg = await decodePixels(fullShot!.dataBase64);
+    const px = Math.round(popoverRect.left + 20);
+    const py = Math.round(popoverRect.top + 12);
+    const idx = (py * fullImg.width + px) * 4;
+    expect(fullImg.data[idx + 3]).toBe(255);
+    expect(fullImg.data[idx]).toBeLessThan(65);
+    expect(fullImg.data[idx + 1]).toBeLessThan(75);
+    expect(fullImg.data[idx + 2]).toBeLessThan(90);
+
+    // Escape while picking ends only picker and leaves Work popover open.
+    shareBtn.click();
+    dockRef!.changeDetectorRef.detectChanges();
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }));
+    await vi.waitFor(() => {
+      dockRef!.changeDetectorRef.detectChanges();
+      expect(shareBtn.classList.contains('qits-capture-picking')).toBe(false);
+    });
+    expect(dockEl.querySelector('.qits-work-popover')).not.toBeNull();
   });
 });
