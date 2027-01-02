@@ -893,10 +893,26 @@ export class QitsAgentsVoicePopover implements OnInit {
   protected readonly allAgentsOpen = signal(false);
 
   private readonly pendingAdhocAgentId = signal<string | null>(null);
+  private readonly createdAdhocNode = signal<string | null>(null);
 
   protected readonly partition = computed<QitsDockAgentsPartition>(() =>
     partitionDockAgents(this.rawAgents()),
   );
+
+  protected readonly pendingAdhocNodeName = computed<string | null>(() => {
+    if (this.adhocCreatePhase() !== 'starting') {
+      return null;
+    }
+    const pendingId = this.pendingAdhocAgentId();
+    if (pendingId) {
+      const matched = this.rawAgents().find((agent) => agent?.agentId?.trim() === pendingId);
+      const polledNode = readListedAgentNodeName(matched);
+      if (polledNode) {
+        return polledNode;
+      }
+    }
+    return this.createdAdhocNode();
+  });
 
   protected readonly visibleAdhocAgents = computed(() => {
     const pendingId = this.pendingAdhocAgentId();
@@ -943,8 +959,10 @@ export class QitsAgentsVoicePopover implements OnInit {
     switch (this.adhocCreatePhase()) {
       case 'creating':
         return 'Creating workspace…';
-      case 'starting':
-        return 'Starting on cluster node…';
+      case 'starting': {
+        const node = this.pendingAdhocNodeName();
+        return node ? `Starting on ${node}…` : 'Starting on cluster node…';
+      }
       default:
         return 'No available Ad Hoc agent';
     }
@@ -954,8 +972,10 @@ export class QitsAgentsVoicePopover implements OnInit {
     switch (this.adhocCreatePhase()) {
       case 'creating':
         return 'Ad Hoc agent — creating';
-      case 'starting':
-        return 'Ad Hoc agent — starting';
+      case 'starting': {
+        const node = this.pendingAdhocNodeName();
+        return node ? `Ad Hoc agent — starting on ${node}` : 'Ad Hoc agent — starting';
+      }
       default:
         return 'Start new Ad Hoc agent';
     }
@@ -1120,6 +1140,7 @@ export class QitsAgentsVoicePopover implements OnInit {
     this.actionError.set(null);
     this.adhocCreatePhase.set('creating');
     this.pendingAdhocAgentId.set(null);
+    this.createdAdhocNode.set(null);
     const projectId = this.projectSlug().trim() || 'qits';
 
     try {
@@ -1144,15 +1165,16 @@ export class QitsAgentsVoicePopover implements OnInit {
         if (this.destroyed) {
           return;
         }
-        this.adhocCreatePhase.set('idle');
+        this.clearPendingAdhocStart();
         this.actionError.set(message);
         return;
       }
-      const createdId = await readCreatedAgentId(response);
+      const created = await readCreatedAdhocAgent(response);
       if (this.destroyed) {
         return;
       }
-      this.pendingAdhocAgentId.set(createdId);
+      this.pendingAdhocAgentId.set(created.agentId);
+      this.createdAdhocNode.set(created.nodeName);
       this.adhocStartRequestedAt = Date.now();
       this.adhocCreatePhase.set('starting');
       void this.loadVoiceAgents({ background: true });
@@ -1160,7 +1182,7 @@ export class QitsAgentsVoicePopover implements OnInit {
       if (this.destroyed) {
         return;
       }
-      this.adhocCreatePhase.set('idle');
+      this.clearPendingAdhocStart();
       this.actionError.set(formatError(err, 'Could not create Ad Hoc agent.'));
     }
   }
@@ -1427,8 +1449,7 @@ export class QitsAgentsVoicePopover implements OnInit {
       if (pendingId) {
         const matchedDock = partition.adhocAgents.find((a) => a.agentId === pendingId);
         if (matchedDock?.status === 'available') {
-          this.adhocCreatePhase.set('idle');
-          this.pendingAdhocAgentId.set(null);
+          this.clearPendingAdhocStart();
         } else {
           const matchedRaw = rawAgents.find((a) => a?.agentId?.trim() === pendingId);
           if (matchedRaw) {
@@ -1440,8 +1461,7 @@ export class QitsAgentsVoicePopover implements OnInit {
               isNodeAwayDetail(matchedRaw.phaseDetail) ||
               Boolean(refusal);
             if (failed) {
-              this.adhocCreatePhase.set('idle');
-              this.pendingAdhocAgentId.set(null);
+              this.clearPendingAdhocStart();
               this.actionError.set(
                 refusal ||
                   matchedRaw.phaseDetail?.trim() ||
@@ -1451,15 +1471,14 @@ export class QitsAgentsVoicePopover implements OnInit {
           }
         }
       } else if (partition.hasAvailableAdhoc) {
-        this.adhocCreatePhase.set('idle');
+        this.clearPendingAdhocStart();
       }
 
       if (
         this.adhocCreatePhase() === 'starting' &&
         Date.now() - this.adhocStartRequestedAt > POLL_TIMEOUT_MS
       ) {
-        this.adhocCreatePhase.set('idle');
-        this.pendingAdhocAgentId.set(null);
+        this.clearPendingAdhocStart();
         this.actionError.set('Timed out waiting for Ad Hoc agent to start.');
       }
     }
@@ -1550,6 +1569,12 @@ export class QitsAgentsVoicePopover implements OnInit {
     }, interval);
   }
 
+  private clearPendingAdhocStart(): void {
+    this.adhocCreatePhase.set('idle');
+    this.pendingAdhocAgentId.set(null);
+    this.createdAdhocNode.set(null);
+  }
+
   private clearPollTimer(): void {
     if (this.pollTimer !== null) {
       clearTimeout(this.pollTimer);
@@ -1584,20 +1609,57 @@ async function readResponseError(response: Response, fallback: string): Promise<
   return `${fallback} (HTTP ${response.status}).`;
 }
 
-async function readCreatedAgentId(response: Response): Promise<string | null> {
+interface CreatedAdhocAgentInfo {
+  readonly agentId: string | null;
+  readonly nodeName: string | null;
+}
+
+function nonEmptyTrimmed(value: unknown): string | null {
+  if (typeof value !== 'string') {
+    return null;
+  }
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function readListedAgentNodeName(agent: QitsListedVoiceAgent | undefined): string | null {
+  if (!agent) {
+    return null;
+  }
+  const record = agent as Readonly<Record<string, unknown>>;
+  return (
+    nonEmptyTrimmed(agent.host) ??
+    nonEmptyTrimmed(record['node']) ??
+    nonEmptyTrimmed(record['targetName'])
+  );
+}
+
+async function readCreatedAdhocAgent(response: Response): Promise<CreatedAdhocAgentInfo> {
   try {
     const body = (await response.json()) as {
       agentId?: unknown;
-      agent?: { agentId?: unknown } | null;
+      host?: unknown;
+      node?: unknown;
+      targetName?: unknown;
+      agent?: { agentId?: unknown; host?: unknown; node?: unknown; targetName?: unknown } | null;
+      workspace?: { host?: unknown; node?: unknown; targetName?: unknown } | null;
     } | null;
-    const id = body?.agentId ?? body?.agent?.agentId;
-    if (typeof id === 'string' && id.trim().length > 0) {
-      return id.trim();
-    }
+    const agentId = nonEmptyTrimmed(body?.agentId) ?? nonEmptyTrimmed(body?.agent?.agentId);
+    const nodeName =
+      nonEmptyTrimmed(body?.host) ??
+      nonEmptyTrimmed(body?.workspace?.host) ??
+      nonEmptyTrimmed(body?.agent?.host) ??
+      nonEmptyTrimmed(body?.node) ??
+      nonEmptyTrimmed(body?.workspace?.node) ??
+      nonEmptyTrimmed(body?.agent?.node) ??
+      nonEmptyTrimmed(body?.targetName) ??
+      nonEmptyTrimmed(body?.workspace?.targetName) ??
+      nonEmptyTrimmed(body?.agent?.targetName);
+    return { agentId, nodeName };
   } catch {
     // Optional JSON body.
   }
-  return null;
+  return { agentId: null, nodeName: null };
 }
 
 function formatError(err: unknown, fallback: string): string {

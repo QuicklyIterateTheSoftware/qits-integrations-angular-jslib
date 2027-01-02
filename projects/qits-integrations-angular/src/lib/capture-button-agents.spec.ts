@@ -1153,6 +1153,189 @@ describe('QitsCaptureButton Agents Voice Live dock', () => {
     expect(availableAdhoc.textContent).toContain('Voice');
   });
 
+  it('shows actual cluster node name in Starting on <node> once known from poll, with clean fallback before assignment (qits-6192)', async () => {
+    let pollStage = 0;
+    let resolvePoll2!: (res: Response) => void;
+    let resolvePoll3!: (res: Response) => void;
+    fetchHandler = async (url) => {
+      if (url.endsWith('/workspaces/api/adhoc/agents')) {
+        return jsonResponse({ agentId: 'adhoc-node-poll', host: '   ', workspace: { host: null } });
+      }
+      pollStage++;
+      if (pollStage === 1) {
+        return jsonResponse({ agents: [] });
+      }
+      if (pollStage === 2) {
+        return new Promise<Response>((resolve) => {
+          resolvePoll2 = resolve;
+        });
+      }
+      if (pollStage === 3) {
+        return new Promise<Response>((resolve) => {
+          resolvePoll3 = resolve;
+        });
+      }
+      return jsonResponse({
+        agents: [
+          {
+            agentId: 'adhoc-node-poll',
+            workspaceRowId: 90,
+            runState: 'RUNNING',
+            kind: 'ADHOC',
+            adhoc: true,
+            harness: 'AGY',
+            phase: 'READY',
+            host: 'ws-proof',
+            projectSlug: 'qits',
+            displayName: 'Ad hoc 1',
+          },
+        ],
+      });
+    };
+
+    mount({ pageHref: 'https://qits.example.org/', pollIntervalMs: 15 });
+    await openPopover();
+
+    const createBtn = rootEl().querySelector<HTMLButtonElement>(
+      'button.qits-agent-item-adhoc-create',
+    )!;
+    createBtn.click();
+
+    // Before placement node is assigned (blank host in create response), fallback stays clean.
+    await vi.waitFor(() => {
+      fixture!.detectChanges();
+      expect(pollStage).toBe(2);
+    });
+    const detailEl = () => createBtn.querySelector('.qits-agent-detail')?.textContent?.trim();
+    expect(detailEl()).toBe('Starting on cluster node…');
+    expect(detailEl()).not.toContain('undefined');
+    expect(createBtn.getAttribute('aria-label')).toBe('Ad Hoc agent — starting');
+
+    // Poll reports assigned placement node while still STARTING -> updates to 'Starting on ws-proof…'.
+    resolvePoll2(
+      jsonResponse({
+        agents: [
+          {
+            agentId: 'adhoc-node-poll',
+            workspaceRowId: 90,
+            runState: 'RUNNING',
+            kind: 'ADHOC',
+            adhoc: true,
+            harness: 'AGY',
+            phase: 'STARTING',
+            host: 'ws-proof',
+            projectSlug: 'qits',
+            displayName: 'Ad hoc 1',
+          },
+        ],
+      }),
+    );
+
+    await vi.waitFor(() => {
+      fixture!.detectChanges();
+      expect(detailEl()).toBe('Starting on ws-proof…');
+    });
+    expect(createBtn.getAttribute('aria-label')).toBe('Ad Hoc agent — starting on ws-proof');
+
+    // Once poll reports READY, creation row disappears and available Ad Hoc row renders.
+    await vi.waitFor(() => expect(pollStage).toBe(3));
+    resolvePoll3(
+      jsonResponse({
+        agents: [
+          {
+            agentId: 'adhoc-node-poll',
+            workspaceRowId: 90,
+            runState: 'RUNNING',
+            kind: 'ADHOC',
+            adhoc: true,
+            harness: 'AGY',
+            phase: 'READY',
+            host: 'ws-proof',
+            projectSlug: 'qits',
+            displayName: 'Ad hoc 1',
+          },
+        ],
+      }),
+    );
+    await vi.waitFor(() => {
+      fixture!.detectChanges();
+      expect(rootEl().querySelector('button.qits-agent-item-adhoc-create')).toBeNull();
+    });
+  });
+
+  it('shows Starting on <node> immediately from create response host/workspace.host and clears stale node on failure (qits-6192)', async () => {
+    let createAttempt = 0;
+    let resolveNextPoll: ((res: Response) => void) | null = null;
+    fetchHandler = async (url) => {
+      if (url.endsWith('/workspaces/api/adhoc/agents')) {
+        createAttempt++;
+        if (createAttempt === 1) {
+          return jsonResponse({
+            agentId: 'adhoc-node-1',
+            workspace: { id: 101, workspaceId: 'ws-101', host: '  ws-proof  ' },
+          });
+        }
+        return jsonResponse({ agentId: 'adhoc-node-2' });
+      }
+      if (createAttempt === 0) {
+        return jsonResponse({ agents: [] });
+      }
+      return new Promise<Response>((resolve) => {
+        resolveNextPoll = resolve;
+      });
+    };
+
+    mount({ pageHref: 'https://qits.example.org/', pollIntervalMs: 15 });
+    await openPopover();
+
+    const createBtn = rootEl().querySelector<HTMLButtonElement>(
+      'button.qits-agent-item-adhoc-create',
+    )!;
+    createBtn.click();
+
+    // Immediately displays trimmed node name from create response before poll settles.
+    await vi.waitFor(() => {
+      fixture!.detectChanges();
+      expect(createBtn.querySelector('.qits-agent-detail')?.textContent?.trim()).toBe(
+        'Starting on ws-proof…',
+      );
+    });
+    expect(createBtn.getAttribute('aria-label')).toBe('Ad Hoc agent — starting on ws-proof');
+
+    // First attempt fails -> clears pending node state so second attempt without a node falls back cleanly.
+    await vi.waitFor(() => expect(resolveNextPoll).not.toBeNull());
+    resolveNextPoll!(
+      jsonResponse({
+        agents: [
+          {
+            agentId: 'adhoc-node-1',
+            workspaceRowId: 101,
+            runState: 'FAILED',
+            kind: 'ADHOC',
+            adhoc: true,
+            harness: 'AGY',
+            phaseDetail: 'node crashed',
+          },
+        ],
+      }),
+    );
+    resolveNextPoll = null;
+
+    await vi.waitFor(() => {
+      fixture!.detectChanges();
+      expect(createBtn.disabled).toBe(false);
+    });
+
+    createBtn.click();
+    await vi.waitFor(() => {
+      fixture!.detectChanges();
+      expect(createBtn.querySelector('.qits-agent-detail')?.textContent?.trim()).toBe(
+        'Starting on cluster node…',
+      );
+    });
+    expect(createBtn.textContent).not.toContain('ws-proof');
+  });
+
   it('supports All agents submenu via hover (with leave delay) and keyboard ArrowRight / ArrowLeft / Escape', async () => {
     mount({ pageHref: 'https://qits.example.org/' });
     await openPopover();

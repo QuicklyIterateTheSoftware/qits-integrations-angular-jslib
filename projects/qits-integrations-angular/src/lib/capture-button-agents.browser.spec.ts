@@ -642,4 +642,120 @@ describe('QitsCaptureButton Agents dock in Chromium (qits-6140, qits-6151, qits-
     dockRef!.changeDetectorRef.detectChanges();
     expect(dockEl.querySelector('#qits-all-agents-submenu')?.textContent).toContain('qits-6181');
   });
+
+  it('shows clean fallback before node placement and Starting on <node> once assigned in Chromium (qits-6192)', async () => {
+    let pollStage = 0;
+    let resolvePoll2!: (res: Response) => void;
+    let resolvePoll3!: (res: Response) => void;
+
+    fetchHandler = async (url) => {
+      if (url.endsWith('/workspaces/api/adhoc/agents')) {
+        return jsonResponse({ agentId: 'adhoc-cluster-node' });
+      }
+      pollStage++;
+      if (pollStage === 1) {
+        return jsonResponse({ agents: [] });
+      }
+      if (pollStage === 2) {
+        return new Promise<Response>((resolve) => {
+          resolvePoll2 = resolve;
+        });
+      }
+      if (pollStage === 3) {
+        return new Promise<Response>((resolve) => {
+          resolvePoll3 = resolve;
+        });
+      }
+      return jsonResponse({
+        agents: [
+          {
+            agentId: 'adhoc-cluster-node',
+            workspaceRowId: 93,
+            runState: 'RUNNING',
+            kind: 'ADHOC',
+            adhoc: true,
+            harness: 'AGY',
+            phase: 'READY',
+            host: 'ws-proof',
+            displayName: 'Ad hoc 1',
+            projectSlug: 'qits',
+          },
+        ],
+      });
+    };
+
+    const dockEl = mountDock();
+    dockEl.querySelector<HTMLButtonElement>('button.qits-agents-button')!.click();
+    await vi.waitFor(() => {
+      dockRef!.changeDetectorRef.detectChanges();
+      expect(dockEl.querySelector('button.qits-agent-item-adhoc-create')).not.toBeNull();
+    });
+
+    const createBtn = dockEl.querySelector<HTMLButtonElement>(
+      'button.qits-agent-item-adhoc-create',
+    )!;
+    createBtn.click();
+
+    await vi.waitFor(() => {
+      dockRef!.changeDetectorRef.detectChanges();
+      expect(pollStage).toBe(2);
+    });
+    const detailText = () => createBtn.querySelector('.qits-agent-detail')?.textContent?.trim();
+    expect(detailText()).toBe('Starting on cluster node…');
+    expect(detailText()).not.toContain('undefined');
+
+    resolvePoll2(
+      jsonResponse({
+        agents: [
+          {
+            agentId: 'adhoc-cluster-node',
+            workspaceRowId: 93,
+            runState: 'RUNNING',
+            kind: 'ADHOC',
+            adhoc: true,
+            harness: 'AGY',
+            phase: 'STARTING',
+            host: 'ws-proof',
+            displayName: 'Ad hoc 1',
+            projectSlug: 'qits',
+          },
+        ],
+      }),
+    );
+
+    await vi.waitFor(() => {
+      dockRef!.changeDetectorRef.detectChanges();
+      expect(detailText()).toBe('Starting on ws-proof…');
+    });
+
+    await vi.waitFor(() => expect(pollStage).toBe(3));
+    resolvePoll3(
+      jsonResponse({
+        agents: [
+          {
+            agentId: 'adhoc-cluster-node',
+            workspaceRowId: 93,
+            runState: 'RUNNING',
+            kind: 'ADHOC',
+            adhoc: true,
+            harness: 'AGY',
+            phase: 'READY',
+            host: 'ws-proof',
+            displayName: 'Ad hoc 1',
+            projectSlug: 'qits',
+          },
+        ],
+      }),
+    );
+
+    await vi.waitFor(() => {
+      dockRef!.changeDetectorRef.detectChanges();
+      expect(dockEl.querySelector('button.qits-agent-item-adhoc-create')).toBeNull();
+    });
+    const greenAdhoc = dockEl.querySelector<HTMLButtonElement>(
+      'button.qits-agent-item-adhoc:not(.qits-agent-item-offline)',
+    )!;
+    expect(greenAdhoc.querySelector('.qits-status-bubble-green')).not.toBeNull();
+    expect(greenAdhoc.textContent).toContain('ws-proof');
+  });
 });
