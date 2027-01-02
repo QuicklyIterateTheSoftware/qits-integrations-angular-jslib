@@ -1,6 +1,7 @@
 import {
   ChangeDetectionStrategy,
   Component,
+  computed,
   DestroyRef,
   inject,
   input,
@@ -9,13 +10,16 @@ import {
 } from '@angular/core';
 import { QitsBearerFetch } from '../sign-in/bearer-fetch';
 import {
+  formatAssignToast,
   formatReleaseToast,
   formatWorkKind,
   formatWorkStatus,
+  parseLatestActiveWorker,
   parseRefinerWorkDetail,
   parseRefinerWorkList,
   readWorkResponseError,
   REFINER_ASSIGNEE,
+  type QitsActiveWorker,
   type QitsRefinerWorkDetail,
   type QitsRefinerWorkSummary,
 } from './refiner-work';
@@ -158,7 +162,7 @@ import {
             }
           </div>
 
-          @if (unassignError(); as alertMsg) {
+          @if (actionError(); as alertMsg) {
             <div class="qits-work-dialog-alert" role="alert">{{ alertMsg }}</div>
           }
 
@@ -166,18 +170,28 @@ import {
             <button
               type="button"
               class="qits-work-dialog-close"
-              [disabled]="unassigning()"
+              [disabled]="submitting()"
               (click)="closeDialog()"
             >
               Close
             </button>
+            @if (latestWorker(); as worker) {
+              <button
+                type="button"
+                class="qits-work-dialog-assign"
+                [disabled]="submitting() || detailLoading() || detailError() !== null"
+                (click)="assignToLatestWorker()"
+              >
+                {{ submittingAction() === 'assign' ? 'Assigning…' : 'Assign to ' + worker.name }}
+              </button>
+            }
             <button
               type="button"
               class="qits-work-dialog-unassign"
-              [disabled]="unassigning() || detailLoading() || detailError() !== null"
+              [disabled]="submitting() || detailLoading() || detailError() !== null"
               (click)="unassignRefiner()"
             >
-              {{ unassigning() ? 'Unassigning…' : 'Unassign Refiner' }}
+              {{ submittingAction() === 'unassign' ? 'Unassigning…' : 'Unassign Refiner' }}
             </button>
           </div>
         </div>
@@ -464,10 +478,11 @@ import {
       border-top: 1px solid #374151;
     }
     .qits-work-dialog-close,
+    .qits-work-dialog-assign,
     .qits-work-dialog-unassign {
       border: none;
       border-radius: 6px;
-      padding: 7px 14px;
+      padding: 7px 11px;
       font:
         13px/1.2 system-ui,
         sans-serif;
@@ -475,6 +490,7 @@ import {
       cursor: pointer;
     }
     .qits-work-dialog-close:disabled,
+    .qits-work-dialog-assign:disabled,
     .qits-work-dialog-unassign:disabled {
       opacity: 0.55;
       cursor: not-allowed;
@@ -485,6 +501,13 @@ import {
     }
     .qits-work-dialog-close:hover:not(:disabled) {
       background: #4b5563;
+    }
+    .qits-work-dialog-assign {
+      background: #047857;
+      color: #ffffff;
+    }
+    .qits-work-dialog-assign:hover:not(:disabled) {
+      background: #065f46;
     }
     .qits-work-dialog-unassign {
       background: #2563eb;
@@ -515,11 +538,14 @@ export class QitsRefinerWorkPopover implements OnInit {
   protected readonly detailLoading = signal(false);
   protected readonly detailError = signal<string | null>(null);
   protected readonly detail = signal<QitsRefinerWorkDetail | null>(null);
-  protected readonly unassigning = signal(false);
-  protected readonly unassignError = signal<string | null>(null);
+  protected readonly latestWorker = signal<QitsActiveWorker | null>(null);
+  protected readonly submittingAction = signal<'unassign' | 'assign' | null>(null);
+  protected readonly submitting = computed(() => this.submittingAction() !== null);
+  protected readonly actionError = signal<string | null>(null);
 
   private listSeq = 0;
   private detailSeq = 0;
+  private workerSeq = 0;
   private destroyed = false;
 
   constructor() {
@@ -603,9 +629,11 @@ export class QitsRefinerWorkPopover implements OnInit {
     this.selectedSummary.set(summary);
     this.detail.set(null);
     this.detailError.set(null);
-    this.unassignError.set(null);
-    this.unassigning.set(false);
+    this.latestWorker.set(null);
+    this.actionError.set(null);
+    this.submittingAction.set(null);
     void this.loadItemDetail(summary);
+    void this.loadLatestWorker();
   }
 
   protected reloadSelectedDetail(): void {
@@ -614,17 +642,76 @@ export class QitsRefinerWorkPopover implements OnInit {
       return;
     }
     void this.loadItemDetail(summary);
+    void this.loadLatestWorker();
   }
 
   protected closeDialog(): void {
-    if (this.unassigning()) {
+    if (this.submitting()) {
       return;
     }
     this.resetDialogState();
   }
 
+  protected async assignToLatestWorker(): Promise<void> {
+    if (this.submitting() || this.detailLoading() || this.detailError() !== null) {
+      return;
+    }
+    const worker = this.latestWorker();
+    const entity = this.detail() ?? this.selectedSummary();
+    const origin = this.projectsOrigin();
+    if (!worker || !entity || !origin || !this.bearerFetch) {
+      return;
+    }
+
+    const qualifiedId = entity.qualifiedId;
+    const expectedAssignee = entity.assignee ?? REFINER_ASSIGNEE;
+    this.submittingAction.set('assign');
+    this.actionError.set(null);
+
+    try {
+      const response = await this.bearerFetch.fetch(
+        `${origin}/projects/api/work/${encodeURIComponent(qualifiedId)}`,
+        {
+          method: 'PATCH',
+          credentials: 'omit',
+          headers: {
+            accept: 'application/json',
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify({
+            assignee: worker.name,
+            expectedAssignee,
+          }),
+        },
+      );
+      if (this.destroyed) {
+        return;
+      }
+      if (!response.ok) {
+        const message = await readWorkResponseError(response, `Could not assign to ${worker.name}`);
+        if (this.destroyed) {
+          return;
+        }
+        this.submittingAction.set(null);
+        this.actionError.set(message);
+        return;
+      }
+
+      this.resetDialogState();
+      this.items.update((list) => list.filter((item) => item.qualifiedId !== qualifiedId));
+      void this.loadWorkItems({ background: true });
+      this.notifyReleased()?.(formatAssignToast(qualifiedId, worker.name));
+    } catch (err) {
+      if (this.destroyed) {
+        return;
+      }
+      this.submittingAction.set(null);
+      this.actionError.set(formatError(err, `Could not assign to ${worker.name}.`));
+    }
+  }
+
   protected async unassignRefiner(): Promise<void> {
-    if (this.unassigning() || this.detailLoading() || this.detailError() !== null) {
+    if (this.submitting() || this.detailLoading() || this.detailError() !== null) {
       return;
     }
     const entity = this.detail() ?? this.selectedSummary();
@@ -635,8 +722,8 @@ export class QitsRefinerWorkPopover implements OnInit {
 
     const qualifiedId = entity.qualifiedId;
     const expectedAssignee = entity.assignee ?? REFINER_ASSIGNEE;
-    this.unassigning.set(true);
-    this.unassignError.set(null);
+    this.submittingAction.set('unassign');
+    this.actionError.set(null);
 
     try {
       const response = await this.bearerFetch.fetch(
@@ -662,8 +749,8 @@ export class QitsRefinerWorkPopover implements OnInit {
         if (this.destroyed) {
           return;
         }
-        this.unassigning.set(false);
-        this.unassignError.set(message);
+        this.submittingAction.set(null);
+        this.actionError.set(message);
         return;
       }
 
@@ -688,8 +775,40 @@ export class QitsRefinerWorkPopover implements OnInit {
       if (this.destroyed) {
         return;
       }
-      this.unassigning.set(false);
-      this.unassignError.set(formatError(err, 'Could not unassign Refiner.'));
+      this.submittingAction.set(null);
+      this.actionError.set(formatError(err, 'Could not unassign Refiner.'));
+    }
+  }
+
+  private async loadLatestWorker(): Promise<void> {
+    const origin = this.projectsOrigin();
+    if (!origin || !this.bearerFetch) {
+      this.latestWorker.set(null);
+      return;
+    }
+    const seq = ++this.workerSeq;
+    try {
+      const response = await this.bearerFetch.fetch(`${origin}/projects/api/workers`, {
+        credentials: 'omit',
+        headers: { accept: 'application/json' },
+      });
+      if (this.destroyed || seq !== this.workerSeq) {
+        return;
+      }
+      if (!response.ok) {
+        this.latestWorker.set(null);
+        return;
+      }
+      const body: unknown = await response.json();
+      if (this.destroyed || seq !== this.workerSeq) {
+        return;
+      }
+      this.latestWorker.set(parseLatestActiveWorker(body));
+    } catch {
+      if (this.destroyed || seq !== this.workerSeq) {
+        return;
+      }
+      this.latestWorker.set(null);
     }
   }
 
@@ -743,7 +862,7 @@ export class QitsRefinerWorkPopover implements OnInit {
     if (this.selectedSummary() === null) {
       return false;
     }
-    if (!this.unassigning()) {
+    if (!this.submitting()) {
       this.resetDialogState();
     }
     return true;
@@ -751,12 +870,14 @@ export class QitsRefinerWorkPopover implements OnInit {
 
   private resetDialogState(): void {
     this.detailSeq++;
+    this.workerSeq++;
     this.selectedSummary.set(null);
     this.detail.set(null);
     this.detailLoading.set(false);
     this.detailError.set(null);
-    this.unassigning.set(false);
-    this.unassignError.set(null);
+    this.latestWorker.set(null);
+    this.submittingAction.set(null);
+    this.actionError.set(null);
   }
 }
 

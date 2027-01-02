@@ -279,4 +279,154 @@ describe('QitsCaptureButton Refiner Work dock in Chromium (qits-6152)', () => {
     dockRef!.changeDetectorRef.detectChanges();
     expect(dockEl.querySelector('.qits-work-popover')).toBeNull();
   });
+
+  it('renders Assign to <latest worker> next to Unassign Refiner in Chromium, handles 409 alert then 200 direct assign + toast (qits-6191)', async () => {
+    let patchAttempts = 0;
+    let assigned = false;
+    let lastPatchBody: unknown = null;
+
+    fetchHandler = async (url, init) => {
+      if (url.endsWith('/projects/api/workers')) {
+        return jsonResponse({
+          enabled: true,
+          workers: [
+            {
+              id: 'w-45',
+              name: 'worker-45',
+              state: 'WORKING',
+              runState: 'RUNNING',
+              createdAt: '2027-01-02T07:00:00Z',
+            },
+            {
+              id: 'w-46',
+              name: 'worker-46',
+              state: 'WORKING',
+              runState: 'RUNNING',
+              createdAt: '2027-01-02T08:03:12Z',
+            },
+            {
+              id: 'w-47',
+              name: 'worker-47',
+              state: 'ENDING',
+              runState: 'RUNNING',
+              createdAt: '2027-01-02T09:00:00Z',
+            },
+          ],
+        });
+      }
+      if (url.includes('/projects/api/projects/shop/work?assignee=refiner&active=true')) {
+        return jsonResponse({
+          entities: assigned
+            ? []
+            : [
+                {
+                  qualifiedId: 'shop-42',
+                  title: 'Refine checkout summary',
+                  archetype: 'TICKET',
+                  ticketType: 'IMPROVEMENT',
+                  status: 'REPORTED',
+                  assignee: 'refiner',
+                  projectSlug: 'shop',
+                },
+              ],
+        });
+      }
+      if (url.endsWith('/projects/api/work/shop-42') && init.method === 'PATCH') {
+        lastPatchBody = JSON.parse(String(init.body));
+        patchAttempts++;
+        if (patchAttempts === 1) {
+          return jsonResponse({ message: 'Assignee changed concurrently.' }, 409);
+        }
+        assigned = true;
+        return jsonResponse({
+          qualifiedId: 'shop-42',
+          status: 'REPORTED',
+          assignee: 'worker-46',
+        });
+      }
+      if (url.endsWith('/projects/api/work/shop-42')) {
+        return jsonResponse({
+          qualifiedId: 'shop-42',
+          title: 'Refine checkout summary',
+          archetype: 'TICKET',
+          ticketType: 'IMPROVEMENT',
+          status: 'REPORTED',
+          assignee: 'refiner',
+          description: 'Clear enough for worker implementation.',
+          acceptanceCriteria: [],
+        });
+      }
+      return jsonResponse({}, 404);
+    };
+
+    setRefinerWorkPopoverLoaderForTesting(() => import('./work/refiner-work-popover.component'));
+
+    const shellFixture = TestBed.createComponent(WorkBrowserShell);
+    const router = TestBed.inject(Router);
+    await router.navigateByUrl('/');
+    shellFixture.detectChanges();
+    const urlBefore = router.url;
+
+    const dockEl = mountDock();
+    dockEl.querySelector<HTMLButtonElement>('button.qits-work-button')!.click();
+    await vi.waitFor(() => {
+      dockRef!.changeDetectorRef.detectChanges();
+      expect(dockEl.querySelector('button.qits-work-item')).not.toBeNull();
+    });
+
+    dockEl.querySelector<HTMLButtonElement>('button.qits-work-item')!.click();
+    await vi.waitFor(() => {
+      dockRef!.changeDetectorRef.detectChanges();
+      expect(dockEl.querySelector('.qits-work-dialog-description')).not.toBeNull();
+      expect(dockEl.querySelector('button.qits-work-dialog-assign')).not.toBeNull();
+    });
+
+    const dialog = dockEl.querySelector<HTMLElement>('.qits-work-dialog-backdrop')!;
+    expect(dialog.querySelectorAll('input, textarea, select, [contenteditable]')).toHaveLength(0);
+    const footerButtons = Array.from(
+      dialog.querySelectorAll<HTMLButtonElement>('.qits-work-dialog-actions button'),
+    );
+    expect(footerButtons.map((b) => b.textContent?.trim())).toEqual([
+      'Close',
+      'Assign to worker-46',
+      'Unassign Refiner',
+    ]);
+
+    const assignBtn = footerButtons[1];
+    const unassignBtn = footerButtons[2];
+    expect(assignBtn.nextElementSibling).toBe(unassignBtn);
+    const assignRect = assignBtn.getBoundingClientRect();
+    const unassignRect = unassignBtn.getBoundingClientRect();
+    expect(assignRect.width).toBeGreaterThan(0);
+    expect(unassignRect.width).toBeGreaterThan(0);
+    if (Math.abs(assignRect.top - unassignRect.top) < 2) {
+      expect(assignRect.right).toBeLessThanOrEqual(unassignRect.left + 1);
+    }
+
+    // 409 Conflict keeps dialog open and shows inline role="alert".
+    assignBtn.click();
+    await vi.waitFor(() => {
+      dockRef!.changeDetectorRef.detectChanges();
+      expect(dockEl.querySelector('.qits-work-dialog-alert')?.textContent?.trim()).toBe(
+        'Assignee changed concurrently.',
+      );
+    });
+    expect(dockEl.querySelector('.qits-work-dialog-backdrop')).not.toBeNull();
+
+    // 200 OK patches assignee to worker-46, closes dialog, removes item, shows toast, no navigation.
+    assignBtn.click();
+    await vi.waitFor(() => {
+      dockRef!.changeDetectorRef.detectChanges();
+      expect(dockEl.querySelector('.qits-work-dialog-backdrop')).toBeNull();
+      expect(dockEl.querySelector('.qits-work-empty')).not.toBeNull();
+    });
+    expect(lastPatchBody).toEqual({
+      assignee: 'worker-46',
+      expectedAssignee: 'refiner',
+    });
+    expect(router.url).toBe(urlBefore);
+    expect(dockEl.querySelector('.qits-capture-toast-message')?.textContent?.trim()).toBe(
+      'Assigned shop-42 to worker-46',
+    );
+  });
 });
