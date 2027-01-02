@@ -29,10 +29,16 @@
           "builder": "@angular/build:unit-test",
           "options": {
             "tsConfig": "projects/qits-integrations-angular/tsconfig.spec.json",
-            "include": ["**/*.spec.ts", "../testing/**/*.spec.ts", "../pwa/**/*.spec.ts"],
+            "include": [
+              "**/*.spec.ts",
+              "../testing/**/*.spec.ts",
+              "../pwa/**/*.spec.ts",
+              "../terminal/**/*.spec.ts"
+            ],
             "exclude": [
               "projects/qits-integrations-angular/src/**/*.browser.spec.ts",
-              "../testing/**/*.browser.spec.ts"
+              "../testing/**/*.browser.spec.ts",
+              "../terminal/**/*.browser.spec.ts"
             ]
           }
         },
@@ -44,7 +50,8 @@
             "headless": true,
             "include": [
               "projects/qits-integrations-angular/src/**/*.browser.spec.ts",
-              "../testing/**/*.browser.spec.ts"
+              "../testing/**/*.browser.spec.ts",
+              "../terminal/**/*.browser.spec.ts"
             ]
           }
         },

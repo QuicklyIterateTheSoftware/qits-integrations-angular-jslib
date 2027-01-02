@@ -69,8 +69,37 @@ for (const key of ['types', 'default']) {
 // The ng-packagr secondary entries: each one's export is generated from its ng-package.json, so a
 // missing one means the entry was not built at all. `./pwa` (ticket qits-2152) is the one that
 // imports `@angular/service-worker`, which the main entry must never do — the app provides it.
-for (const subpath of ['./testing', './testing/browser', './pwa']) {
+for (const subpath of ['./testing', './testing/browser', './pwa', './terminal']) {
   if (!dist.exports?.[subpath]) fail(`${DIST}/package.json exports["${subpath}"] is missing`);
+}
+
+// Helper: collect all files reachable via static ES imports starting from `entryFile`.
+const collectStaticClosure = (entryFile) => {
+  const files = new Set();
+  const visit = (file) => {
+    if (files.has(file) || !existsSync(file)) return;
+    files.add(file);
+    const text = readFileSync(file, 'utf8');
+    for (const m of text.matchAll(/(?:\bfrom|\bimport)\s*['"](\.\/[^'"]+\.mjs)['"]/g)) {
+      visit(join(dirname(file), m[1]));
+    }
+  };
+  visit(entryFile);
+  return files;
+};
+
+// qits-6201: `@qits/angular/terminal` must stay acyclic with zero static imports from `@qits/angular`.
+const terminalBundle = dist.exports?.['./terminal']?.default;
+if (terminalBundle && existsSync(join(DIST, terminalBundle))) {
+  const terminalFiles = collectStaticClosure(join(DIST, terminalBundle));
+  for (const file of terminalFiles) {
+    const text = readFileSync(file, 'utf8');
+    if (/(?:\bfrom|\bimport)\s*['"]@qits\/angular(?:\/[^'"]*)?['"]/.test(text)) {
+      fail(
+        `${file} statically imports @qits/angular — ./terminal must have zero runtime imports from @qits/angular (qits-6201)`,
+      );
+    }
+  }
 }
 const mainBundle = dist.exports?.['.']?.default;
 if (mainBundle && existsSync(join(DIST, mainBundle))) {
@@ -126,13 +155,18 @@ if (mainBundle && existsSync(join(DIST, mainBundle))) {
     'QitsAgentsVoicePopover',
     'QitsRefinerWorkPopover',
     'QitsCaptureButton',
+    'QitsAgentTerminalDialog',
+    'QitsTerminalScreen',
+    '@qits/angular/terminal',
+    '@xterm/xterm',
+    '@xterm/addon-fit',
   ];
   for (const file of eagerFiles) {
     const text = readFileSync(file, 'utf8');
     for (const symbol of forbiddenInEager) {
       if (text.includes(symbol)) {
         fail(
-          `${file} references "${symbol}" — it must stay out of the eager entry and live only in a lazy FESM chunk (qits-6144)`,
+          `${file} references "${symbol}" — it must stay out of the eager entry and live only in a lazy FESM chunk (qits-6144, qits-6201)`,
         );
       }
     }
@@ -144,17 +178,46 @@ if (mainBundle && existsSync(join(DIST, mainBundle))) {
     { label: 'voice runtime', pattern: /\/qits-angular-voice-runtime-[^/]+\.mjs$/ },
     { label: 'agents voice popover', pattern: /\/qits-angular-agents-voice-popover[^/]*\.mjs$/ },
     { label: 'refiner work popover', pattern: /\/qits-angular-refiner-work-popover[^/]*\.mjs$/ },
+    { label: 'agent terminal dialog', pattern: /\/qits-angular-agent-terminal-dialog[^/]*\.mjs$/ },
   ];
+  const matchedLazyChunks = new Map();
   for (const { label, pattern } of requiredLazyChunks) {
     const match = [...dynamicChunks].find((chunk) => pattern.test(chunk));
     if (!match) {
       fail(
-        `missing lazy FESM chunk for ${label} — expected a dynamic import("./qits-angular-...") chunk (qits-6144)`,
+        `missing lazy FESM chunk for ${label} — expected a dynamic import("./qits-angular-...") chunk (qits-6144, qits-6201)`,
       );
     } else if (!existsSync(match)) {
       fail(`lazy FESM chunk for ${label} (${match}) does not exist on disk`);
     } else if (eagerFiles.has(match)) {
       fail(`lazy FESM chunk for ${label} (${match}) is also statically imported by ${mainBundle}`);
+    } else {
+      matchedLazyChunks.set(label, match);
+    }
+  }
+
+  // qits-6201: terminal and xterm symbols must never appear in the static import closures of
+  // capture-button or agents-voice-popover — only inside the lazy agent-terminal-dialog chunk and
+  // the ./terminal secondary entry point.
+  const forbiddenInDockAndPopover = [
+    'QitsAgentTerminalDialog',
+    'QitsTerminalScreen',
+    '@qits/angular/terminal',
+    '@xterm/xterm',
+    '@xterm/addon-fit',
+  ];
+  for (const label of ['capture button', 'agents voice popover']) {
+    const chunk = matchedLazyChunks.get(label);
+    if (!chunk) continue;
+    for (const file of collectStaticClosure(chunk)) {
+      const text = readFileSync(file, 'utf8');
+      for (const symbol of forbiddenInDockAndPopover) {
+        if (text.includes(symbol)) {
+          fail(
+            `${file} (in static closure of ${label}) references "${symbol}" — terminal/xterm code must load strictly lazily on first terminal icon click (qits-6201)`,
+          );
+        }
+      }
     }
   }
 }

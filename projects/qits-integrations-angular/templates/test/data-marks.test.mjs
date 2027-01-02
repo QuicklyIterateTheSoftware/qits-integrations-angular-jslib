@@ -11,6 +11,7 @@ import ts from 'typescript';
 import { NgtscProgram } from '@angular/compiler-cli';
 
 const LIBRARY = resolve('projects/qits-integrations-angular/src/public-api.ts');
+const TERMINAL = resolve('projects/qits-integrations-angular/terminal/src/public-api.ts');
 
 mkdirSync('tmp', { recursive: true });
 const dir = mkdtempSync(join(process.cwd(), 'tmp', 'templates-'));
@@ -205,7 +206,10 @@ before(() => {
     skipLibCheck: true,
     noEmit: true,
     types: [],
-    paths: { '@qits/angular': [LIBRARY] },
+    paths: {
+      '@qits/angular': [LIBRARY],
+      '@qits/angular/terminal': [TERMINAL],
+    },
     strictTemplates: true,
     strictInjectionParameters: true,
     strictInputAccessModifiers: true,

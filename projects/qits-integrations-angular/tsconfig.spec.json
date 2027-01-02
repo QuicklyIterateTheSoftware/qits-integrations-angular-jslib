@@ -6,8 +6,15 @@
     "outDir": "../../out-tsc/spec",
     "types": ["vitest/globals"],
     "paths": {
-      "@qits/angular": ["./src/public-api.ts"]
+      "@qits/angular": ["./src/public-api.ts"],
+      "@qits/angular/terminal": ["./terminal/src/public-api.ts"]
     }
   },
-  "include": ["src/**/*.d.ts", "src/**/*.spec.ts", "testing/**/*.spec.ts", "pwa/**/*.spec.ts"]
+  "include": [
+    "src/**/*.d.ts",
+    "src/**/*.spec.ts",
+    "testing/**/*.spec.ts",
+    "pwa/**/*.spec.ts",
+    "terminal/**/*.spec.ts"
+  ]
 }

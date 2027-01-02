@@ -30,10 +30,12 @@ import {
   resolveTrustedWorkspacesOrigin,
 } from './sign-in/sign-in-settings';
 import { QitsAgentVoiceService } from './voice/agent-voice.service';
+import type { QitsAgentTerminalDialog } from './voice/agent-terminal-dialog.component';
 import type { QitsAgentsVoicePopover } from './voice/agents-voice-popover.component';
 import type { QitsRefinerWorkPopover } from './work/refiner-work-popover.component';
 
 type AgentsVoicePopoverModule = typeof import('./voice/agents-voice-popover.component');
+type AgentTerminalDialogModule = typeof import('./voice/agent-terminal-dialog.component');
 type RefinerWorkPopoverModule = typeof import('./work/refiner-work-popover.component');
 
 // The one place the Agents Voice Live popover UI is imported. Dynamic on purpose: ng-packagr
@@ -53,6 +55,25 @@ export function setAgentsVoicePopoverLoaderForTesting(
 /** Test seam: restore the default dynamic import() loader for the agents voice popover chunk. */
 export function resetAgentsVoicePopoverLoaderForTesting(): void {
   agentsVoicePopoverLoader = defaultAgentsVoicePopoverLoader;
+}
+
+// The one place the full-screen agent terminal dialog is imported. Dynamic on purpose: ng-packagr
+// splits it into a lazy FESM chunk loaded strictly on first click of a terminal icon (qits-6201).
+const defaultAgentTerminalDialogLoader = (): Promise<AgentTerminalDialogModule> =>
+  import('./voice/agent-terminal-dialog.component');
+let agentTerminalDialogLoader: () => Promise<AgentTerminalDialogModule> =
+  defaultAgentTerminalDialogLoader;
+
+/** Test seam: replace the lazy terminal dialog loader to count calls or simulate chunk failures. */
+export function setAgentTerminalDialogLoaderForTesting(
+  loader: () => Promise<AgentTerminalDialogModule>,
+): void {
+  agentTerminalDialogLoader = loader;
+}
+
+/** Test seam: restore the default dynamic import() loader for the agent terminal dialog chunk. */
+export function resetAgentTerminalDialogLoaderForTesting(): void {
+  agentTerminalDialogLoader = defaultAgentTerminalDialogLoader;
 }
 
 // The one place the Refiner Work popover UI is imported. Dynamic on purpose: ng-packagr splits it
@@ -83,6 +104,11 @@ export const CAPTURE_TOAST_TIMEOUT_MS = new InjectionToken<number>('CAPTURE_TOAS
 interface CaptureToast {
   readonly message: string;
   readonly kind: 'success' | 'error';
+}
+
+interface ActiveTerminalSession {
+  readonly agentId: string;
+  readonly title: string;
 }
 
 type CaptureButtonState =
@@ -136,6 +162,57 @@ type CaptureButtonState =
     '(touchend)': 'onHostEvent($event)',
   },
   template: `
+    @if (terminalSession(); as session) {
+      @if (terminalDialogComponent(); as terminalComp) {
+        <ng-container
+          [ngComponentOutlet]="terminalComp"
+          [ngComponentOutletInputs]="terminalDialogInputs()"
+        />
+      } @else {
+        <div
+          class="qits-terminal-dialog qits-terminal-dialog-shell"
+          role="dialog"
+          aria-modal="true"
+          [attr.aria-label]="session.title + ' terminal'"
+          data-qits-pick-overlay=""
+          (keydown)="onTerminalShellKeyDown($event)"
+        >
+          <button
+            type="button"
+            class="qits-terminal-close"
+            aria-label="Close terminal"
+            title="Close terminal"
+            (click)="closeAgentTerminal()"
+          >
+            <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+              <path
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                d="M6 6l12 12M18 6L6 18"
+              />
+            </svg>
+          </button>
+          <div class="qits-terminal-shell-body">
+            @if (terminalDialogLoadError(); as loadError) {
+              <div class="qits-terminal-shell-error" role="alert">
+                <span>{{ loadError }}</span>
+                <button
+                  type="button"
+                  class="qits-terminal-shell-retry"
+                  (click)="retryAgentTerminalLoad()"
+                >
+                  Retry
+                </button>
+              </div>
+            } @else {
+              <p class="qits-terminal-shell-status" role="status">Loading terminal…</p>
+            }
+          </div>
+        </div>
+      }
+    }
     @if (state() === 'annotating') {
       <div
         class="qits-capture-backdrop"
@@ -1079,6 +1156,77 @@ type CaptureButtonState =
     .qits-capture-submit:hover:not(:disabled) {
       background: #1d4ed8;
     }
+    .qits-terminal-dialog-shell {
+      position: fixed;
+      inset: 0;
+      width: 100vw;
+      height: 100vh;
+      height: 100dvh;
+      z-index: 2147483647;
+      background: #0f172a;
+      color: #f8fafc;
+      overscroll-behavior: contain;
+      box-sizing: border-box;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .qits-terminal-dialog-shell .qits-terminal-close {
+      position: absolute;
+      top: calc(10px + env(safe-area-inset-top, 0px));
+      right: calc(10px + env(safe-area-inset-right, 0px));
+      z-index: 1;
+      width: 34px;
+      height: 34px;
+      padding: 0;
+      border: 1px solid rgba(148, 163, 184, 0.35);
+      border-radius: 8px;
+      background: rgba(15, 23, 42, 0.78);
+      color: #f8fafc;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .qits-terminal-dialog-shell .qits-terminal-close:hover {
+      background: rgba(30, 41, 59, 0.95);
+    }
+    .qits-terminal-shell-body {
+      padding: 16px;
+      max-width: min(360px, calc(100vw - 32px));
+    }
+    .qits-terminal-shell-status {
+      margin: 0;
+      font-size: 13px;
+      color: #cbd5e1;
+      text-align: center;
+    }
+    .qits-terminal-shell-error {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 12px;
+      border-radius: 8px;
+      background: #7f1d1d;
+      color: #fef2f2;
+      font-size: 13px;
+    }
+    .qits-terminal-shell-retry {
+      border: 1px solid rgba(254, 242, 242, 0.35);
+      border-radius: 5px;
+      background: transparent;
+      color: inherit;
+      padding: 4px 10px;
+      font:
+        12px/1.2 system-ui,
+        sans-serif;
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+    .qits-terminal-shell-retry:hover {
+      background: rgba(255, 255, 255, 0.12);
+    }
   `,
 })
 export class QitsCaptureButton {
@@ -1098,6 +1246,10 @@ export class QitsCaptureButton {
   private popoverLoadPromise: Promise<void> | null = null;
   private popoverLoadSeq = 0;
   private popoverEscapeHandler: (() => boolean) | null = null;
+  private cachedTerminalDialogClass: Type<QitsAgentTerminalDialog> | null = null;
+  private terminalDialogLoadPromise: Promise<void> | null = null;
+  private terminalDialogLoadSeq = 0;
+  private terminalPreviousFocus: HTMLElement | null = null;
   private cachedWorkPopoverClass: Type<QitsRefinerWorkPopover> | null = null;
   private workPopoverLoadPromise: Promise<void> | null = null;
   private workPopoverLoadSeq = 0;
@@ -1126,10 +1278,24 @@ export class QitsCaptureButton {
     projectsOrigin: this.projectsOrigin,
     projectSlug: this.projectSlug,
     closePopover: () => this.closeAgentsMenu(),
+    openAgentTerminal: (agentId: string, title: string) => this.openAgentTerminal(agentId, title),
     registerEscapeHandler: (handler: (() => boolean) | null) => {
       this.popoverEscapeHandler = handler;
     },
   };
+
+  protected readonly terminalSession = signal<ActiveTerminalSession | null>(null);
+  protected readonly terminalDialogComponent = signal<Type<QitsAgentTerminalDialog> | null>(null);
+  protected readonly terminalDialogLoadError = signal<string | null>(null);
+  protected readonly terminalDialogInputs = computed<Record<string, unknown>>(() => {
+    const session = this.terminalSession();
+    return {
+      workspacesOrigin: this.workspacesOrigin ?? '',
+      agentId: session?.agentId ?? '',
+      title: session?.title ?? 'Agent',
+      closeDialog: () => this.closeAgentTerminal(),
+    };
+  });
 
   protected readonly workOpen = signal(false);
   protected readonly workPopoverComponent = signal<Type<QitsRefinerWorkPopover> | null>(null);
@@ -1225,6 +1391,11 @@ export class QitsCaptureButton {
     if (event.key !== 'Escape') {
       return;
     }
+    // Never intercept Escape while the full-screen terminal dialog is open: xterm forwards
+    // Escape (`\x1b`) straight to the PTY and the dialog closes only via its X button (qits-6201).
+    if (this.terminalSession() !== null) {
+      return;
+    }
     const currentState = this.state();
     if (currentState === 'annotating') {
       stopEvent(event);
@@ -1271,6 +1442,9 @@ export class QitsCaptureButton {
 
   protected onHostMouseDown(event: MouseEvent): void {
     event.stopPropagation();
+    if (this.terminalSession() !== null || isInsideTerminalDialog(event.target)) {
+      return;
+    }
     if (!isFocusableControlTarget(event.target, this.hostRef.nativeElement)) {
       event.preventDefault();
     }
@@ -1497,6 +1671,89 @@ export class QitsCaptureButton {
 
   protected closeAgentsMenu(): void {
     this.agentsOpen.set(false);
+  }
+
+  protected openAgentTerminal(agentId: string, title: string): void {
+    const trimmedId = agentId.trim();
+    if (!this.workspacesOrigin || !trimmedId) {
+      return;
+    }
+    const activeEl = this.document.activeElement;
+    this.terminalPreviousFocus = activeEl instanceof HTMLElement ? activeEl : null;
+    this.closeAgentsMenu();
+    this.closeWorkMenu();
+    this.terminalSession.set({
+      agentId: trimmedId,
+      title: title.trim() || trimmedId,
+    });
+    if (this.terminalDialogComponent()) {
+      return;
+    }
+    void this.loadAgentTerminalDialogChunk();
+  }
+
+  protected retryAgentTerminalLoad(): void {
+    void this.loadAgentTerminalDialogChunk();
+  }
+
+  protected closeAgentTerminal(): void {
+    if (this.terminalSession() === null) {
+      return;
+    }
+    this.terminalDialogLoadSeq++;
+    this.terminalSession.set(null);
+    this.terminalDialogLoadError.set(null);
+    const previous = this.terminalPreviousFocus;
+    this.terminalPreviousFocus = null;
+    queueMicrotask(() => {
+      if (this.destroyed) {
+        return;
+      }
+      if (previous?.isConnected) {
+        previous.focus();
+      } else {
+        (this.hostRef.nativeElement as HTMLElement)
+          .querySelector<HTMLButtonElement>('button.qits-agents-button')
+          ?.focus();
+      }
+    });
+  }
+
+  protected onTerminalShellKeyDown(event: KeyboardEvent): void {
+    if (event.key === 'Escape') {
+      event.stopPropagation();
+    }
+  }
+
+  private loadAgentTerminalDialogChunk(): Promise<void> {
+    if (this.terminalDialogLoadPromise) {
+      return this.terminalDialogLoadPromise;
+    }
+    const seq = ++this.terminalDialogLoadSeq;
+    this.terminalDialogLoadError.set(null);
+    const loadDialog = this.cachedTerminalDialogClass
+      ? Promise.resolve({ default: this.cachedTerminalDialogClass })
+      : agentTerminalDialogLoader().then((mod) => {
+          this.cachedTerminalDialogClass = mod.default;
+          return mod;
+        });
+    const pending = loadDialog
+      .then((dialogMod) => {
+        this.terminalDialogLoadPromise = null;
+        if (this.destroyed || seq !== this.terminalDialogLoadSeq) {
+          return;
+        }
+        this.terminalDialogComponent.set(dialogMod.default);
+      })
+      .catch((err) => {
+        this.terminalDialogLoadPromise = null;
+        if (this.destroyed || seq !== this.terminalDialogLoadSeq) {
+          return;
+        }
+        this.terminalDialogLoadError.set(formatError(err, 'Could not load terminal.'));
+      });
+    this.terminalDialogLoadPromise = pending;
+    return pending;
   }
 
   protected toggleWorkMenu(): void {
@@ -1760,6 +2017,12 @@ export class QitsCaptureButton {
 }
 
 const FOCUSABLE_CONTROL_SELECTOR = 'input, textarea, select, label, [contenteditable]';
+
+function isInsideTerminalDialog(target: EventTarget | null): boolean {
+  const element =
+    target instanceof Element ? target : target instanceof Node ? target.parentElement : null;
+  return element !== null && element.closest('.qits-terminal-dialog') !== null;
+}
 
 function isFocusableControlTarget(target: EventTarget | null, host: HTMLElement): boolean {
   const element =

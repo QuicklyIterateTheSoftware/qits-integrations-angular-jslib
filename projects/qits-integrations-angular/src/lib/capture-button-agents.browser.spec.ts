@@ -7,10 +7,13 @@ import {
 } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { provideRouter, Router, RouterOutlet } from '@angular/router';
+import { page } from 'vitest/browser';
 import {
   QitsCaptureButton,
   resetAgentsVoicePopoverLoaderForTesting,
+  resetAgentTerminalDialogLoaderForTesting,
   setAgentsVoicePopoverLoaderForTesting,
+  setAgentTerminalDialogLoaderForTesting,
 } from './capture-button.component';
 import { resetCaptureForTesting, setCaptureRelay } from './capture-config';
 import {
@@ -87,6 +90,7 @@ class BrowserFakeTerminalSocket implements WebSocketLike {
   onclose: ((event: CloseEvent) => void) | null = null;
   onerror: ((event: Event) => void) | null = null;
   readyState = WEB_SOCKET_CONNECTING;
+  closed = false;
   readonly sent: string[] = [];
 
   constructor(readonly url: string) {}
@@ -96,12 +100,17 @@ class BrowserFakeTerminalSocket implements WebSocketLike {
   }
 
   close(): void {
+    this.closed = true;
     this.readyState = WEB_SOCKET_CLOSED;
   }
 
   open(): void {
     this.readyState = WEB_SOCKET_OPEN;
     this.onopen?.(new Event('open'));
+  }
+
+  deliver(text: string): void {
+    this.onmessage?.(new MessageEvent<string>('message', { data: text }));
   }
 }
 
@@ -230,6 +239,7 @@ describe('QitsCaptureButton Agents dock in Chromium (qits-6140, qits-6151, qits-
       dockRef = null;
     }
     resetAgentsVoicePopoverLoaderForTesting();
+    resetAgentTerminalDialogLoaderForTesting();
     resetVoiceRuntimeLoaderForTesting();
     TestBed.resetTestingModule();
     resetCaptureForTesting();
@@ -308,8 +318,12 @@ describe('QitsCaptureButton Agents dock in Chromium (qits-6140, qits-6151, qits-
       expect(submenuRect.left).toBeGreaterThanOrEqual(popoverRect.right);
     }
 
-    // Click worker agent inside All agents submenu to start Voice Live without navigating.
-    submenu.querySelector<HTMLButtonElement>('button.qits-all-agent-item')!.click();
+    // Click worker agent microphone icon inside All agents submenu to start Voice Live without navigating.
+    const workerRow = submenu.querySelector<HTMLElement>('div.qits-all-agent-item')!;
+    workerRow.querySelector<HTMLElement>('.qits-agent-title')!.click();
+    expect(engines).toHaveLength(0);
+
+    workerRow.querySelector<HTMLButtonElement>('button.qits-agent-mic-btn')!.click();
     expect(engines[0].unlocked).toBe(true);
     await vi.waitFor(() => expect(audioSockets).toHaveLength(1));
     audioSockets[0].open();
@@ -473,21 +487,19 @@ describe('QitsCaptureButton Agents dock in Chromium (qits-6140, qits-6151, qits-
     // Primary list order: Ad Hoc (offline + create) -> Delivery Desk -> Refiner; worker stays out.
     const primaryList = dockEl.querySelector('.qits-agents-primary-list')!;
     expect(primaryList.textContent).not.toContain('qits-6181');
-    const primaryButtons = Array.from(
-      primaryList.querySelectorAll<HTMLButtonElement>('button.qits-agent-item'),
-    );
-    expect(primaryButtons.map((btn) => btn.className)).toEqual([
+    const primaryRows = Array.from(primaryList.querySelectorAll<HTMLElement>('.qits-agent-item'));
+    expect(primaryRows.map((row) => row.className)).toEqual([
       expect.stringContaining('qits-agent-item-offline'),
       expect.stringContaining('qits-agent-item-adhoc-create'),
       expect.stringContaining('qits-agent-item-delivery-desk'),
       expect.stringContaining('qits-agent-item-refiner'),
     ]);
 
-    // Offline Ad Hoc shows gray glass bubble + Offline, disabled.
-    const offlineBtn = dockEl.querySelector<HTMLButtonElement>('button.qits-agent-item-offline')!;
-    expect(offlineBtn.disabled).toBe(true);
-    expect(offlineBtn.querySelector('.qits-status-bubble-gray')).not.toBeNull();
-    expect(offlineBtn.textContent).toContain('Offline');
+    // Offline Ad Hoc shows gray glass bubble + Offline, with no action buttons.
+    const offlineRow = dockEl.querySelector<HTMLElement>('div.qits-agent-item-offline')!;
+    expect(offlineRow.querySelector('.qits-status-bubble-gray')).not.toBeNull();
+    expect(offlineRow.textContent).toContain('Offline');
+    expect(offlineRow.querySelector('button')).toBeNull();
 
     // Click red Ad Hoc creation entry -> POST home:'nodes', admin:false -> turns green.
     const adhocCreateBtn = dockEl.querySelector<HTMLButtonElement>(
@@ -499,17 +511,17 @@ describe('QitsCaptureButton Agents dock in Chromium (qits-6140, qits-6151, qits-
     await vi.waitFor(() => {
       dockRef!.changeDetectorRef.detectChanges();
       expect(
-        dockEl.querySelector('button.qits-agent-item-adhoc:not(.qits-agent-item-offline)'),
+        dockEl.querySelector('div.qits-agent-item-adhoc:not(.qits-agent-item-offline)'),
       ).not.toBeNull();
     });
     expect(adhocCreateBody).toEqual({ projectId: 'qits', home: 'nodes', admin: false });
-    const greenAdhoc = dockEl.querySelector<HTMLButtonElement>(
-      'button.qits-agent-item-adhoc:not(.qits-agent-item-offline)',
+    const greenAdhoc = dockEl.querySelector<HTMLElement>(
+      'div.qits-agent-item-adhoc:not(.qits-agent-item-offline)',
     )!;
     expect(greenAdhoc.querySelector('.qits-status-bubble-green')).not.toBeNull();
     expect(greenAdhoc.textContent).toContain('Cluster AdHoc');
 
-    // Click red Delivery Desk -> POST projects.qits.example.org/projects/api/projects/qits/agents/desk/start -> turns green -> click starts Voice Live.
+    // Click red Delivery Desk -> POST projects.qits.example.org/projects/api/projects/qits/agents/desk/start -> turns green -> mic button starts Voice Live.
     const deskBtn = dockEl.querySelector<HTMLButtonElement>(
       'button.qits-agent-item-delivery-desk',
     )!;
@@ -519,14 +531,15 @@ describe('QitsCaptureButton Agents dock in Chromium (qits-6140, qits-6151, qits-
 
     await vi.waitFor(() => {
       dockRef!.changeDetectorRef.detectChanges();
-      expect(deskBtn.querySelector('.qits-status-bubble-green')).not.toBeNull();
+      expect(
+        dockEl.querySelector('div.qits-agent-item-delivery-desk .qits-status-bubble-green'),
+      ).not.toBeNull();
     });
     expect(deliveryDeskStartUrl).toBe(
       'https://projects.qits.example.org/projects/api/projects/qits/agents/desk/start',
     );
-    expect(deskBtn.textContent).toContain('Voice');
-
-    deskBtn.click();
+    const greenDeskRow = dockEl.querySelector<HTMLElement>('div.qits-agent-item-delivery-desk')!;
+    greenDeskRow.querySelector<HTMLButtonElement>('button.qits-agent-mic-btn')!.click();
     expect(engines[0].unlocked).toBe(true);
     await vi.waitFor(() => expect(audioSockets).toHaveLength(1));
     audioSockets[0].open();
@@ -535,7 +548,7 @@ describe('QitsCaptureButton Agents dock in Chromium (qits-6140, qits-6151, qits-
     expect(voice.activeAgentId()).toBe('desk-live');
     expect(voice.activeAgentLabel()).toBe('Delivery Desk');
 
-    // Click red Refiner -> POST projects.qits.example.org -> turns green -> click switches Voice Live.
+    // Click red Refiner -> POST projects.qits.example.org -> turns green -> mic button switches Voice Live.
     const refinerBtn = dockEl.querySelector<HTMLButtonElement>('button.qits-agent-item-refiner')!;
     expect(refinerBtn.textContent).toContain('Refiner');
     expect(refinerBtn.querySelector('.qits-status-bubble-red')).not.toBeNull();
@@ -543,14 +556,15 @@ describe('QitsCaptureButton Agents dock in Chromium (qits-6140, qits-6151, qits-
 
     await vi.waitFor(() => {
       dockRef!.changeDetectorRef.detectChanges();
-      expect(refinerBtn.querySelector('.qits-status-bubble-green')).not.toBeNull();
+      expect(
+        dockEl.querySelector('div.qits-agent-item-refiner .qits-status-bubble-green'),
+      ).not.toBeNull();
     });
     expect(refinerStartUrl).toBe(
       'https://projects.qits.example.org/projects/api/projects/qits/agents/refiner/start',
     );
-    expect(refinerBtn.textContent).toContain('Voice');
-
-    refinerBtn.click();
+    const greenRefinerRow = dockEl.querySelector<HTMLElement>('div.qits-agent-item-refiner')!;
+    greenRefinerRow.querySelector<HTMLButtonElement>('button.qits-agent-mic-btn')!.click();
     expect(engines[1].unlocked).toBe(true);
     await vi.waitFor(() => expect(audioSockets).toHaveLength(2));
     audioSockets[1].open();
@@ -608,21 +622,19 @@ describe('QitsCaptureButton Agents dock in Chromium (qits-6140, qits-6151, qits-
     dockEl.querySelector<HTMLButtonElement>('button.qits-agents-button')!.click();
     await vi.waitFor(() => {
       dockRef!.changeDetectorRef.detectChanges();
-      expect(dockEl.querySelector('button.qits-agent-item-delivery-desk')).not.toBeNull();
+      expect(dockEl.querySelector('div.qits-agent-item-delivery-desk')).not.toBeNull();
     });
 
-    const deskBtn = dockEl.querySelector<HTMLButtonElement>(
-      'button.qits-agent-item-delivery-desk',
-    )!;
-    const refinerBtn = dockEl.querySelector<HTMLButtonElement>('button.qits-agent-item-refiner')!;
+    const deskRow = dockEl.querySelector<HTMLElement>('div.qits-agent-item-delivery-desk')!;
+    const refinerRow = dockEl.querySelector<HTMLElement>('div.qits-agent-item-refiner')!;
     expect(
-      deskBtn.compareDocumentPosition(refinerBtn) & Node.DOCUMENT_POSITION_FOLLOWING,
+      deskRow.compareDocumentPosition(refinerRow) & Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy();
-    expect(deskBtn.querySelector('.qits-status-bubble-green')).not.toBeNull();
-    expect(deskBtn.textContent).toContain('Delivery Desk');
-    expect(deskBtn.textContent).toContain('Voice');
+    expect(deskRow.querySelector('.qits-status-bubble-green')).not.toBeNull();
+    expect(deskRow.textContent).toContain('Delivery Desk');
 
-    deskBtn.click();
+    const deskMicBtn = deskRow.querySelector<HTMLButtonElement>('button.qits-agent-mic-btn')!;
+    deskMicBtn.click();
     expect(engines[0].unlocked).toBe(true);
     await vi.waitFor(() => expect(audioSockets).toHaveLength(1));
     audioSockets[0].open();
@@ -631,8 +643,9 @@ describe('QitsCaptureButton Agents dock in Chromium (qits-6140, qits-6151, qits-
     const voice = TestBed.inject(QitsAgentVoiceService);
     expect(voice.activeAgentId()).toBe('desk-running');
     expect(voice.activeAgentLabel()).toBe('Delivery Desk');
-    expect(deskBtn.classList.contains('qits-agent-item-active')).toBe(true);
-    expect(deskBtn.getAttribute('aria-current')).toBe('true');
+    expect(deskRow.classList.contains('qits-agent-item-active')).toBe(true);
+    expect(deskMicBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(deskMicBtn.classList.contains('qits-agent-mic-btn-live')).toBe(true);
 
     // Workers remain in #qits-all-agents-submenu.
     expect(dockEl.querySelector('.qits-agents-primary-list')?.textContent).not.toContain(
@@ -752,8 +765,8 @@ describe('QitsCaptureButton Agents dock in Chromium (qits-6140, qits-6151, qits-
       dockRef!.changeDetectorRef.detectChanges();
       expect(dockEl.querySelector('button.qits-agent-item-adhoc-create')).toBeNull();
     });
-    const greenAdhoc = dockEl.querySelector<HTMLButtonElement>(
-      'button.qits-agent-item-adhoc:not(.qits-agent-item-offline)',
+    const greenAdhoc = dockEl.querySelector<HTMLElement>(
+      'div.qits-agent-item-adhoc:not(.qits-agent-item-offline)',
     )!;
     expect(greenAdhoc.querySelector('.qits-status-bubble-green')).not.toBeNull();
     expect(greenAdhoc.textContent).toContain('ws-proof');
@@ -838,28 +851,25 @@ describe('QitsCaptureButton Agents dock in Chromium (qits-6140, qits-6151, qits-
     dockEl.querySelector<HTMLButtonElement>('button.qits-agents-button')!.click();
     await vi.waitFor(() => {
       dockRef!.changeDetectorRef.detectChanges();
-      expect(dockEl.querySelector('button.qits-agent-item-refiner')).not.toBeNull();
+      expect(dockEl.querySelector('div.qits-agent-item-refiner')).not.toBeNull();
     });
 
-    // Running AGY Ad Hoc (even with phase === 'STARTING') renders green glass bubble + Voice, never Starting.
-    const availableAdhoc = dockEl.querySelector<HTMLButtonElement>(
-      'button.qits-agent-item-adhoc:not(.qits-agent-item-unsupported):not(.qits-agent-item-offline)',
+    // Running AGY Ad Hoc (even with phase === 'STARTING') renders green glass bubble + terminal & mic buttons, never Starting.
+    const availableAdhoc = dockEl.querySelector<HTMLElement>(
+      'div.qits-agent-item-adhoc:not(.qits-agent-item-unsupported):not(.qits-agent-item-offline)',
     )!;
     expect(availableAdhoc).not.toBeNull();
-    expect(availableAdhoc.disabled).toBe(false);
     expect(
       availableAdhoc.querySelector('.qits-status-bubble-green[data-status="green"]'),
     ).not.toBeNull();
     expect(availableAdhoc.textContent).toContain('Agy Workspace');
-    expect(availableAdhoc.textContent).toContain('Voice');
     expect(availableAdhoc.textContent).not.toContain('Starting');
 
-    // Running CODEX Ad Hoc renders static yellow glass bubble + Unsupported, disabled, never Offline/Starting.
-    const unsupportedAdhoc = dockEl.querySelector<HTMLButtonElement>(
-      'button.qits-agent-item-adhoc.qits-agent-item-unsupported',
+    // Running CODEX Ad Hoc renders static yellow glass bubble + enabled terminal button + aligned spacer.
+    const unsupportedAdhoc = dockEl.querySelector<HTMLElement>(
+      'div.qits-agent-item-adhoc.qits-agent-item-unsupported',
     )!;
     expect(unsupportedAdhoc).not.toBeNull();
-    expect(unsupportedAdhoc.disabled).toBe(true);
     const yellowBubble = unsupportedAdhoc.querySelector<HTMLElement>(
       '.qits-status-bubble-yellow[data-status="yellow"]',
     )!;
@@ -867,49 +877,247 @@ describe('QitsCaptureButton Agents dock in Chromium (qits-6140, qits-6151, qits-
     expect(getComputedStyle(yellowBubble).animationName).toBe('none');
     expect(getComputedStyle(yellowBubble).backgroundImage).toContain('radial-gradient');
     expect(unsupportedAdhoc.textContent).toContain('Codex Workspace');
-    expect(unsupportedAdhoc.textContent).toContain('Unsupported');
     expect(unsupportedAdhoc.textContent).not.toContain('Offline');
     expect(unsupportedAdhoc.textContent).not.toContain('Starting');
+    expect(unsupportedAdhoc.querySelector('button.qits-agent-mic-btn')).toBeNull();
+
+    // Terminal button on unsupported row aligns vertically with Terminal button on voice-capable row.
+    const availTermRect = availableAdhoc
+      .querySelector<HTMLButtonElement>('button.qits-agent-terminal-btn')!
+      .getBoundingClientRect();
+    const unsuppTermRect = unsupportedAdhoc
+      .querySelector<HTMLButtonElement>('button.qits-agent-terminal-btn')!
+      .getBoundingClientRect();
+    expect(Math.abs(availTermRect.left - unsuppTermRect.left)).toBeLessThan(2);
 
     // Stopped & node-away Ad Hoc agents keep gray glass bubble + Offline.
-    const offlineBtns = dockEl.querySelectorAll<HTMLButtonElement>(
-      'button.qits-agent-item-adhoc.qits-agent-item-offline',
+    const offlineRows = dockEl.querySelectorAll<HTMLElement>(
+      'div.qits-agent-item-adhoc.qits-agent-item-offline',
     );
-    expect(offlineBtns).toHaveLength(2);
-    for (const btn of offlineBtns) {
-      expect(btn.disabled).toBe(true);
-      expect(btn.querySelector('.qits-status-bubble-gray[data-status="gray"]')).not.toBeNull();
-      expect(btn.textContent).toContain('Offline');
+    expect(offlineRows).toHaveLength(2);
+    for (const row of offlineRows) {
+      expect(row.querySelector('.qits-status-bubble-gray[data-status="gray"]')).not.toBeNull();
+      expect(row.textContent).toContain('Offline');
+      expect(row.querySelector('button')).toBeNull();
     }
 
-    // Running CODEX Delivery Desk renders yellow glass bubble + Unsupported, disabled, never Starting/Start.
-    const deskBtn = dockEl.querySelector<HTMLButtonElement>(
-      'button.qits-agent-item-delivery-desk',
-    )!;
-    expect(deskBtn.disabled).toBe(true);
+    // Running CODEX Delivery Desk & Refiner render yellow glass bubbles + enabled terminal buttons.
+    const deskRow = dockEl.querySelector<HTMLElement>('div.qits-agent-item-delivery-desk')!;
     expect(
-      deskBtn.querySelector('.qits-status-bubble-yellow[data-status="yellow"]'),
+      deskRow.querySelector('.qits-status-bubble-yellow[data-status="yellow"]'),
     ).not.toBeNull();
-    expect(deskBtn.textContent).toContain('Unsupported');
-    expect(deskBtn.textContent).not.toContain('Starting');
-    expect(deskBtn.textContent).not.toContain('Start');
+    expect(deskRow.querySelector('button.qits-agent-terminal-btn')).not.toBeNull();
+    expect(deskRow.querySelector('button.qits-agent-mic-btn')).toBeNull();
 
-    // Running CODEX Refiner renders yellow glass bubble + Unsupported, disabled, never Starting/Start.
-    const refinerBtn = dockEl.querySelector<HTMLButtonElement>('button.qits-agent-item-refiner')!;
-    expect(refinerBtn.disabled).toBe(true);
+    const refinerRow = dockEl.querySelector<HTMLElement>('div.qits-agent-item-refiner')!;
     expect(
-      refinerBtn.querySelector('.qits-status-bubble-yellow[data-status="yellow"]'),
+      refinerRow.querySelector('.qits-status-bubble-yellow[data-status="yellow"]'),
     ).not.toBeNull();
-    expect(refinerBtn.textContent).toContain('Unsupported');
-    expect(refinerBtn.textContent).not.toContain('Starting');
-    expect(refinerBtn.textContent).not.toContain('Start');
+    expect(refinerRow.querySelector('button.qits-agent-terminal-btn')).not.toBeNull();
+    expect(refinerRow.querySelector('button.qits-agent-mic-btn')).toBeNull();
 
-    // Clicking the green running AGY Ad Hoc still starts Voice Live cleanly.
-    availableAdhoc.click();
+    // Clicking the green running AGY Ad Hoc's mic button starts Voice Live cleanly.
+    availableAdhoc.querySelector<HTMLButtonElement>('button.qits-agent-mic-btn')!.click();
     expect(engines[0].unlocked).toBe(true);
     await vi.waitFor(() => expect(audioSockets).toHaveLength(1));
     audioSockets[0].open();
     dockRef!.changeDetectorRef.detectChanges();
     expect(TestBed.inject(QitsAgentVoiceService).activeAgentId()).toBe('adhoc-agy-running');
+  });
+
+  it('positions terminal left of mic, opens full-screen xterm dialog on desktop and phone, forwards Escape to PTY without closing, and preserves active voice call (qits-6201)', async () => {
+    const terminalLoader = vi.fn(() => import('./voice/agent-terminal-dialog.component'));
+    setAgentTerminalDialogLoaderForTesting(terminalLoader);
+
+    fetchHandler = async () =>
+      jsonResponse({
+        agents: [
+          {
+            agentId: 'agy-row-1',
+            workspaceRowId: 61,
+            runState: 'RUNNING',
+            kind: 'ADHOC',
+            adhoc: true,
+            harness: 'AGY',
+            phase: 'READY',
+            sessionName: 'Voice & Terminal Agent',
+            projectSlug: 'qits',
+          },
+          {
+            agentId: 'codex-row-2',
+            workspaceRowId: 62,
+            runState: 'RUNNING',
+            kind: 'ADHOC',
+            adhoc: true,
+            harness: 'CODEX',
+            phase: 'READY',
+            sessionName: 'Codex Only Agent',
+            projectSlug: 'qits',
+          },
+        ],
+      });
+
+    const dockEl = mountDock();
+    expect(terminalLoader).not.toHaveBeenCalled();
+
+    dockEl.querySelector<HTMLButtonElement>('button.qits-agents-button')!.click();
+    await vi.waitFor(() => {
+      dockRef!.changeDetectorRef.detectChanges();
+      expect(dockEl.querySelector('[data-agent-id="agy-row-1"]')).not.toBeNull();
+    });
+    expect(terminalLoader).not.toHaveBeenCalled();
+
+    const agyRow = dockEl.querySelector<HTMLElement>('[data-agent-id="agy-row-1"]')!;
+    const termBtn = agyRow.querySelector<HTMLButtonElement>('button.qits-agent-terminal-btn')!;
+    const micBtn = agyRow.querySelector<HTMLButtonElement>('button.qits-agent-mic-btn')!;
+
+    // AC 3: Terminal icon sits strictly to the left of the microphone icon on the same row.
+    const termRect = termBtn.getBoundingClientRect();
+    const micRect = micBtn.getBoundingClientRect();
+    expect(termRect.right).toBeLessThanOrEqual(micRect.left);
+    expect(Math.abs(termRect.top - micRect.top)).toBeLessThan(2);
+
+    // AC 2: Clicking elsewhere on the agent row starts no voice call and opens no terminal.
+    agyRow.querySelector<HTMLElement>('.qits-agent-title')!.click();
+    dockRef!.changeDetectorRef.detectChanges();
+    expect(audioSockets).toHaveLength(0);
+    expect(terminalLoader).not.toHaveBeenCalled();
+
+    // AC 1 & 9: Click microphone icon to start voice call, then open full-screen terminal on unsupported CODEX agent.
+    micBtn.click();
+    expect(engines[0].unlocked).toBe(true);
+    await vi.waitFor(() => expect(audioSockets).toHaveLength(1));
+    audioSockets[0].open();
+    dockRef!.changeDetectorRef.detectChanges();
+    const voice = TestBed.inject(QitsAgentVoiceService);
+    expect(voice.live()).toBe(true);
+    expect(micBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(terminalLoader).not.toHaveBeenCalled();
+
+    // AC 7 & 8: First click on a terminal icon (here, on voice-unsupported CODEX agent) lazily loads & opens full-screen terminal.
+    const codexRow = dockEl.querySelector<HTMLElement>('[data-agent-id="codex-row-2"]')!;
+    codexRow.querySelector<HTMLButtonElement>('button.qits-agent-terminal-btn')!.click();
+    dockRef!.changeDetectorRef.detectChanges();
+    expect(terminalLoader).toHaveBeenCalledTimes(1);
+
+    await vi.waitFor(() => {
+      dockRef!.changeDetectorRef.detectChanges();
+      expect(
+        dockEl.querySelector('.qits-terminal-dialog textarea.xterm-helper-textarea'),
+      ).not.toBeNull();
+    });
+
+    const dialog = dockEl.querySelector<HTMLElement>('.qits-terminal-dialog')!;
+    const closeBtn = dialog.querySelector<HTMLButtonElement>('button.qits-terminal-close')!;
+    const screenBox = dialog.querySelector<HTMLElement>('.qits-terminal-screen-box')!;
+    const tuiSocket = terminalSockets.find((s) =>
+      s.url.endsWith('/workspaces/agent/codex-row-2/tui'),
+    )!;
+    expect(tuiSocket).toBeDefined();
+    tuiSocket.open();
+    tuiSocket.deliver('codex$ ready\r\n');
+    dockRef!.changeDetectorRef.detectChanges();
+
+    await vi.waitFor(() => {
+      expect(dialog.querySelector('.xterm-rows')?.textContent).toContain('codex$ ready');
+    });
+
+    // AC 4 & 5: Full-screen dialog fills the whole viewport and shows only the terminal + top-right X button (desktop).
+    const dialogRect = dialog.getBoundingClientRect();
+    const screenRect = screenBox.getBoundingClientRect();
+    const closeRect = closeBtn.getBoundingClientRect();
+    expect(Math.round(dialogRect.left)).toBe(0);
+    expect(Math.round(dialogRect.top)).toBe(0);
+    expect(Math.round(dialogRect.width)).toBe(window.innerWidth);
+    expect(Math.round(dialogRect.height)).toBe(window.innerHeight);
+    expect(Math.round(screenRect.width)).toBe(window.innerWidth);
+    expect(Math.round(screenRect.height)).toBe(window.innerHeight);
+    expect(closeRect.top).toBeLessThan(40);
+    expect(window.innerWidth - closeRect.right).toBeLessThan(40);
+
+    // AC 4 & 5 on phone viewport (390x844): dialog and terminal continue filling edge-to-edge with top-right X button.
+    const prevWidth = window.innerWidth;
+    const prevHeight = window.innerHeight;
+    await page.viewport(390, 844);
+    try {
+      await vi.waitFor(() => {
+        expect(Math.round(dialog.getBoundingClientRect().width)).toBe(390);
+        expect(Math.round(dialog.getBoundingClientRect().height)).toBe(844);
+      });
+      const phoneScreenRect = screenBox.getBoundingClientRect();
+      const phoneCloseRect = closeBtn.getBoundingClientRect();
+      expect(Math.round(phoneScreenRect.width)).toBe(390);
+      expect(Math.round(phoneScreenRect.height)).toBe(844);
+      expect(phoneCloseRect.top).toBeLessThan(40);
+      expect(390 - phoneCloseRect.right).toBeLessThan(40);
+    } finally {
+      await page.viewport(prevWidth, prevHeight);
+    }
+
+    // Only visible children inside dialog are the terminal screen and the close button (status is sr-only).
+    const visibleButtons = Array.from(dialog.querySelectorAll('button'));
+    expect(visibleButtons).toEqual([closeBtn]);
+    expect(dialog.querySelector('header, nav, footer')).toBeNull();
+
+    // AC 6: Pressing Escape inside xterm sends `\x1b` to the PTY, never closes the dialog, and never hits host-page listeners.
+    const textarea = dialog.querySelector<HTMLTextAreaElement>('textarea.xterm-helper-textarea')!;
+    textarea.focus();
+    const hostEscapes: string[] = [];
+    const onHostKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') hostEscapes.push(e.key);
+    };
+    document.addEventListener('keydown', onHostKeyDown);
+    try {
+      const sentBefore = tuiSocket.sent.length;
+      const escEvent = new KeyboardEvent('keydown', {
+        key: 'Escape',
+        keyCode: 27,
+        which: 27,
+        bubbles: true,
+        cancelable: true,
+      });
+      textarea.dispatchEvent(escEvent);
+      dockRef!.changeDetectorRef.detectChanges();
+      expect(escEvent.defaultPrevented).toBe(true);
+      expect(tuiSocket.sent.slice(sentBefore)).toContain(
+        JSON.stringify({ type: 'data', data: '\x1b' }),
+      );
+      expect(dockEl.querySelector('.qits-terminal-dialog')).not.toBeNull();
+      expect(hostEscapes).toEqual([]);
+    } finally {
+      document.removeEventListener('keydown', onHostKeyDown);
+    }
+
+    // Mousedown inside terminal is not prevented by capture dock host handler.
+    const md = new MouseEvent('mousedown', { bubbles: true, cancelable: true });
+    screenBox.dispatchEvent(md);
+    expect(md.defaultPrevented).toBe(false);
+
+    // AC 9: Voice Live call is still live while terminal is open and survives closing via X.
+    expect(voice.live()).toBe(true);
+    expect(audioSockets[0].closed).toBe(false);
+
+    closeBtn.click();
+    dockRef!.changeDetectorRef.detectChanges();
+    expect(dockEl.querySelector('.qits-terminal-dialog')).toBeNull();
+    expect(tuiSocket.closed).toBe(true);
+    expect(voice.live()).toBe(true);
+    expect(audioSockets[0].closed).toBe(false);
+    expect(engines[0].disposed).toBe(false);
+
+    // Reopening a terminal uses the cached dialog chunk (still 1 loader call total).
+    dockEl.querySelector<HTMLButtonElement>('button.qits-agents-button')!.click();
+    await vi.waitFor(() => {
+      dockRef!.changeDetectorRef.detectChanges();
+      expect(dockEl.querySelector('[data-agent-id="agy-row-1"]')).not.toBeNull();
+    });
+    dockEl
+      .querySelector<HTMLButtonElement>(
+        '[data-agent-id="agy-row-1"] button.qits-agent-terminal-btn',
+      )!
+      .click();
+    dockRef!.changeDetectorRef.detectChanges();
+    expect(terminalLoader).toHaveBeenCalledTimes(1);
+    expect(dockEl.querySelector('.qits-terminal-dialog')).not.toBeNull();
   });
 });

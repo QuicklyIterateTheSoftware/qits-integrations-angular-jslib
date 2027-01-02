@@ -110,16 +110,19 @@ Voice Live lazy chunk boundaries (`qits-6144`, enforced by `scripts/check-export
   `QitsAgentsVoicePopover`, `AgentVoiceBridge`, `BrowserAgentAudioEngine`, `Pcm16kResampler`,
   `MicwireSpeakerParser`, `BearerBinaryWebSocket`, or `sendAgentTerminalCommand` from
   `public-api.ts`.
-- **Four lazy FESM chunks:** `telemetry-sdk.ts` (loaded by `init-qits-integration.ts` when
+- **Lazy FESM chunks:** `telemetry-sdk.ts` (loaded by `init-qits-integration.ts` when
   telemetry is lit), `capture-button.component.ts` (loaded by `with-feature-capture.ts` after the
   OPTIONS probe succeeds), `voice/voice-runtime.ts` (loaded by `QitsAgentVoiceService.ensureLoaded()`
-  or cold `start()`), and `voice/agents-voice-popover.component.ts` (loaded by `QitsCaptureButton`
+  or cold `start()`), `voice/agents-voice-popover.component.ts` (loaded by `QitsCaptureButton`
   in parallel with `voice.ensureLoaded()` on first click of `button.qits-agents-button`, so the
-  second click on an agent runs `voice.start()` → `engine.unlock()` synchronously inside the user
-  click gesture, and closing/reopening mounts the cached popover synchronously). `pnpm
-check-exports` walks `fesm2022/qits-angular.mjs` and its static import closure and fails the
-  build if any forbidden lazy symbol leaks into the eager graph or any of the four lazy chunks is
-  missing.
+  second click on an agent's mic button runs `voice.start()` → `engine.unlock()` synchronously
+  inside the user click gesture, and closing/reopening mounts the cached popover synchronously),
+  `work/refiner-work-popover.component.ts` (loaded on first click of the Work button, qits-6152),
+  and `voice/agent-terminal-dialog.component.ts` (loaded by `QitsCaptureButton` strictly on first
+  click of a terminal icon, qits-6201). `pnpm check-exports` walks `fesm2022/qits-angular.mjs`
+  and its static import closure — plus the static closures of `capture-button` and
+  `agents-voice-popover` for terminal/xterm symbols — and fails the build if any forbidden lazy
+  symbol leaks or any required lazy chunk is missing.
 
 State snapshots (qits' `docs/features/2026-07-14_capture-state-snapshot.md`):
 
@@ -644,6 +647,15 @@ viewportSpecs, colorSchemes })`, all off by default so a bump changes nothing un
   `pwa(args, io)` is async (the bin awaits every command); `io.offlineStart` is the node tests'
   stand-in for step 5, and `pwa/test/browser/offline-start.test.mjs` runs the real one on a shell
   with Angular's own `ngsw-worker.js` and an `ngsw.json` from its `ngsw-config` bin.
+
+- **`@qits/angular/terminal`** (`projects/qits-integrations-angular/terminal/`, an ng-packagr
+  secondary entry; ticket qits-6201): shared xterm.js terminal screen (`QitsTerminalScreen` with
+  `layout: 'pane' | 'fill'`, optional `[screenClass]`, lazy dynamic imports of `@xterm/xterm` and
+  `@xterm/addon-fit` in `afterNextRender`, and self-contained lazily-injected `@xterm/xterm/css/xterm.css`
+  plus `:where(...)` dark defaults), `TerminalSocket`, `ReconnectingSocket`, `agentTerminalSocketUrl`,
+  `scrollPane`, and `pastedImages`. Keeps **zero runtime imports from `@qits/angular`** (enforced by
+  `scripts/check-exports.mjs`) so the primary entry's lazy `agent-terminal-dialog.component.ts`
+  chunk can import `@qits/angular/terminal` without circular dependencies or eager bundle bloat.
 
 ## Conventions (inherited from the qits webui)
 

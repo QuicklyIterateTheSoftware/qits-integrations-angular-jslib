@@ -137,13 +137,10 @@ type AdhocCreatePhase = 'idle' | 'creating' | 'starting';
             @for (adhoc of visibleAdhocAgents(); track adhoc.agentId) {
               <li>
                 @if (adhoc.status === 'available' && adhoc.voiceAgent) {
-                  <button
-                    type="button"
+                  <div
                     class="qits-agent-item qits-agent-item-adhoc"
-                    [class.qits-agent-item-active]="voice.activeAgentId() === adhoc.agentId"
-                    [attr.aria-current]="voice.activeAgentId() === adhoc.agentId ? 'true' : null"
-                    [attr.aria-label]="adhoc.title + ' — available'"
-                    (click)="startVoiceForAgent(adhoc.voiceAgent)"
+                    [class.qits-agent-item-active]="isVoiceActiveFor(adhoc.agentId)"
+                    [attr.data-agent-id]="adhoc.agentId"
                   >
                     <span class="qits-agent-item-leading">
                       <span
@@ -158,20 +155,68 @@ type AdhocCreatePhase = 'idle' | 'creating' | 'starting';
                         }
                       </span>
                     </span>
-                    <span class="qits-agent-action">
-                      @if (voice.activeAgentId() === adhoc.agentId) {
-                        {{ voiceStatusLabel() }}
-                      } @else {
-                        Voice
-                      }
+                    <span class="qits-agent-item-actions">
+                      <button
+                        type="button"
+                        class="qits-agent-icon-btn qits-agent-terminal-btn"
+                        [attr.aria-label]="'Open terminal for ' + adhoc.title"
+                        title="Open terminal"
+                        (click)="openTerminalForAgent(adhoc.agentId, adhoc.title)"
+                      >
+                        <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+                          <rect
+                            x="3"
+                            y="4"
+                            width="18"
+                            height="16"
+                            rx="2.5"
+                            fill="none"
+                            stroke="currentColor"
+                            stroke-width="1.8"
+                          />
+                          <path
+                            fill="none"
+                            stroke="currentColor"
+                            stroke-width="1.8"
+                            stroke-linecap="round"
+                            stroke-linejoin="round"
+                            d="M7.5 9.5L10.5 12l-3 2.5M12.5 14.5h4"
+                          />
+                        </svg>
+                      </button>
+                      <button
+                        type="button"
+                        class="qits-agent-icon-btn qits-agent-mic-btn"
+                        [class.qits-agent-mic-btn-live]="isVoiceLiveFor(adhoc.agentId)"
+                        [class.qits-agent-mic-btn-muted]="isVoiceMutedFor(adhoc.agentId)"
+                        [class.qits-agent-mic-btn-connecting]="isVoiceConnectingFor(adhoc.agentId)"
+                        [attr.aria-pressed]="isVoiceActiveFor(adhoc.agentId)"
+                        [attr.aria-label]="micButtonAriaLabel(adhoc.agentId, adhoc.title)"
+                        [attr.title]="micButtonTitle(adhoc.agentId)"
+                        (click)="startVoiceForAgent(adhoc.voiceAgent)"
+                      >
+                        @if (isVoiceMutedFor(adhoc.agentId)) {
+                          <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+                            <path
+                              fill="currentColor"
+                              d="M15 11V6a3 3 0 0 0-5.12-2.12l5.12 5.12V11zm-3 3a3 3 0 0 1-3-3v-.59l3.59 3.59c-.19.01-.39 0-.59 0zm5-3a1 1 0 1 0-2 0c0 .44-.09.85-.26 1.23l1.48 1.48c.5-.79.78-1.72.78-2.71zM4.27 3L3 4.27l4 4V11a5 5 0 0 0 4 4.9V19H9a1 1 0 1 0 0 2h6a1 1 0 1 0 0-2h-2v-3.1c.64-.13 1.24-.38 1.77-.73l3.96 3.96L20 17.86 4.27 3z"
+                            />
+                          </svg>
+                        } @else {
+                          <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+                            <path
+                              fill="currentColor"
+                              d="M12 14a3 3 0 0 0 3-3V6a3 3 0 1 0-6 0v5a3 3 0 0 0 3 3zm5-3a1 1 0 1 0-2 0 3 3 0 1 1-6 0 1 1 0 1 0-2 0 5 5 0 0 0 4 4.9V19H9a1 1 0 1 0 0 2h6a1 1 0 1 0 0-2h-2v-3.1A5 5 0 0 0 17 11z"
+                            />
+                          </svg>
+                        }
+                      </button>
                     </span>
-                  </button>
+                  </div>
                 } @else if (adhoc.status === 'unsupported') {
-                  <button
-                    type="button"
+                  <div
                     class="qits-agent-item qits-agent-item-adhoc qits-agent-item-unsupported"
-                    disabled
-                    [attr.aria-label]="adhoc.title + ' — unsupported'"
+                    [attr.data-agent-id]="adhoc.agentId"
                   >
                     <span class="qits-agent-item-leading">
                       <span
@@ -186,14 +231,42 @@ type AdhocCreatePhase = 'idle' | 'creating' | 'starting';
                         }
                       </span>
                     </span>
-                    <span class="qits-agent-action qits-agent-action-unsupported">Unsupported</span>
-                  </button>
+                    <span class="qits-agent-item-actions">
+                      <button
+                        type="button"
+                        class="qits-agent-icon-btn qits-agent-terminal-btn"
+                        [attr.aria-label]="'Open terminal for ' + adhoc.title"
+                        title="Open terminal"
+                        (click)="openTerminalForAgent(adhoc.agentId, adhoc.title)"
+                      >
+                        <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+                          <rect
+                            x="3"
+                            y="4"
+                            width="18"
+                            height="16"
+                            rx="2.5"
+                            fill="none"
+                            stroke="currentColor"
+                            stroke-width="1.8"
+                          />
+                          <path
+                            fill="none"
+                            stroke="currentColor"
+                            stroke-width="1.8"
+                            stroke-linecap="round"
+                            stroke-linejoin="round"
+                            d="M7.5 9.5L10.5 12l-3 2.5M12.5 14.5h4"
+                          />
+                        </svg>
+                      </button>
+                      <span class="qits-agent-icon-spacer" aria-hidden="true"></span>
+                    </span>
+                  </div>
                 } @else {
-                  <button
-                    type="button"
+                  <div
                     class="qits-agent-item qits-agent-item-adhoc qits-agent-item-offline"
-                    disabled
-                    [attr.aria-label]="adhoc.title + ' — offline'"
+                    [attr.data-agent-id]="adhoc.agentId"
                   >
                     <span class="qits-agent-item-leading">
                       <span
@@ -209,7 +282,7 @@ type AdhocCreatePhase = 'idle' | 'creating' | 'starting';
                       </span>
                     </span>
                     <span class="qits-agent-action qits-agent-action-offline">Offline</span>
-                  </button>
+                  </div>
                 }
               </li>
             }
@@ -249,122 +322,268 @@ type AdhocCreatePhase = 'idle' | 'creating' | 'starting';
             @let deliveryDesk = partition().deliveryDesk;
             @let deliveryDeskStatus = deliveryDeskEffectiveStatus();
             <li>
-              <button
-                type="button"
-                class="qits-agent-item qits-agent-item-delivery-desk"
-                [class.qits-agent-item-unsupported]="deliveryDeskStatus === 'unsupported'"
-                [class.qits-agent-item-active]="
-                  deliveryDeskStatus === 'running' &&
-                  deliveryDesk.agentId !== null &&
-                  voice.activeAgentId() === deliveryDesk.agentId
-                "
-                [disabled]="
-                  deliveryDeskStatus === 'starting' || deliveryDeskStatus === 'unsupported'
-                "
-                [attr.aria-busy]="deliveryDeskStatus === 'starting' ? 'true' : null"
-                [attr.aria-current]="
-                  deliveryDeskStatus === 'running' &&
-                  deliveryDesk.agentId !== null &&
-                  voice.activeAgentId() === deliveryDesk.agentId
-                    ? 'true'
-                    : null
-                "
-                [attr.aria-label]="deliveryDeskAriaLabel()"
-                (click)="onDeliveryDeskClick()"
-              >
-                <span class="qits-agent-item-leading">
-                  <span
-                    class="qits-status-bubble"
-                    [class.qits-status-bubble-green]="deliveryDeskStatus === 'running'"
-                    [class.qits-status-bubble-yellow]="deliveryDeskStatus === 'unsupported'"
-                    [class.qits-status-bubble-red]="deliveryDeskStatus === 'stopped'"
-                    [class.qits-status-bubble-starting]="deliveryDeskStatus === 'starting'"
-                    [attr.data-status]="
-                      deliveryDeskStatus === 'running'
-                        ? 'green'
-                        : deliveryDeskStatus === 'unsupported'
-                          ? 'yellow'
-                          : deliveryDeskStatus === 'starting'
-                            ? 'starting'
-                            : 'red'
-                    "
-                    aria-hidden="true"
-                  ></span>
-                  <span class="qits-agent-item-main">
-                    <span class="qits-agent-title">{{ deliveryDesk.title }}</span>
-                    @if (deliveryDesk.detail) {
-                      <span class="qits-agent-detail">{{ deliveryDesk.detail }}</span>
+              @if (deliveryDeskStatus === 'running' || deliveryDeskStatus === 'unsupported') {
+                <div
+                  class="qits-agent-item qits-agent-item-delivery-desk"
+                  [class.qits-agent-item-unsupported]="deliveryDeskStatus === 'unsupported'"
+                  [class.qits-agent-item-active]="
+                    deliveryDeskStatus === 'running' &&
+                    deliveryDesk.agentId !== null &&
+                    isVoiceActiveFor(deliveryDesk.agentId)
+                  "
+                  [attr.data-agent-id]="deliveryDesk.agentId"
+                >
+                  <span class="qits-agent-item-leading">
+                    <span
+                      class="qits-status-bubble"
+                      [class.qits-status-bubble-green]="deliveryDeskStatus === 'running'"
+                      [class.qits-status-bubble-yellow]="deliveryDeskStatus === 'unsupported'"
+                      [attr.data-status]="deliveryDeskStatus === 'running' ? 'green' : 'yellow'"
+                      aria-hidden="true"
+                    ></span>
+                    <span class="qits-agent-item-main">
+                      <span class="qits-agent-title">{{ deliveryDesk.title }}</span>
+                      @if (deliveryDesk.detail) {
+                        <span class="qits-agent-detail">{{ deliveryDesk.detail }}</span>
+                      }
+                    </span>
+                  </span>
+                  <span class="qits-agent-item-actions">
+                    @if (deliveryDesk.agentId; as deskAgentId) {
+                      <button
+                        type="button"
+                        class="qits-agent-icon-btn qits-agent-terminal-btn"
+                        [attr.aria-label]="'Open terminal for ' + deliveryDesk.title"
+                        title="Open terminal"
+                        (click)="openTerminalForAgent(deskAgentId, deliveryDesk.title)"
+                      >
+                        <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+                          <rect
+                            x="3"
+                            y="4"
+                            width="18"
+                            height="16"
+                            rx="2.5"
+                            fill="none"
+                            stroke="currentColor"
+                            stroke-width="1.8"
+                          />
+                          <path
+                            fill="none"
+                            stroke="currentColor"
+                            stroke-width="1.8"
+                            stroke-linecap="round"
+                            stroke-linejoin="round"
+                            d="M7.5 9.5L10.5 12l-3 2.5M12.5 14.5h4"
+                          />
+                        </svg>
+                      </button>
+                    }
+                    @if (
+                      deliveryDeskStatus === 'running' &&
+                      deliveryDesk.agentId !== null &&
+                      deliveryDesk.voiceAgent
+                    ) {
+                      <button
+                        type="button"
+                        class="qits-agent-icon-btn qits-agent-mic-btn"
+                        [class.qits-agent-mic-btn-live]="isVoiceLiveFor(deliveryDesk.agentId)"
+                        [class.qits-agent-mic-btn-muted]="isVoiceMutedFor(deliveryDesk.agentId)"
+                        [class.qits-agent-mic-btn-connecting]="
+                          isVoiceConnectingFor(deliveryDesk.agentId)
+                        "
+                        [attr.aria-pressed]="isVoiceActiveFor(deliveryDesk.agentId)"
+                        [attr.aria-label]="
+                          micButtonAriaLabel(deliveryDesk.agentId, deliveryDesk.title)
+                        "
+                        [attr.title]="micButtonTitle(deliveryDesk.agentId)"
+                        (click)="startVoiceForAgent(deliveryDesk.voiceAgent)"
+                      >
+                        @if (isVoiceMutedFor(deliveryDesk.agentId)) {
+                          <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+                            <path
+                              fill="currentColor"
+                              d="M15 11V6a3 3 0 0 0-5.12-2.12l5.12 5.12V11zm-3 3a3 3 0 0 1-3-3v-.59l3.59 3.59c-.19.01-.39 0-.59 0zm5-3a1 1 0 1 0-2 0c0 .44-.09.85-.26 1.23l1.48 1.48c.5-.79.78-1.72.78-2.71zM4.27 3L3 4.27l4 4V11a5 5 0 0 0 4 4.9V19H9a1 1 0 1 0 0 2h6a1 1 0 1 0 0-2h-2v-3.1c.64-.13 1.24-.38 1.77-.73l3.96 3.96L20 17.86 4.27 3z"
+                            />
+                          </svg>
+                        } @else {
+                          <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+                            <path
+                              fill="currentColor"
+                              d="M12 14a3 3 0 0 0 3-3V6a3 3 0 1 0-6 0v5a3 3 0 0 0 3 3zm5-3a1 1 0 1 0-2 0 3 3 0 1 1-6 0 1 1 0 1 0-2 0 5 5 0 0 0 4 4.9V19H9a1 1 0 1 0 0 2h6a1 1 0 1 0 0-2h-2v-3.1A5 5 0 0 0 17 11z"
+                            />
+                          </svg>
+                        }
+                      </button>
+                    } @else {
+                      <span class="qits-agent-icon-spacer" aria-hidden="true"></span>
                     }
                   </span>
-                </span>
-                <span
-                  class="qits-agent-action"
-                  [class.qits-agent-action-unsupported]="deliveryDeskStatus === 'unsupported'"
-                  [class.qits-agent-action-start]="deliveryDeskStatus === 'stopped'"
-                  [class.qits-agent-action-starting]="deliveryDeskStatus === 'starting'"
+                </div>
+              } @else {
+                <button
+                  type="button"
+                  class="qits-agent-item qits-agent-item-delivery-desk"
+                  [disabled]="deliveryDeskStatus === 'starting'"
+                  [attr.aria-busy]="deliveryDeskStatus === 'starting' ? 'true' : null"
+                  [attr.aria-label]="deliveryDeskAriaLabel()"
+                  (click)="startDeliveryDesk()"
                 >
-                  {{ deliveryDeskActionLabel() }}
-                </span>
-              </button>
+                  <span class="qits-agent-item-leading">
+                    <span
+                      class="qits-status-bubble"
+                      [class.qits-status-bubble-red]="deliveryDeskStatus === 'stopped'"
+                      [class.qits-status-bubble-starting]="deliveryDeskStatus === 'starting'"
+                      [attr.data-status]="deliveryDeskStatus === 'starting' ? 'starting' : 'red'"
+                      aria-hidden="true"
+                    ></span>
+                    <span class="qits-agent-item-main">
+                      <span class="qits-agent-title">{{ deliveryDesk.title }}</span>
+                      @if (deliveryDesk.detail) {
+                        <span class="qits-agent-detail">{{ deliveryDesk.detail }}</span>
+                      }
+                    </span>
+                  </span>
+                  <span
+                    class="qits-agent-action"
+                    [class.qits-agent-action-start]="deliveryDeskStatus === 'stopped'"
+                    [class.qits-agent-action-starting]="deliveryDeskStatus === 'starting'"
+                  >
+                    {{ deliveryDeskActionLabel() }}
+                  </span>
+                </button>
+              }
             </li>
             @let refiner = partition().refiner;
             @let refinerStatus = refinerEffectiveStatus();
             <li>
-              <button
-                type="button"
-                class="qits-agent-item qits-agent-item-refiner"
-                [class.qits-agent-item-unsupported]="refinerStatus === 'unsupported'"
-                [class.qits-agent-item-active]="
-                  refinerStatus === 'running' &&
-                  refiner.agentId !== null &&
-                  voice.activeAgentId() === refiner.agentId
-                "
-                [disabled]="refinerStatus === 'starting' || refinerStatus === 'unsupported'"
-                [attr.aria-busy]="refinerStatus === 'starting' ? 'true' : null"
-                [attr.aria-current]="
-                  refinerStatus === 'running' &&
-                  refiner.agentId !== null &&
-                  voice.activeAgentId() === refiner.agentId
-                    ? 'true'
-                    : null
-                "
-                [attr.aria-label]="refinerAriaLabel()"
-                (click)="onRefinerClick()"
-              >
-                <span class="qits-agent-item-leading">
-                  <span
-                    class="qits-status-bubble"
-                    [class.qits-status-bubble-green]="refinerStatus === 'running'"
-                    [class.qits-status-bubble-yellow]="refinerStatus === 'unsupported'"
-                    [class.qits-status-bubble-red]="refinerStatus === 'stopped'"
-                    [class.qits-status-bubble-starting]="refinerStatus === 'starting'"
-                    [attr.data-status]="
-                      refinerStatus === 'running'
-                        ? 'green'
-                        : refinerStatus === 'unsupported'
-                          ? 'yellow'
-                          : refinerStatus === 'starting'
-                            ? 'starting'
-                            : 'red'
-                    "
-                    aria-hidden="true"
-                  ></span>
-                  <span class="qits-agent-item-main">
-                    <span class="qits-agent-title">{{ refiner.title }}</span>
-                    @if (refiner.detail) {
-                      <span class="qits-agent-detail">{{ refiner.detail }}</span>
+              @if (refinerStatus === 'running' || refinerStatus === 'unsupported') {
+                <div
+                  class="qits-agent-item qits-agent-item-refiner"
+                  [class.qits-agent-item-unsupported]="refinerStatus === 'unsupported'"
+                  [class.qits-agent-item-active]="
+                    refinerStatus === 'running' &&
+                    refiner.agentId !== null &&
+                    isVoiceActiveFor(refiner.agentId)
+                  "
+                  [attr.data-agent-id]="refiner.agentId"
+                >
+                  <span class="qits-agent-item-leading">
+                    <span
+                      class="qits-status-bubble"
+                      [class.qits-status-bubble-green]="refinerStatus === 'running'"
+                      [class.qits-status-bubble-yellow]="refinerStatus === 'unsupported'"
+                      [attr.data-status]="refinerStatus === 'running' ? 'green' : 'yellow'"
+                      aria-hidden="true"
+                    ></span>
+                    <span class="qits-agent-item-main">
+                      <span class="qits-agent-title">{{ refiner.title }}</span>
+                      @if (refiner.detail) {
+                        <span class="qits-agent-detail">{{ refiner.detail }}</span>
+                      }
+                    </span>
+                  </span>
+                  <span class="qits-agent-item-actions">
+                    @if (refiner.agentId; as refinerAgentId) {
+                      <button
+                        type="button"
+                        class="qits-agent-icon-btn qits-agent-terminal-btn"
+                        [attr.aria-label]="'Open terminal for ' + refiner.title"
+                        title="Open terminal"
+                        (click)="openTerminalForAgent(refinerAgentId, refiner.title)"
+                      >
+                        <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+                          <rect
+                            x="3"
+                            y="4"
+                            width="18"
+                            height="16"
+                            rx="2.5"
+                            fill="none"
+                            stroke="currentColor"
+                            stroke-width="1.8"
+                          />
+                          <path
+                            fill="none"
+                            stroke="currentColor"
+                            stroke-width="1.8"
+                            stroke-linecap="round"
+                            stroke-linejoin="round"
+                            d="M7.5 9.5L10.5 12l-3 2.5M12.5 14.5h4"
+                          />
+                        </svg>
+                      </button>
+                    }
+                    @if (
+                      refinerStatus === 'running' && refiner.agentId !== null && refiner.voiceAgent
+                    ) {
+                      <button
+                        type="button"
+                        class="qits-agent-icon-btn qits-agent-mic-btn"
+                        [class.qits-agent-mic-btn-live]="isVoiceLiveFor(refiner.agentId)"
+                        [class.qits-agent-mic-btn-muted]="isVoiceMutedFor(refiner.agentId)"
+                        [class.qits-agent-mic-btn-connecting]="
+                          isVoiceConnectingFor(refiner.agentId)
+                        "
+                        [attr.aria-pressed]="isVoiceActiveFor(refiner.agentId)"
+                        [attr.aria-label]="micButtonAriaLabel(refiner.agentId, refiner.title)"
+                        [attr.title]="micButtonTitle(refiner.agentId)"
+                        (click)="startVoiceForAgent(refiner.voiceAgent)"
+                      >
+                        @if (isVoiceMutedFor(refiner.agentId)) {
+                          <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+                            <path
+                              fill="currentColor"
+                              d="M15 11V6a3 3 0 0 0-5.12-2.12l5.12 5.12V11zm-3 3a3 3 0 0 1-3-3v-.59l3.59 3.59c-.19.01-.39 0-.59 0zm5-3a1 1 0 1 0-2 0c0 .44-.09.85-.26 1.23l1.48 1.48c.5-.79.78-1.72.78-2.71zM4.27 3L3 4.27l4 4V11a5 5 0 0 0 4 4.9V19H9a1 1 0 1 0 0 2h6a1 1 0 1 0 0-2h-2v-3.1c.64-.13 1.24-.38 1.77-.73l3.96 3.96L20 17.86 4.27 3z"
+                            />
+                          </svg>
+                        } @else {
+                          <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+                            <path
+                              fill="currentColor"
+                              d="M12 14a3 3 0 0 0 3-3V6a3 3 0 1 0-6 0v5a3 3 0 0 0 3 3zm5-3a1 1 0 1 0-2 0 3 3 0 1 1-6 0 1 1 0 1 0-2 0 5 5 0 0 0 4 4.9V19H9a1 1 0 1 0 0 2h6a1 1 0 1 0 0-2h-2v-3.1A5 5 0 0 0 17 11z"
+                            />
+                          </svg>
+                        }
+                      </button>
+                    } @else {
+                      <span class="qits-agent-icon-spacer" aria-hidden="true"></span>
                     }
                   </span>
-                </span>
-                <span
-                  class="qits-agent-action"
-                  [class.qits-agent-action-unsupported]="refinerStatus === 'unsupported'"
-                  [class.qits-agent-action-start]="refinerStatus === 'stopped'"
-                  [class.qits-agent-action-starting]="refinerStatus === 'starting'"
+                </div>
+              } @else {
+                <button
+                  type="button"
+                  class="qits-agent-item qits-agent-item-refiner"
+                  [disabled]="refinerStatus === 'starting'"
+                  [attr.aria-busy]="refinerStatus === 'starting' ? 'true' : null"
+                  [attr.aria-label]="refinerAriaLabel()"
+                  (click)="startRefiner()"
                 >
-                  {{ refinerActionLabel() }}
-                </span>
-              </button>
+                  <span class="qits-agent-item-leading">
+                    <span
+                      class="qits-status-bubble"
+                      [class.qits-status-bubble-red]="refinerStatus === 'stopped'"
+                      [class.qits-status-bubble-starting]="refinerStatus === 'starting'"
+                      [attr.data-status]="refinerStatus === 'starting' ? 'starting' : 'red'"
+                      aria-hidden="true"
+                    ></span>
+                    <span class="qits-agent-item-main">
+                      <span class="qits-agent-title">{{ refiner.title }}</span>
+                      @if (refiner.detail) {
+                        <span class="qits-agent-detail">{{ refiner.detail }}</span>
+                      }
+                    </span>
+                  </span>
+                  <span
+                    class="qits-agent-action"
+                    [class.qits-agent-action-start]="refinerStatus === 'stopped'"
+                    [class.qits-agent-action-starting]="refinerStatus === 'starting'"
+                  >
+                    {{ refinerActionLabel() }}
+                  </span>
+                </button>
+              }
             </li>
           </ul>
         }
@@ -390,7 +609,7 @@ type AdhocCreatePhase = 'idle' | 'creating' | 'starting';
           >
             <span class="qits-all-agents-label">All agents</span>
             <span class="qits-all-agents-meta">
-              <span class="qits-all-agents-count">{{ partition().allActiveAgents.length }}</span>
+              <span class="qits-all-agents-count">{{ partition().allRunningAgents.length }}</span>
               <span class="qits-all-agents-chevron" aria-hidden="true">&#x203a;</span>
             </span>
           </button>
@@ -404,35 +623,99 @@ type AdhocCreatePhase = 'idle' | 'creating' | 'starting';
               aria-label="All active agents"
               (keydown)="onAllAgentsSubmenuKeydown($event)"
             >
-              @if (partition().allActiveAgents.length === 0) {
+              @if (partition().allRunningAgents.length === 0) {
                 <p class="qits-agents-empty" role="status">No active running agents</p>
               } @else {
                 <ul class="qits-agents-list qits-all-agents-list">
-                  @for (agent of partition().allActiveAgents; track agent.agentId) {
+                  @for (agent of partition().allRunningAgents; track agent.agentId) {
                     <li>
-                      <button
-                        type="button"
+                      <div
                         class="qits-agent-item qits-all-agent-item"
-                        [class.qits-agent-item-active]="voice.activeAgentId() === agent.agentId"
-                        [attr.aria-current]="
-                          voice.activeAgentId() === agent.agentId ? 'true' : null
+                        [class.qits-agent-item-unsupported]="!agent.voiceSupported"
+                        [class.qits-agent-item-active]="
+                          agent.voiceSupported && isVoiceActiveFor(agent.agentId)
                         "
-                        (click)="startVoiceForAgent(agent)"
+                        [attr.data-agent-id]="agent.agentId"
                       >
-                        <span class="qits-agent-item-main">
-                          <span class="qits-agent-title">{{ agent.title }}</span>
-                          @if (agent.detail) {
-                            <span class="qits-agent-detail">{{ agent.detail }}</span>
-                          }
+                        <span class="qits-agent-item-leading">
+                          <span
+                            class="qits-status-bubble"
+                            [class.qits-status-bubble-green]="agent.voiceSupported"
+                            [class.qits-status-bubble-yellow]="!agent.voiceSupported"
+                            [attr.data-status]="agent.voiceSupported ? 'green' : 'yellow'"
+                            aria-hidden="true"
+                          ></span>
+                          <span class="qits-agent-item-main">
+                            <span class="qits-agent-title">{{ agent.title }}</span>
+                            @if (agent.detail) {
+                              <span class="qits-agent-detail">{{ agent.detail }}</span>
+                            }
+                          </span>
                         </span>
-                        <span class="qits-agent-action">
-                          @if (voice.activeAgentId() === agent.agentId) {
-                            {{ voiceStatusLabel() }}
+                        <span class="qits-agent-item-actions">
+                          <button
+                            type="button"
+                            class="qits-agent-icon-btn qits-agent-terminal-btn"
+                            [attr.aria-label]="'Open terminal for ' + agent.title"
+                            title="Open terminal"
+                            (click)="openTerminalForAgent(agent.agentId, agent.title)"
+                          >
+                            <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+                              <rect
+                                x="3"
+                                y="4"
+                                width="18"
+                                height="16"
+                                rx="2.5"
+                                fill="none"
+                                stroke="currentColor"
+                                stroke-width="1.8"
+                              />
+                              <path
+                                fill="none"
+                                stroke="currentColor"
+                                stroke-width="1.8"
+                                stroke-linecap="round"
+                                stroke-linejoin="round"
+                                d="M7.5 9.5L10.5 12l-3 2.5M12.5 14.5h4"
+                              />
+                            </svg>
+                          </button>
+                          @if (agent.voiceSupported && agent.voiceAgent) {
+                            <button
+                              type="button"
+                              class="qits-agent-icon-btn qits-agent-mic-btn"
+                              [class.qits-agent-mic-btn-live]="isVoiceLiveFor(agent.agentId)"
+                              [class.qits-agent-mic-btn-muted]="isVoiceMutedFor(agent.agentId)"
+                              [class.qits-agent-mic-btn-connecting]="
+                                isVoiceConnectingFor(agent.agentId)
+                              "
+                              [attr.aria-pressed]="isVoiceActiveFor(agent.agentId)"
+                              [attr.aria-label]="micButtonAriaLabel(agent.agentId, agent.title)"
+                              [attr.title]="micButtonTitle(agent.agentId)"
+                              (click)="startVoiceForAgent(agent.voiceAgent)"
+                            >
+                              @if (isVoiceMutedFor(agent.agentId)) {
+                                <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+                                  <path
+                                    fill="currentColor"
+                                    d="M15 11V6a3 3 0 0 0-5.12-2.12l5.12 5.12V11zm-3 3a3 3 0 0 1-3-3v-.59l3.59 3.59c-.19.01-.39 0-.59 0zm5-3a1 1 0 1 0-2 0c0 .44-.09.85-.26 1.23l1.48 1.48c.5-.79.78-1.72.78-2.71zM4.27 3L3 4.27l4 4V11a5 5 0 0 0 4 4.9V19H9a1 1 0 1 0 0 2h6a1 1 0 1 0 0-2h-2v-3.1c.64-.13 1.24-.38 1.77-.73l3.96 3.96L20 17.86 4.27 3z"
+                                  />
+                                </svg>
+                              } @else {
+                                <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+                                  <path
+                                    fill="currentColor"
+                                    d="M12 14a3 3 0 0 0 3-3V6a3 3 0 1 0-6 0v5a3 3 0 0 0 3 3zm5-3a1 1 0 1 0-2 0 3 3 0 1 1-6 0 1 1 0 1 0-2 0 5 5 0 0 0 4 4.9V19H9a1 1 0 1 0 0 2h6a1 1 0 1 0 0-2h-2v-3.1A5 5 0 0 0 17 11z"
+                                  />
+                                </svg>
+                              }
+                            </button>
                           } @else {
-                            Voice
+                            <span class="qits-agent-icon-spacer" aria-hidden="true"></span>
                           }
                         </span>
-                      </button>
+                      </div>
                     </li>
                   }
                 </ul>
@@ -655,9 +938,9 @@ type AdhocCreatePhase = 'idle' | 'creating' | 'starting';
       border-radius: 7px;
       background: transparent;
       color: #f9fafb;
-      padding: 8px 10px;
+      padding: 6px 8px 6px 10px;
       text-align: left;
-      cursor: pointer;
+      cursor: default;
       display: flex;
       align-items: center;
       justify-content: space-between;
@@ -667,19 +950,27 @@ type AdhocCreatePhase = 'idle' | 'creating' | 'starting';
         13px/1.3 system-ui,
         sans-serif;
     }
-    .qits-agent-item:hover:not(:disabled) {
+    button.qits-agent-item {
+      padding: 8px 10px;
+      cursor: pointer;
+    }
+    button.qits-agent-item:hover:not(:disabled) {
       background: #374151;
     }
+    div.qits-agent-item:not(.qits-agent-item-offline):hover {
+      background: rgba(55, 65, 81, 0.55);
+    }
     .qits-agent-item:focus-visible,
+    .qits-agent-icon-btn:focus-visible,
     .qits-all-agents-trigger:focus-visible {
       outline: 2px solid #60a5fa;
       outline-offset: -2px;
     }
-    .qits-agent-item:disabled {
+    button.qits-agent-item:disabled {
       cursor: default;
     }
-    .qits-agent-item-unsupported {
-      opacity: 0.85;
+    .qits-agent-item-unsupported .qits-agent-item-leading {
+      opacity: 0.88;
     }
     .qits-agent-item-offline {
       opacity: 0.7;
@@ -687,6 +978,63 @@ type AdhocCreatePhase = 'idle' | 'creating' | 'starting';
     .qits-agent-item-active {
       background: rgba(153, 27, 27, 0.25);
       border-color: rgba(239, 68, 68, 0.5);
+    }
+    .qits-agent-item-actions {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      flex-shrink: 0;
+    }
+    .qits-agent-icon-btn {
+      width: 28px;
+      height: 28px;
+      padding: 0;
+      border: 1px solid transparent;
+      border-radius: 6px;
+      background: transparent;
+      color: #d1d5db;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+    .qits-agent-icon-btn:hover {
+      background: #374151;
+      color: #f9fafb;
+    }
+    .qits-agent-icon-spacer {
+      display: inline-block;
+      width: 28px;
+      height: 28px;
+      flex-shrink: 0;
+    }
+    .qits-agent-mic-btn-live {
+      background: rgba(185, 28, 28, 0.35);
+      border-color: rgba(239, 68, 68, 0.65);
+      color: #fca5a5;
+    }
+    .qits-agent-mic-btn-live:hover {
+      background: rgba(185, 28, 28, 0.5);
+      color: #fef2f2;
+    }
+    .qits-agent-mic-btn-muted {
+      background: rgba(146, 64, 14, 0.45);
+      border-color: rgba(245, 158, 11, 0.7);
+      color: #fde68a;
+    }
+    .qits-agent-mic-btn-muted:hover {
+      background: rgba(180, 83, 9, 0.6);
+      color: #fef3c7;
+    }
+    .qits-agent-mic-btn-connecting {
+      background: rgba(37, 99, 235, 0.3);
+      border-color: rgba(96, 165, 250, 0.65);
+      color: #bfdbfe;
+    }
+    .qits-agent-mic-btn-connecting:hover {
+      background: rgba(37, 99, 235, 0.45);
+      color: #eff6ff;
     }
     .qits-agent-item-leading {
       display: flex;
@@ -922,6 +1270,7 @@ export class QitsAgentsVoicePopover implements OnInit {
   readonly projectsOrigin = input<string | null>(null);
   readonly projectSlug = input<string>('qits');
   readonly closePopover = input<() => void>();
+  readonly openAgentTerminal = input<((agentId: string, title: string) => void) | undefined>();
   readonly registerEscapeHandler = input<((handler: (() => boolean) | null) => void) | undefined>();
 
   protected readonly voice = inject(QitsAgentVoiceService);
@@ -1033,63 +1382,23 @@ export class QitsAgentsVoicePopover implements OnInit {
     }
   });
 
-  protected readonly deliveryDeskActionLabel = computed(() => {
-    const deliveryDesk = this.partition().deliveryDesk;
-    switch (this.deliveryDeskEffectiveStatus()) {
-      case 'running':
-        return deliveryDesk.agentId !== null && this.voice.activeAgentId() === deliveryDesk.agentId
-          ? this.voiceStatusLabel()
-          : 'Voice';
-      case 'unsupported':
-        return 'Unsupported';
-      case 'starting':
-        return 'Starting…';
-      default:
-        return 'Start';
-    }
-  });
+  protected readonly deliveryDeskActionLabel = computed(() =>
+    this.deliveryDeskEffectiveStatus() === 'starting' ? 'Starting…' : 'Start',
+  );
 
-  protected readonly deliveryDeskAriaLabel = computed(() => {
-    switch (this.deliveryDeskEffectiveStatus()) {
-      case 'running':
-        return 'Delivery Desk — running';
-      case 'unsupported':
-        return 'Delivery Desk — unsupported';
-      case 'starting':
-        return 'Delivery Desk — starting';
-      default:
-        return 'Start Delivery Desk';
-    }
-  });
+  protected readonly deliveryDeskAriaLabel = computed(() =>
+    this.deliveryDeskEffectiveStatus() === 'starting'
+      ? 'Delivery Desk — starting'
+      : 'Start Delivery Desk',
+  );
 
-  protected readonly refinerActionLabel = computed(() => {
-    const refiner = this.partition().refiner;
-    switch (this.refinerEffectiveStatus()) {
-      case 'running':
-        return refiner.agentId !== null && this.voice.activeAgentId() === refiner.agentId
-          ? this.voiceStatusLabel()
-          : 'Voice';
-      case 'unsupported':
-        return 'Unsupported';
-      case 'starting':
-        return 'Starting…';
-      default:
-        return 'Start';
-    }
-  });
+  protected readonly refinerActionLabel = computed(() =>
+    this.refinerEffectiveStatus() === 'starting' ? 'Starting…' : 'Start',
+  );
 
-  protected readonly refinerAriaLabel = computed(() => {
-    switch (this.refinerEffectiveStatus()) {
-      case 'running':
-        return 'Refiner — running';
-      case 'unsupported':
-        return 'Refiner — unsupported';
-      case 'starting':
-        return 'Refiner — starting';
-      default:
-        return 'Start Refiner';
-    }
-  });
+  protected readonly refinerAriaLabel = computed(() =>
+    this.refinerEffectiveStatus() === 'starting' ? 'Refiner — starting' : 'Start Refiner',
+  );
 
   protected readonly voiceStatusLabel = computed(() => {
     switch (this.voice.state()) {
@@ -1247,23 +1556,8 @@ export class QitsAgentsVoicePopover implements OnInit {
     }
   }
 
-  protected onDeliveryDeskClick(): void {
-    const status = this.deliveryDeskEffectiveStatus();
-    if (status === 'starting' || status === 'unsupported') {
-      return;
-    }
-    if (status === 'running') {
-      const voiceAgent = this.partition().deliveryDesk.voiceAgent;
-      if (voiceAgent) {
-        this.startVoiceForAgent(voiceAgent);
-      }
-      return;
-    }
-    void this.startDeliveryDesk();
-  }
-
   protected async startDeliveryDesk(): Promise<void> {
-    if (this.deliveryDeskStarting()) {
+    if (this.deliveryDeskStarting() || this.deliveryDeskEffectiveStatus() !== 'stopped') {
       return;
     }
     const projectsOrigin = this.projectsOrigin();
@@ -1308,23 +1602,8 @@ export class QitsAgentsVoicePopover implements OnInit {
     }
   }
 
-  protected onRefinerClick(): void {
-    const status = this.refinerEffectiveStatus();
-    if (status === 'starting' || status === 'unsupported') {
-      return;
-    }
-    if (status === 'running') {
-      const voiceAgent = this.partition().refiner.voiceAgent;
-      if (voiceAgent) {
-        this.startVoiceForAgent(voiceAgent);
-      }
-      return;
-    }
-    void this.startRefiner();
-  }
-
   protected async startRefiner(): Promise<void> {
-    if (this.refinerStarting()) {
+    if (this.refinerStarting() || this.refinerEffectiveStatus() !== 'stopped') {
       return;
     }
     const projectsOrigin = this.projectsOrigin();
@@ -1367,6 +1646,45 @@ export class QitsAgentsVoicePopover implements OnInit {
       this.refinerStarting.set(false);
       this.actionError.set(formatError(err, 'Could not start Refiner.'));
     }
+  }
+
+  protected openTerminalForAgent(agentId: string, title: string): void {
+    this.openAgentTerminal()?.(agentId, title);
+  }
+
+  protected isVoiceActiveFor(agentId: string): boolean {
+    return this.voice.active() && this.voice.activeAgentId() === agentId;
+  }
+
+  protected isVoiceLiveFor(agentId: string): boolean {
+    return this.isVoiceActiveFor(agentId) && this.voice.live() && !this.voice.muted();
+  }
+
+  protected isVoiceMutedFor(agentId: string): boolean {
+    return this.isVoiceActiveFor(agentId) && this.voice.muted();
+  }
+
+  protected isVoiceConnectingFor(agentId: string): boolean {
+    const state = this.voice.state();
+    return (
+      this.isVoiceActiveFor(agentId) &&
+      (state === 'requesting-mic' || state === 'connecting' || state === 'reconnecting')
+    );
+  }
+
+  protected micButtonAriaLabel(agentId: string, title: string): string {
+    if (this.isVoiceActiveFor(agentId)) {
+      const status = this.voiceStatusLabel() || 'Active';
+      return `${title} — ${status}`;
+    }
+    return `Start voice call with ${title}`;
+  }
+
+  protected micButtonTitle(agentId: string): string {
+    if (this.isVoiceActiveFor(agentId)) {
+      return this.voiceStatusLabel() || 'Voice active';
+    }
+    return 'Start voice call';
   }
 
   protected startVoiceForAgent(agent: QitsVoiceAgent): void {

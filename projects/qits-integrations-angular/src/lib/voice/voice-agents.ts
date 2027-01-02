@@ -64,12 +64,23 @@ export type QitsDockDeliveryDesk = QitsDockProjectAgent;
 
 export type QitsDockRefiner = QitsDockProjectAgent;
 
+/** Any reachable running, non-asleep agent shown in the `All agents` submenu (qits-6201). */
+export interface QitsDockRunningAgent {
+  readonly agentId: string;
+  readonly title: string;
+  readonly detail?: string;
+  readonly voiceSupported: boolean;
+  readonly voiceAgent: QitsVoiceAgent | null;
+  readonly raw: QitsListedVoiceAgent;
+}
+
 export interface QitsDockAgentsPartition {
   readonly adhocAgents: readonly QitsDockAdhocAgent[];
   readonly hasAvailableAdhoc: boolean;
   readonly deliveryDesk: QitsDockDeliveryDesk;
   readonly refiner: QitsDockRefiner;
   readonly allActiveAgents: readonly QitsVoiceAgent[];
+  readonly allRunningAgents: readonly QitsDockRunningAgent[];
 }
 
 const WORKSPACE_STARTING_PHASES = new Set(['QUEUED', 'PROVISIONING']);
@@ -187,7 +198,48 @@ export function partitionDockAgents(
     deliveryDesk: resolveNamedProjectAgent(deliveryDeskCandidates, 'Delivery Desk'),
     refiner: resolveNamedProjectAgent(refinerCandidates, 'Refiner'),
     allActiveAgents: filterVoiceLiveAgents(rows),
+    allRunningAgents: filterRunningAgents(rows),
   };
+}
+
+function filterRunningAgents(rows: readonly QitsListedVoiceAgent[]): QitsDockRunningAgent[] {
+  const result: QitsDockRunningAgent[] = [];
+  for (const agent of rows) {
+    if (!agent || typeof agent !== 'object') continue;
+    const agentId = nonEmptyString(agent.agentId);
+    if (!agentId) continue;
+    if (!isReachableRunningAgent(agent)) continue;
+    if (agent.adhoc === true && agent.phase === 'QUEUED') continue;
+
+    const voiceSupported = isAvailableVoiceAgent(agent) && isSupportedVoiceHarness(agent.harness);
+    const voiceAgent =
+      voiceSupported && isSupportedVoiceHarness(agent.harness)
+        ? buildVoiceAgent(agent, agentId, agent.harness)
+        : null;
+    const title =
+      voiceAgent?.title ??
+      firstNonEmpty(agent.sessionName, agent.entityId, agent.displayName, agent.name) ??
+      agentId;
+    const detail = voiceAgent?.detail ?? buildRunningAgentDetail(agent);
+    result.push({
+      agentId,
+      title,
+      ...(detail ? { detail } : {}),
+      voiceSupported,
+      voiceAgent,
+      raw: agent,
+    });
+  }
+  return result;
+}
+
+function buildRunningAgentDetail(agent: QitsListedVoiceAgent): string | undefined {
+  const project = firstNonEmpty(agent.projectSlug, agent.repositoryProjectSlug);
+  const activity = formatEnumLabel(agent.activity);
+  const parts = [nonEmptyString(agent.harness), project, activity].filter((part): part is string =>
+    Boolean(part),
+  );
+  return parts.length > 0 ? parts.join(' · ') : undefined;
 }
 
 function isAdhocRow(agent: QitsListedVoiceAgent): boolean {
