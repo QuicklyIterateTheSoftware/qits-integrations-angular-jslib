@@ -216,4 +216,10 @@ export type {
   QitsVoiceStartOptions,
   QitsVoiceStopOptions,
 } from './lib/voice/agent-voice.service';
+export { NATIVE_VOICE_BRIDGE_WINDOW_KEY } from './lib/voice/native-voice-bridge';
+export type {
+  QitsNativeVoiceBridgePort,
+  QitsNativeVoiceCommand,
+  QitsNativeVoiceStateSnapshot,
+} from './lib/voice/native-voice-bridge';
 export type { QitsListedVoiceAgent, QitsVoiceAgent } from './lib/voice/voice-agents';

@@ -21,6 +21,10 @@ import {
   resetVoiceRuntimeLoaderForTesting,
   setVoiceRuntimeLoaderForTesting,
 } from './voice/agent-voice.service';
+import {
+  NATIVE_VOICE_BRIDGE_WINDOW_KEY,
+  type QitsNativeVoiceBridgePort,
+} from './voice/native-voice-bridge';
 import { partitionDockAgents, type QitsListedVoiceAgent } from './voice/voice-agents';
 import {
   QITS_AGENT_AUDIO_ENGINE_FACTORY,
@@ -968,5 +972,102 @@ describe('QitsCaptureButton Agents Voice Live dock', () => {
       expect(rootEl().querySelector('button.qits-agent-item-refiner')).not.toBeNull();
     });
     expect(rootEl().querySelector('.qits-all-agents-count')?.textContent?.trim()).toBe('0');
+  });
+
+  it('delegates dock Voice Live start, mute, and stop to the Android WebView bridge without loading browser audio runtime', async () => {
+    const sent: string[] = [];
+    const listeners = new Set<(event: { readonly data?: unknown }) => void>();
+    const nativePort: QitsNativeVoiceBridgePort = {
+      postMessage(message: string) {
+        sent.push(message);
+      },
+      addEventListener(_type, listener) {
+        listeners.add(listener);
+      },
+      removeEventListener(_type, listener) {
+        listeners.delete(listener);
+      },
+    };
+    const emitNative = (payload: Record<string, unknown>) => {
+      const data = JSON.stringify(payload);
+      for (const listener of [...listeners]) {
+        listener({ data });
+      }
+    };
+
+    const win = window as unknown as Record<string, unknown>;
+    win[NATIVE_VOICE_BRIDGE_WINDOW_KEY] = nativePort;
+    const runtimeLoader = vi.fn(() => import('./voice/voice-runtime'));
+    setVoiceRuntimeLoaderForTesting(runtimeLoader);
+
+    try {
+      mount({ pageHref: 'https://qits.example.org/' });
+      await openPopover();
+
+      // Popover opens without ever loading the lazy browser audio runtime chunk.
+      expect(runtimeLoader).not.toHaveBeenCalled();
+
+      rootEl().querySelector<HTMLButtonElement>('button.qits-all-agents-trigger')!.click();
+      fixture!.detectChanges();
+
+      const agentButtons = rootEl().querySelectorAll<HTMLButtonElement>(
+        'button.qits-all-agent-item',
+      );
+      expect(agentButtons).toHaveLength(2);
+      agentButtons[1].click();
+      fixture!.detectChanges();
+
+      expect(runtimeLoader).not.toHaveBeenCalled();
+      expect(engines).toHaveLength(0);
+      expect(audioSockets).toHaveLength(0);
+      expect(sent.map((raw) => JSON.parse(raw))).toEqual([
+        { type: 'sync' },
+        {
+          type: 'start',
+          agentId: 'claude-1',
+          agentLabel: 'qits-6140',
+          harness: 'CLAUDE',
+        },
+      ]);
+
+      // Native transitions to Live -> active banner & mute/stop controls render.
+      emitNative({
+        type: 'state',
+        state: 'live',
+        agentId: 'claude-1',
+        agentLabel: 'qits-6140',
+        harness: 'CLAUDE',
+        muted: false,
+        error: null,
+        hint: null,
+      });
+      fixture!.detectChanges();
+
+      expect(rootEl().querySelector('.qits-agents-active-name')?.textContent?.trim()).toBe(
+        'qits-6140',
+      );
+      rootEl().querySelector<HTMLButtonElement>('button.qits-agents-mute')!.click();
+      expect(JSON.parse(sent.at(-1)!)).toEqual({ type: 'toggleMute' });
+
+      emitNative({
+        type: 'state',
+        state: 'live',
+        agentId: 'claude-1',
+        agentLabel: 'qits-6140',
+        harness: 'CLAUDE',
+        muted: true,
+        error: null,
+        hint: null,
+      });
+      fixture!.detectChanges();
+      expect(rootEl().querySelector('button.qits-agents-mute')?.textContent?.trim()).toBe('Unmute');
+
+      rootEl().querySelector<HTMLButtonElement>('button.qits-agents-stop')!.click();
+      fixture!.detectChanges();
+      expect(JSON.parse(sent.at(-1)!)).toEqual({ type: 'stop', sendStopCommand: true });
+      expect(rootEl().querySelector('.qits-agents-active')).toBeNull();
+    } finally {
+      delete win[NATIVE_VOICE_BRIDGE_WINDOW_KEY];
+    }
   });
 });

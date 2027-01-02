@@ -32,6 +32,12 @@ import {
   setVoiceRuntimeLoaderForTesting,
 } from './agent-voice.service';
 import {
+  getNativeVoiceBridgePort,
+  NATIVE_VOICE_BRIDGE_WINDOW_KEY,
+  parseNativeVoiceStateMessage,
+  type QitsNativeVoiceBridgePort,
+} from './native-voice-bridge';
+import {
   AUDIO_FRAME_DATA,
   AUDIO_FRAME_OPEN,
   decodeOuterFrame,
@@ -1436,5 +1442,427 @@ describe('filterVoiceLiveAgents', () => {
         detail: 'CLAUDE · landing · Working',
       },
     ]);
+  });
+});
+
+class FakeNativeVoicePort implements QitsNativeVoiceBridgePort {
+  readonly sent: string[] = [];
+  readonly listeners = new Set<(event: { readonly data?: unknown }) => void>();
+  throwOnPost = false;
+
+  postMessage(message: string): void {
+    if (this.throwOnPost) {
+      throw new Error('bridge disconnected');
+    }
+    this.sent.push(message);
+  }
+
+  addEventListener(_type: 'message', listener: (event: { readonly data?: unknown }) => void): void {
+    this.listeners.add(listener);
+  }
+
+  removeEventListener(
+    _type: 'message',
+    listener: (event: { readonly data?: unknown }) => void,
+  ): void {
+    this.listeners.delete(listener);
+  }
+
+  emit(payload: unknown): void {
+    const data = typeof payload === 'string' ? payload : JSON.stringify(payload);
+    for (const listener of [...this.listeners]) {
+      listener({ data });
+    }
+  }
+
+  parsedSent(): Record<string, unknown>[] {
+    return this.sent.map((raw) => JSON.parse(raw) as Record<string, unknown>);
+  }
+}
+
+describe('native-voice-bridge helpers', () => {
+  it('detects a valid bridge port and ignores missing or non-callable properties', () => {
+    expect(getNativeVoiceBridgePort(null)).toBeNull();
+    expect(getNativeVoiceBridgePort(undefined)).toBeNull();
+    expect(getNativeVoiceBridgePort({} as Window)).toBeNull();
+    expect(
+      getNativeVoiceBridgePort({
+        [NATIVE_VOICE_BRIDGE_WINDOW_KEY]: 'not-an-object',
+      } as unknown as Window),
+    ).toBeNull();
+    expect(
+      getNativeVoiceBridgePort({ [NATIVE_VOICE_BRIDGE_WINDOW_KEY]: {} } as unknown as Window),
+    ).toBeNull();
+
+    const port = new FakeNativeVoicePort();
+    expect(
+      getNativeVoiceBridgePort({ [NATIVE_VOICE_BRIDGE_WINDOW_KEY]: port } as unknown as Window),
+    ).toBe(port);
+  });
+
+  it('parses valid native state snapshots and rejects malformed messages', () => {
+    expect(
+      parseNativeVoiceStateMessage(
+        JSON.stringify({
+          type: 'state',
+          state: 'live',
+          agentId: ' agent-1 ',
+          agentLabel: ' Refiner ',
+          harness: 'claude',
+          muted: true,
+          error: null,
+          hint: ' Waiting… ',
+        }),
+      ),
+    ).toEqual({
+      state: 'live',
+      agentId: 'agent-1',
+      agentLabel: 'Refiner',
+      harness: 'CLAUDE',
+      muted: true,
+      error: null,
+      hint: 'Waiting…',
+    });
+
+    expect(
+      parseNativeVoiceStateMessage({
+        type: 'state',
+        state: 'idle',
+        agentId: null,
+        agentLabel: null,
+        harness: null,
+        muted: true,
+        error: 'stale',
+        hint: 'stale',
+      }),
+    ).toEqual({
+      state: 'idle',
+      agentId: null,
+      agentLabel: null,
+      harness: null,
+      muted: false,
+      error: null,
+      hint: null,
+    });
+
+    for (const bad of [
+      null,
+      undefined,
+      '',
+      'not-json',
+      '[]',
+      '{}',
+      JSON.stringify({ type: 'other', state: 'idle' }),
+      JSON.stringify({ type: 'state', state: 'unknown' }),
+      JSON.stringify({ type: 'state', state: 'live', agentId: null }),
+      JSON.stringify({ type: 'state', state: 'connecting', agentId: '   ' }),
+    ]) {
+      expect(parseNativeVoiceStateMessage(bad)).toBeNull();
+    }
+  });
+});
+
+describe('QitsAgentVoiceService (native Kotlin WebView bridge)', () => {
+  let port: FakeNativeVoicePort;
+  let audioSockets: FakeAudioSocket[];
+  let engines: FakeAudioEngine[];
+
+  beforeEach(() => {
+    port = new FakeNativeVoicePort();
+    audioSockets = [];
+    engines = [];
+  });
+
+  afterEach(() => {
+    resetVoiceRuntimeLoaderForTesting();
+    TestBed.resetTestingModule();
+  });
+
+  function createServiceWithBridge(
+    customPort: QitsNativeVoiceBridgePort = port,
+  ): QitsAgentVoiceService {
+    const fakeDoc = {
+      defaultView: {
+        [NATIVE_VOICE_BRIDGE_WINDOW_KEY]: customPort,
+      },
+    } as unknown as Document;
+
+    TestBed.configureTestingModule({
+      providers: [
+        { provide: DOCUMENT, useValue: fakeDoc },
+        {
+          provide: QITS_AUDIO_WEB_SOCKET,
+          useValue: (url: string) => {
+            const ws = new FakeAudioSocket(url);
+            audioSockets.push(ws);
+            return ws;
+          },
+        },
+        {
+          provide: QITS_AGENT_AUDIO_ENGINE_FACTORY,
+          useValue: () => {
+            const engine = new FakeAudioEngine();
+            engines.push(engine);
+            return engine;
+          },
+        },
+      ],
+    });
+    return TestBed.inject(QitsAgentVoiceService);
+  }
+
+  it('delegates start, mute, agent switch, and stop to native VoiceLiveService without loading browser runtime', async () => {
+    const loader = vi.fn(() => import('./voice-runtime'));
+    setVoiceRuntimeLoaderForTesting(loader);
+
+    const service = createServiceWithBridge();
+
+    expect(service.nativeBridge).toBe(true);
+    expect(service.isLoaded()).toBe(true);
+    await service.ensureLoaded();
+    expect(loader).not.toHaveBeenCalled();
+
+    // Initial sync sent on construction.
+    expect(port.parsedSent()).toEqual([{ type: 'sync' }]);
+
+    // Mute while idle is a no-op.
+    service.toggleMute();
+    service.setMuted(true);
+    expect(port.parsedSent()).toHaveLength(1);
+
+    // Start delegates to native bridge instead of opening browser mic or WebSocket.
+    await service.start({
+      workspacesOrigin: 'https://workspaces.qits.example.org',
+      agentId: 'agent-1',
+      agentLabel: 'Refiner',
+      harness: 'CLAUDE',
+      sessionOrigin: 'dock',
+    });
+
+    expect(loader).not.toHaveBeenCalled();
+    expect(engines).toHaveLength(0);
+    expect(audioSockets).toHaveLength(0);
+    expect(service.state()).toBe('connecting');
+    expect(service.active()).toBe(true);
+    expect(service.activeAgentId()).toBe('agent-1');
+    expect(service.activeAgentLabel()).toBe('Refiner');
+    expect(service.activeHarness()).toBe('CLAUDE');
+    expect(service.sessionOrigin()).toBe('dock');
+    expect(port.parsedSent()[1]).toEqual({
+      type: 'start',
+      agentId: 'agent-1',
+      agentLabel: 'Refiner',
+      harness: 'CLAUDE',
+    });
+
+    // Duplicate start on same active agent is a no-op.
+    await service.start({
+      workspacesOrigin: 'https://workspaces.qits.example.org',
+      agentId: 'agent-1',
+      agentLabel: 'Refiner',
+      harness: 'CLAUDE',
+      sessionOrigin: 'terminal',
+    });
+    expect(port.parsedSent()).toHaveLength(2);
+
+    // Native pushes live state and hint.
+    port.emit({
+      type: 'state',
+      state: 'live',
+      agentId: 'agent-1',
+      agentLabel: 'Refiner',
+      harness: 'CLAUDE',
+      muted: false,
+      error: null,
+      hint: 'Waiting for Claude audio…',
+    });
+    expect(service.state()).toBe('live');
+    expect(service.live()).toBe(true);
+    expect(service.muted()).toBe(false);
+    expect(service.hint()).toBe('Waiting for Claude audio…');
+    expect(service.sessionOrigin()).toBe('dock');
+
+    // Toggle mute & explicit setMuted forward to native and reflect pushed state.
+    service.toggleMute();
+    expect(port.parsedSent()[2]).toEqual({ type: 'toggleMute' });
+    port.emit({
+      type: 'state',
+      state: 'live',
+      agentId: 'agent-1',
+      agentLabel: 'Refiner',
+      harness: 'CLAUDE',
+      muted: true,
+      error: null,
+      hint: null,
+    });
+    expect(service.muted()).toBe(true);
+    expect(service.hint()).toBeNull();
+
+    service.setMuted(false);
+    expect(port.parsedSent()[3]).toEqual({ type: 'setMuted', muted: false });
+    port.emit({
+      type: 'state',
+      state: 'live',
+      agentId: 'agent-1',
+      agentLabel: 'Refiner',
+      harness: 'CLAUDE',
+      muted: false,
+      error: null,
+      hint: null,
+    });
+    expect(service.muted()).toBe(false);
+
+    // Switching agents delegates start for the new agent.
+    await service.start({
+      workspacesOrigin: 'https://workspaces.qits.example.org',
+      agentId: 'agent-2',
+      agentLabel: 'Ad Hoc',
+      harness: 'AGY',
+      sessionOrigin: 'terminal',
+    });
+    expect(port.parsedSent()[4]).toEqual({
+      type: 'start',
+      agentId: 'agent-2',
+      agentLabel: 'Ad Hoc',
+      harness: 'AGY',
+    });
+    expect(service.activeAgentId()).toBe('agent-2');
+    expect(service.sessionOrigin()).toBe('terminal');
+
+    // Stop delegates to native with sendStopCommand and resets signals.
+    service.stop({ sendStopCommand: true });
+    expect(port.parsedSent()[5]).toEqual({ type: 'stop', sendStopCommand: true });
+    expect(service.state()).toBe('idle');
+    expect(service.active()).toBe(false);
+    expect(service.activeAgentId()).toBeNull();
+    expect(service.lastAgentId()).toBeNull();
+  });
+
+  it('syncs native-initiated calls, errors, ignores malformed payloads, and detaches cleanly on destroy without stopping native service', () => {
+    const service = createServiceWithBridge();
+
+    // Native already running a call started from the Agents tab.
+    port.emit({
+      type: 'state',
+      state: 'live',
+      agentId: 'native-agent',
+      agentLabel: 'Native Worker',
+      harness: 'AGY',
+      muted: false,
+      error: null,
+      hint: null,
+    });
+    expect(service.live()).toBe(true);
+    expect(service.activeAgentId()).toBe('native-agent');
+    expect(service.activeAgentLabel()).toBe('Native Worker');
+    expect(service.activeHarness()).toBe('AGY');
+    expect(service.sessionOrigin()).toBeNull();
+
+    // Malformed payloads are ignored safely without disturbing live state.
+    port.emit('not-json');
+    port.emit({ type: 'unknown', state: 'idle' });
+    port.emit({ type: 'state', state: 'live', agentId: null });
+    expect(service.live()).toBe(true);
+    expect(service.activeAgentId()).toBe('native-agent');
+
+    // Native error propagates and preserves lastAgentId.
+    port.emit({
+      type: 'state',
+      state: 'error',
+      agentId: 'native-agent',
+      agentLabel: 'Native Worker',
+      harness: 'AGY',
+      muted: false,
+      error: 'Microphone permission is required.',
+      hint: null,
+    });
+    expect(service.state()).toBe('error');
+    expect(service.active()).toBe(false);
+    expect(service.error()).toBe('Microphone permission is required.');
+    expect(service.lastAgentId()).toBe('native-agent');
+
+    // Native resumes live before Angular destroys the service.
+    port.emit({
+      type: 'state',
+      state: 'live',
+      agentId: 'native-agent',
+      agentLabel: 'Native Worker',
+      harness: 'AGY',
+      muted: false,
+      error: null,
+      hint: null,
+    });
+    expect(port.listeners.size).toBe(1);
+    const sentCountBeforeDestroy = port.sent.length;
+
+    // Destroy unsubscribes listener without posting stop to kill the foreground service.
+    TestBed.resetTestingModule();
+    expect(port.listeners.size).toBe(0);
+    expect(port.sent.length).toBe(sentCountBeforeDestroy);
+  });
+
+  it('supports onmessage-only bridge ports and surfaces an error if postMessage throws', async () => {
+    const sent: string[] = [];
+    let throwOnPost = false;
+    const onMessagePort: QitsNativeVoiceBridgePort = {
+      postMessage(message: string) {
+        if (throwOnPost) throw new Error('gone');
+        sent.push(message);
+      },
+      onmessage: null,
+    };
+
+    const service = createServiceWithBridge(onMessagePort);
+    expect(sent).toEqual([JSON.stringify({ type: 'sync' })]);
+
+    onMessagePort.onmessage?.({
+      data: JSON.stringify({
+        type: 'state',
+        state: 'live',
+        agentId: 'om-1',
+        agentLabel: 'OnMessage Agent',
+        harness: 'AGY',
+        muted: false,
+        error: null,
+        hint: null,
+      }),
+    });
+    expect(service.live()).toBe(true);
+    expect(service.activeAgentId()).toBe('om-1');
+
+    throwOnPost = true;
+    await service.start({
+      workspacesOrigin: 'https://workspaces.qits.example.org',
+      agentId: 'om-2',
+      agentLabel: 'Broken',
+      harness: 'AGY',
+      sessionOrigin: 'dock',
+    });
+    expect(service.state()).toBe('error');
+    expect(service.error()).toBe('Could not reach native Voice Live service.');
+    expect(service.lastAgentId()).toBe('om-2');
+
+    TestBed.resetTestingModule();
+    expect(onMessagePort.onmessage).toBeNull();
+  });
+
+  it('does not touch window bridge on SSR and keeps regular browser mode when bridge is absent', () => {
+    const fakeDoc = {
+      defaultView: {
+        [NATIVE_VOICE_BRIDGE_WINDOW_KEY]: port,
+      },
+    } as unknown as Document;
+
+    TestBed.configureTestingModule({
+      providers: [
+        { provide: PLATFORM_ID, useValue: 'server' },
+        { provide: DOCUMENT, useValue: fakeDoc },
+      ],
+    });
+    const ssrService = TestBed.inject(QitsAgentVoiceService);
+    expect(ssrService.nativeBridge).toBe(false);
+    expect(ssrService.isLoaded()).toBe(false);
+    expect(port.sent).toHaveLength(0);
+    expect(port.listeners.size).toBe(0);
   });
 });
