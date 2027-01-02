@@ -16,6 +16,7 @@ import { QitsAgentVoiceService } from './agent-voice.service';
 import {
   isNodeAwayDetail,
   partitionDockAgents,
+  type QitsDeliveryDeskStatus,
   type QitsDockAgentsPartition,
   type QitsListedVoiceAgent,
   type QitsRefinerStatus,
@@ -31,8 +32,8 @@ const DESKTOP_SUBMENU_MIN_WIDTH_PX = 640;
 type AdhocCreatePhase = 'idle' | 'creating' | 'starting';
 
 /**
- * Lazy-loaded Agents Voice Live popover (qits-6144, qits-6151). Loaded via dynamic `import()` by
- * `<qits-capture-button>` on first click of the Agents icon, in parallel with
+ * Lazy-loaded Agents Voice Live popover (qits-6144, qits-6151, qits-6181). Loaded via dynamic
+ * `import()` by `<qits-capture-button>` on first click of the Agents icon, in parallel with
  * `QitsAgentVoiceService.ensureLoaded()`, so the popover UI, agent-list partitioning, and
  * start/create flows never land in the host app's initial bundle.
  */
@@ -223,6 +224,60 @@ type AdhocCreatePhase = 'idle' | 'creating' | 'starting';
                 </button>
               </li>
             }
+            @let deliveryDesk = partition().deliveryDesk;
+            @let deliveryDeskStatus = deliveryDeskEffectiveStatus();
+            <li>
+              <button
+                type="button"
+                class="qits-agent-item qits-agent-item-delivery-desk"
+                [class.qits-agent-item-active]="
+                  deliveryDeskStatus === 'running' &&
+                  deliveryDesk.agentId !== null &&
+                  voice.activeAgentId() === deliveryDesk.agentId
+                "
+                [disabled]="deliveryDeskStatus === 'starting'"
+                [attr.aria-busy]="deliveryDeskStatus === 'starting' ? 'true' : null"
+                [attr.aria-current]="
+                  deliveryDeskStatus === 'running' &&
+                  deliveryDesk.agentId !== null &&
+                  voice.activeAgentId() === deliveryDesk.agentId
+                    ? 'true'
+                    : null
+                "
+                [attr.aria-label]="deliveryDeskAriaLabel()"
+                (click)="onDeliveryDeskClick()"
+              >
+                <span class="qits-agent-item-leading">
+                  <span
+                    class="qits-status-bubble"
+                    [class.qits-status-bubble-green]="deliveryDeskStatus === 'running'"
+                    [class.qits-status-bubble-red]="deliveryDeskStatus === 'stopped'"
+                    [class.qits-status-bubble-starting]="deliveryDeskStatus === 'starting'"
+                    [attr.data-status]="
+                      deliveryDeskStatus === 'running'
+                        ? 'green'
+                        : deliveryDeskStatus === 'starting'
+                          ? 'starting'
+                          : 'red'
+                    "
+                    aria-hidden="true"
+                  ></span>
+                  <span class="qits-agent-item-main">
+                    <span class="qits-agent-title">{{ deliveryDesk.title }}</span>
+                    @if (deliveryDesk.detail) {
+                      <span class="qits-agent-detail">{{ deliveryDesk.detail }}</span>
+                    }
+                  </span>
+                </span>
+                <span
+                  class="qits-agent-action"
+                  [class.qits-agent-action-start]="deliveryDeskStatus === 'stopped'"
+                  [class.qits-agent-action-starting]="deliveryDeskStatus === 'starting'"
+                >
+                  {{ deliveryDeskActionLabel() }}
+                </span>
+              </button>
+            </li>
             @let refiner = partition().refiner;
             @let refinerStatus = refinerEffectiveStatus();
             <li>
@@ -833,6 +888,7 @@ export class QitsAgentsVoicePopover implements OnInit {
   protected readonly actionError = signal<string | null>(null);
   protected readonly rawAgents = signal<readonly QitsListedVoiceAgent[]>([]);
   protected readonly adhocCreatePhase = signal<AdhocCreatePhase>('idle');
+  protected readonly deliveryDeskStarting = signal(false);
   protected readonly refinerStarting = signal(false);
   protected readonly allAgentsOpen = signal(false);
 
@@ -848,6 +904,17 @@ export class QitsAgentsVoicePopover implements OnInit {
     return this.partition().adhocAgents.filter(
       (agent) => !(startingNew && agent.agentId === pendingId && agent.status === 'offline'),
     );
+  });
+
+  protected readonly deliveryDeskEffectiveStatus = computed<QitsDeliveryDeskStatus>(() => {
+    const current = this.partition().deliveryDesk.status;
+    if (current === 'running') {
+      return 'running';
+    }
+    if (this.deliveryDeskStarting() || current === 'starting') {
+      return 'starting';
+    }
+    return 'stopped';
   });
 
   protected readonly refinerEffectiveStatus = computed<QitsRefinerStatus>(() => {
@@ -891,6 +958,31 @@ export class QitsAgentsVoicePopover implements OnInit {
         return 'Ad Hoc agent — starting';
       default:
         return 'Start new Ad Hoc agent';
+    }
+  });
+
+  protected readonly deliveryDeskActionLabel = computed(() => {
+    const deliveryDesk = this.partition().deliveryDesk;
+    switch (this.deliveryDeskEffectiveStatus()) {
+      case 'running':
+        return deliveryDesk.agentId !== null && this.voice.activeAgentId() === deliveryDesk.agentId
+          ? this.voiceStatusLabel()
+          : 'Voice';
+      case 'starting':
+        return 'Starting…';
+      default:
+        return 'Start';
+    }
+  });
+
+  protected readonly deliveryDeskAriaLabel = computed(() => {
+    switch (this.deliveryDeskEffectiveStatus()) {
+      case 'running':
+        return 'Delivery Desk — running';
+      case 'starting':
+        return 'Delivery Desk — starting';
+      default:
+        return 'Start Delivery Desk';
     }
   });
 
@@ -938,6 +1030,8 @@ export class QitsAgentsVoicePopover implements OnInit {
   private submenuOpenedByClick = false;
   private lastTouchTimestamp = 0;
   private adhocStartRequestedAt = 0;
+  private deliveryDeskStartRequestedAt = 0;
+  private deliveryDeskSawStarting = false;
   private refinerStartRequestedAt = 0;
   private refinerSawStarting = false;
   private destroyed = false;
@@ -1066,6 +1160,67 @@ export class QitsAgentsVoicePopover implements OnInit {
       }
       this.adhocCreatePhase.set('idle');
       this.actionError.set(formatError(err, 'Could not create Ad Hoc agent.'));
+    }
+  }
+
+  protected onDeliveryDeskClick(): void {
+    const status = this.deliveryDeskEffectiveStatus();
+    if (status === 'starting') {
+      return;
+    }
+    if (status === 'running') {
+      const voiceAgent = this.partition().deliveryDesk.voiceAgent;
+      if (voiceAgent) {
+        this.startVoiceForAgent(voiceAgent);
+      }
+      return;
+    }
+    void this.startDeliveryDesk();
+  }
+
+  protected async startDeliveryDesk(): Promise<void> {
+    if (this.deliveryDeskStarting()) {
+      return;
+    }
+    const projectsOrigin = this.projectsOrigin();
+    if (!projectsOrigin || !this.bearerFetch) {
+      this.actionError.set('Cannot start Delivery Desk: projects origin is unavailable.');
+      return;
+    }
+
+    this.actionError.set(null);
+    this.deliveryDeskStarting.set(true);
+    this.deliveryDeskSawStarting = false;
+    this.deliveryDeskStartRequestedAt = Date.now();
+
+    try {
+      const response = await this.bearerFetch.fetch(
+        `${projectsOrigin}/projects/api/projects/qits/agents/desk/start`,
+        {
+          method: 'POST',
+          credentials: 'omit',
+          headers: { accept: 'application/json' },
+        },
+      );
+      if (this.destroyed) {
+        return;
+      }
+      if (!response.ok) {
+        const message = await readResponseError(response, 'Could not start Delivery Desk');
+        if (this.destroyed) {
+          return;
+        }
+        this.deliveryDeskStarting.set(false);
+        this.actionError.set(message);
+        return;
+      }
+      void this.loadVoiceAgents({ background: true });
+    } catch (err) {
+      if (this.destroyed) {
+        return;
+      }
+      this.deliveryDeskStarting.set(false);
+      this.actionError.set(formatError(err, 'Could not start Delivery Desk.'));
     }
   }
 
@@ -1307,6 +1462,37 @@ export class QitsAgentsVoicePopover implements OnInit {
       }
     }
 
+    if (this.deliveryDeskStarting()) {
+      const deliveryDesk = partition.deliveryDesk;
+      if (deliveryDesk.status === 'running') {
+        this.deliveryDeskStarting.set(false);
+        this.deliveryDeskSawStarting = false;
+      } else if (deliveryDesk.status === 'starting') {
+        this.deliveryDeskSawStarting = true;
+      } else {
+        const refusal = deliveryDesk.raw?.startRefusal?.trim();
+        const stoppedAfterStart =
+          this.deliveryDeskSawStarting &&
+          deliveryDesk.raw !== null &&
+          (deliveryDesk.raw.runState === 'STOPPED' ||
+            deliveryDesk.raw.runState === 'FAILED' ||
+            isNodeAwayDetail(deliveryDesk.raw.phaseDetail));
+        if (refusal || stoppedAfterStart) {
+          this.deliveryDeskStarting.set(false);
+          this.deliveryDeskSawStarting = false;
+          this.actionError.set(
+            refusal ||
+              deliveryDesk.raw?.phaseDetail?.trim() ||
+              'Delivery Desk stopped before becoming ready.',
+          );
+        } else if (Date.now() - this.deliveryDeskStartRequestedAt > POLL_TIMEOUT_MS) {
+          this.deliveryDeskStarting.set(false);
+          this.deliveryDeskSawStarting = false;
+          this.actionError.set('Timed out waiting for Delivery Desk to start.');
+        }
+      }
+    }
+
     if (this.refinerStarting()) {
       const refiner = partition.refiner;
       if (refiner.status === 'running') {
@@ -1340,6 +1526,8 @@ export class QitsAgentsVoicePopover implements OnInit {
   private needsPolling(): boolean {
     return (
       this.adhocCreatePhase() === 'starting' ||
+      this.deliveryDeskStarting() ||
+      this.partition().deliveryDesk.status === 'starting' ||
       this.refinerStarting() ||
       this.partition().refiner.status === 'starting'
     );
