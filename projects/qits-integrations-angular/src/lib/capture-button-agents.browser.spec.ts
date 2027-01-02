@@ -486,4 +486,134 @@ describe('QitsCaptureButton Agents dock in Chromium (qits-6140, qits-6151)', () 
     dockRef!.changeDetectorRef.detectChanges();
     expect(TestBed.inject(QitsAgentVoiceService).activeAgentId()).toBe('refiner-desk');
   });
+
+  it('renders yellow Unsupported glass bubbles for running non-voice agents vs gray Offline and green Voice in Chromium (qits-6195)', async () => {
+    fetchHandler = async () =>
+      jsonResponse({
+        agents: [
+          {
+            agentId: 'adhoc-codex-running',
+            workspaceRowId: 51,
+            runState: 'RUNNING',
+            kind: 'ADHOC',
+            adhoc: true,
+            harness: 'CODEX',
+            phase: 'STARTING',
+            host: 'ws-proof',
+            projectSlug: 'qits',
+            displayName: 'Codex Workspace',
+          },
+          {
+            agentId: 'adhoc-agy-running',
+            workspaceRowId: 52,
+            runState: 'RUNNING',
+            kind: 'ADHOC',
+            adhoc: true,
+            harness: 'AGY',
+            phase: 'STARTING',
+            host: 'ws-proof',
+            projectSlug: 'qits',
+            displayName: 'Agy Workspace',
+          },
+          {
+            agentId: 'adhoc-stopped',
+            workspaceRowId: 53,
+            runState: 'STOPPED',
+            kind: 'ADHOC',
+            adhoc: true,
+            harness: 'CODEX',
+            displayName: 'Stopped Workspace',
+          },
+          {
+            agentId: 'adhoc-away',
+            workspaceRowId: 54,
+            runState: 'RUNNING',
+            kind: 'ADHOC',
+            adhoc: true,
+            harness: 'AGY',
+            phase: 'PROVISIONING',
+            phaseDetail: 'node away: workstation',
+            displayName: 'Away Workspace',
+          },
+          {
+            agentId: 'refiner-codex',
+            workspaceRowId: 55,
+            runState: 'RUNNING',
+            kind: 'PROJECT',
+            name: 'refiner',
+            surface: 'project.refiner',
+            harness: 'CODEX',
+            phase: 'READY',
+            projectSlug: 'qits',
+            activity: 'IDLE',
+          },
+        ],
+      });
+
+    const dockEl = mountDock();
+    dockEl.querySelector<HTMLButtonElement>('button.qits-agents-button')!.click();
+    await vi.waitFor(() => {
+      dockRef!.changeDetectorRef.detectChanges();
+      expect(dockEl.querySelector('button.qits-agent-item-refiner')).not.toBeNull();
+    });
+
+    // Running AGY Ad Hoc (even with phase === 'STARTING') renders green glass bubble + Voice, never Starting.
+    const availableAdhoc = dockEl.querySelector<HTMLButtonElement>(
+      'button.qits-agent-item-adhoc:not(.qits-agent-item-unsupported):not(.qits-agent-item-offline)',
+    )!;
+    expect(availableAdhoc).not.toBeNull();
+    expect(availableAdhoc.disabled).toBe(false);
+    expect(
+      availableAdhoc.querySelector('.qits-status-bubble-green[data-status="green"]'),
+    ).not.toBeNull();
+    expect(availableAdhoc.textContent).toContain('Agy Workspace');
+    expect(availableAdhoc.textContent).toContain('Voice');
+    expect(availableAdhoc.textContent).not.toContain('Starting');
+
+    // Running CODEX Ad Hoc renders static yellow glass bubble + Unsupported, disabled, never Offline/Starting.
+    const unsupportedAdhoc = dockEl.querySelector<HTMLButtonElement>(
+      'button.qits-agent-item-adhoc.qits-agent-item-unsupported',
+    )!;
+    expect(unsupportedAdhoc).not.toBeNull();
+    expect(unsupportedAdhoc.disabled).toBe(true);
+    const yellowBubble = unsupportedAdhoc.querySelector<HTMLElement>(
+      '.qits-status-bubble-yellow[data-status="yellow"]',
+    )!;
+    expect(yellowBubble).not.toBeNull();
+    expect(getComputedStyle(yellowBubble).animationName).toBe('none');
+    expect(getComputedStyle(yellowBubble).backgroundImage).toContain('radial-gradient');
+    expect(unsupportedAdhoc.textContent).toContain('Codex Workspace');
+    expect(unsupportedAdhoc.textContent).toContain('Unsupported');
+    expect(unsupportedAdhoc.textContent).not.toContain('Offline');
+    expect(unsupportedAdhoc.textContent).not.toContain('Starting');
+
+    // Stopped & node-away Ad Hoc agents keep gray glass bubble + Offline.
+    const offlineBtns = dockEl.querySelectorAll<HTMLButtonElement>(
+      'button.qits-agent-item-adhoc.qits-agent-item-offline',
+    );
+    expect(offlineBtns).toHaveLength(2);
+    for (const btn of offlineBtns) {
+      expect(btn.disabled).toBe(true);
+      expect(btn.querySelector('.qits-status-bubble-gray[data-status="gray"]')).not.toBeNull();
+      expect(btn.textContent).toContain('Offline');
+    }
+
+    // Running CODEX Refiner renders yellow glass bubble + Unsupported, disabled, never Starting/Start.
+    const refinerBtn = dockEl.querySelector<HTMLButtonElement>('button.qits-agent-item-refiner')!;
+    expect(refinerBtn.disabled).toBe(true);
+    expect(
+      refinerBtn.querySelector('.qits-status-bubble-yellow[data-status="yellow"]'),
+    ).not.toBeNull();
+    expect(refinerBtn.textContent).toContain('Unsupported');
+    expect(refinerBtn.textContent).not.toContain('Starting');
+    expect(refinerBtn.textContent).not.toContain('Start');
+
+    // Clicking the green running AGY Ad Hoc still starts Voice Live cleanly.
+    availableAdhoc.click();
+    expect(engines[0].unlocked).toBe(true);
+    await vi.waitFor(() => expect(audioSockets).toHaveLength(1));
+    audioSockets[0].open();
+    dockRef!.changeDetectorRef.detectChanges();
+    expect(TestBed.inject(QitsAgentVoiceService).activeAgentId()).toBe('adhoc-agy-running');
+  });
 });

@@ -165,6 +165,28 @@ type AdhocCreatePhase = 'idle' | 'creating' | 'starting';
                       }
                     </span>
                   </button>
+                } @else if (adhoc.status === 'unsupported') {
+                  <button
+                    type="button"
+                    class="qits-agent-item qits-agent-item-adhoc qits-agent-item-unsupported"
+                    disabled
+                    [attr.aria-label]="adhoc.title + ' — unsupported'"
+                  >
+                    <span class="qits-agent-item-leading">
+                      <span
+                        class="qits-status-bubble qits-status-bubble-yellow"
+                        data-status="yellow"
+                        aria-hidden="true"
+                      ></span>
+                      <span class="qits-agent-item-main">
+                        <span class="qits-agent-title">{{ adhoc.title }}</span>
+                        @if (adhoc.detail) {
+                          <span class="qits-agent-detail">{{ adhoc.detail }}</span>
+                        }
+                      </span>
+                    </span>
+                    <span class="qits-agent-action qits-agent-action-unsupported">Unsupported</span>
+                  </button>
                 } @else {
                   <button
                     type="button"
@@ -229,12 +251,13 @@ type AdhocCreatePhase = 'idle' | 'creating' | 'starting';
               <button
                 type="button"
                 class="qits-agent-item qits-agent-item-refiner"
+                [class.qits-agent-item-unsupported]="refinerStatus === 'unsupported'"
                 [class.qits-agent-item-active]="
                   refinerStatus === 'running' &&
                   refiner.agentId !== null &&
                   voice.activeAgentId() === refiner.agentId
                 "
-                [disabled]="refinerStatus === 'starting'"
+                [disabled]="refinerStatus === 'starting' || refinerStatus === 'unsupported'"
                 [attr.aria-busy]="refinerStatus === 'starting' ? 'true' : null"
                 [attr.aria-current]="
                   refinerStatus === 'running' &&
@@ -250,14 +273,17 @@ type AdhocCreatePhase = 'idle' | 'creating' | 'starting';
                   <span
                     class="qits-status-bubble"
                     [class.qits-status-bubble-green]="refinerStatus === 'running'"
+                    [class.qits-status-bubble-yellow]="refinerStatus === 'unsupported'"
                     [class.qits-status-bubble-red]="refinerStatus === 'stopped'"
                     [class.qits-status-bubble-starting]="refinerStatus === 'starting'"
                     [attr.data-status]="
                       refinerStatus === 'running'
                         ? 'green'
-                        : refinerStatus === 'starting'
-                          ? 'starting'
-                          : 'red'
+                        : refinerStatus === 'unsupported'
+                          ? 'yellow'
+                          : refinerStatus === 'starting'
+                            ? 'starting'
+                            : 'red'
                     "
                     aria-hidden="true"
                   ></span>
@@ -270,6 +296,7 @@ type AdhocCreatePhase = 'idle' | 'creating' | 'starting';
                 </span>
                 <span
                   class="qits-agent-action"
+                  [class.qits-agent-action-unsupported]="refinerStatus === 'unsupported'"
                   [class.qits-agent-action-start]="refinerStatus === 'stopped'"
                   [class.qits-agent-action-starting]="refinerStatus === 'starting'"
                 >
@@ -589,6 +616,9 @@ type AdhocCreatePhase = 'idle' | 'creating' | 'starting';
     .qits-agent-item:disabled {
       cursor: default;
     }
+    .qits-agent-item-unsupported {
+      opacity: 0.85;
+    }
     .qits-agent-item-offline {
       opacity: 0.7;
     }
@@ -626,6 +656,9 @@ type AdhocCreatePhase = 'idle' | 'creating' | 'starting';
       font-weight: 600;
       color: #bfdbfe;
       flex-shrink: 0;
+    }
+    .qits-agent-action-unsupported {
+      color: #fde047;
     }
     .qits-agent-action-offline {
       color: #9ca3af;
@@ -673,6 +706,18 @@ type AdhocCreatePhase = 'idle' | 'creating' | 'starting';
       box-shadow:
         0 0 8px rgba(34, 197, 94, 0.65),
         inset 0 -2px 3px rgba(5, 46, 22, 0.45);
+    }
+    .qits-status-bubble-yellow {
+      background: radial-gradient(
+        circle at 35% 30%,
+        rgba(254, 249, 195, 0.96),
+        rgba(234, 179, 8, 0.88) 55%,
+        rgba(161, 98, 7, 0.92)
+      );
+      border-color: rgba(254, 240, 138, 0.72);
+      box-shadow:
+        0 0 8px rgba(234, 179, 8, 0.6),
+        inset 0 -2px 3px rgba(66, 32, 6, 0.45);
     }
     .qits-status-bubble-red {
       background: radial-gradient(
@@ -852,8 +897,8 @@ export class QitsAgentsVoicePopover implements OnInit {
 
   protected readonly refinerEffectiveStatus = computed<QitsRefinerStatus>(() => {
     const current = this.partition().refiner.status;
-    if (current === 'running') {
-      return 'running';
+    if (current === 'running' || current === 'unsupported') {
+      return current;
     }
     if (this.refinerStarting() || current === 'starting') {
       return 'starting';
@@ -901,6 +946,8 @@ export class QitsAgentsVoicePopover implements OnInit {
         return refiner.agentId !== null && this.voice.activeAgentId() === refiner.agentId
           ? this.voiceStatusLabel()
           : 'Voice';
+      case 'unsupported':
+        return 'Unsupported';
       case 'starting':
         return 'Starting…';
       default:
@@ -912,6 +959,8 @@ export class QitsAgentsVoicePopover implements OnInit {
     switch (this.refinerEffectiveStatus()) {
       case 'running':
         return 'Refiner — running';
+      case 'unsupported':
+        return 'Refiner — unsupported';
       case 'starting':
         return 'Refiner — starting';
       default:
@@ -1073,7 +1122,7 @@ export class QitsAgentsVoicePopover implements OnInit {
 
   protected onRefinerClick(): void {
     const status = this.refinerEffectiveStatus();
-    if (status === 'starting') {
+    if (status === 'starting' || status === 'unsupported') {
       return;
     }
     if (status === 'running') {
@@ -1271,7 +1320,7 @@ export class QitsAgentsVoicePopover implements OnInit {
       const pendingId = this.pendingAdhocAgentId();
       if (pendingId) {
         const matchedDock = partition.adhocAgents.find((a) => a.agentId === pendingId);
-        if (matchedDock?.status === 'available') {
+        if (matchedDock?.status === 'available' || matchedDock?.status === 'unsupported') {
           this.adhocCreatePhase.set('idle');
           this.pendingAdhocAgentId.set(null);
         } else {
@@ -1311,7 +1360,7 @@ export class QitsAgentsVoicePopover implements OnInit {
 
     if (this.refinerStarting()) {
       const refiner = partition.refiner;
-      if (refiner.status === 'running') {
+      if (refiner.status === 'running' || refiner.status === 'unsupported') {
         this.refinerStarting.set(false);
         this.refinerSawStarting = false;
       } else if (refiner.status === 'starting') {
