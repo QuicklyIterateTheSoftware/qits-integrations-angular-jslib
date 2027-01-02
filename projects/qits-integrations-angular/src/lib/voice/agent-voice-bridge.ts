@@ -47,12 +47,62 @@ export const MIC_CLASSIFICATION_DELAY_MS = 150;
 /** Wait after entering `live` before hinting that the voice slash command may not have reached the prompt. */
 export const NO_OPEN_HINT_DELAY_MS = 5_000;
 
+/**
+ * Bounded reconnect backoff schedule for unexpected Voice Live audio WebSocket drops (qits-6189):
+ * immediate (`0 ms`), then `500 ms -> 1 s -> 2 s -> 4 s -> 4 s` (`11.5 s` cumulative backoff).
+ */
+export const VOICE_RECONNECT_BACKOFF_MS: readonly number[] = [0, 500, 1_000, 2_000, 4_000, 4_000];
+
 export const SUPERSEDED_ERROR = 'Voice audio was taken over by another session.';
+export const AGENT_REMOVED_ERROR = 'Voice audio ended because the agent is no longer available.';
 export const MIC_DISCONNECTED_ERROR = 'Microphone disconnected unexpectedly.';
 export const NO_OPEN_HINT =
   'Waiting for Antigravity audio… If a menu or compose box is open, close it or run /voice live.';
 export const CLAUDE_NO_OPEN_HINT =
   'Waiting for Claude audio… If a menu or compose box is open, close it or run /voice call.';
+
+/** Close classification for `/workspaces/agent/{agentId}/audio` WebSocket disconnects (qits-6189). */
+export type AudioCloseClassification =
+  'superseded' | 'agent-removed' | 'clean' | 'permanent-error' | 'retryable';
+
+/**
+ * Non-retryable WebSocket close codes representing permanent auth/missing-agent/policy failures
+ * (`401`/`403`/`404`, RFC 6455 `1008` policy violation, and `40xx`/`44xx` application mappings).
+ */
+const PERMANENT_CLOSE_CODES: ReadonlySet<number> = new Set([
+  401, 403, 404, 1008, 4001, 4003, 4004, 4401, 4403, 4404,
+]);
+
+/**
+ * Classifies a WebSocket `CloseEvent` from `/workspaces/agent/{agentId}/audio` against the server
+ * and daemon close semantics (`qits-workspace-godaemon` `audio_bridge.go` & `qits-workspaces-goservice`):
+ * - `1000 "superseded"` -> non-retryable (`'superseded'`)
+ * - `1001 "agent removed"` -> non-retryable (`'agent-removed'`)
+ * - `401`/`403`/`404`/`1008`/`4001`/`4003`/`4004`/`4401`/`4403`/`4404` -> non-retryable (`'permanent-error'`)
+ * - `1000` without error -> non-retryable (`'clean'`)
+ * - Everything else (`1006`, `1001` rolling-deploy/proxy/ping closes, `1011`..`1014`, etc.) -> `'retryable'`
+ */
+export function classifyAudioSocketClose(
+  event: Pick<CloseEvent, 'code' | 'reason'>,
+  hadError: boolean,
+): AudioCloseClassification {
+  const code = event.code;
+  const reason = (event.reason ?? '').trim();
+
+  if (code === 1000 && reason === 'superseded') {
+    return 'superseded';
+  }
+  if (code === 1001 && reason === 'agent removed') {
+    return 'agent-removed';
+  }
+  if (PERMANENT_CLOSE_CODES.has(code)) {
+    return 'permanent-error';
+  }
+  if (code === 1000 && !hadError) {
+    return 'clean';
+  }
+  return 'retryable';
+}
 
 export function voiceLiveCommands(harness: VoiceLiveHarness = 'AGY'): VoiceLiveCommands {
   if (harness === 'CLAUDE') {
@@ -127,6 +177,7 @@ export class AgentVoiceBridge {
     () =>
       this._state() === 'requesting-mic' ||
       this._state() === 'connecting' ||
+      this._state() === 'reconnecting' ||
       this._state() === 'live',
   );
   readonly live = computed(() => this._state() === 'live');
@@ -134,10 +185,14 @@ export class AgentVoiceBridge {
   private sessionGen = 0;
   private engine: AgentAudioEngine | null = null;
   private ws: AudioWebSocketLike | null = null;
+  private audioUrl: string | null = null;
   private sendTerminalInput: ((data: string) => void) | null = null;
   private activeCommands: VoiceLiveCommands = voiceLiveCommands('AGY');
   private readonly streams = new Map<number, StreamEntry>();
   private noOpenTimer: ReturnType<typeof setTimeout> | null = null;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private reconnectAttempt = 0;
+  private hasBeenLive = false;
   private sawOpen = false;
   private sawSocketError = false;
   private messageQueue: Promise<void> = Promise.resolve();
@@ -161,10 +216,14 @@ export class AgentVoiceBridge {
     this._error.set(null);
     this._hint.set(null);
     this._muted.set(false);
+    this.hasBeenLive = false;
     this.sawOpen = false;
     this.sawSocketError = false;
+    this.reconnectAttempt = 0;
+    this.clearReconnectTimer();
     this.sendTerminalInput = options.sendTerminalInput;
     this.activeCommands = commands;
+    this.audioUrl = agentAudioSocketUrl(options.workspacesOrigin, options.agentId);
 
     const engine = this.createAudioEngine();
     this.engine = engine;
@@ -203,100 +262,7 @@ export class AgentVoiceBridge {
     }
 
     this._state.set('connecting');
-    const url = agentAudioSocketUrl(options.workspacesOrigin, options.agentId);
-    let socket: AudioWebSocketLike;
-    try {
-      socket = this.openAudioSocket(url);
-      socket.binaryType = 'arraybuffer';
-    } catch (error) {
-      const message = errorMessage(error, 'Could not open voice audio connection.');
-      recordVoiceError({ stage: 'ws-open', errorKind: 'ws-failed', message, error });
-      this.cleanupResources(true);
-      this.fail(gen, message);
-      return;
-    }
-
-    this.ws = socket;
-    socket.onopen = () => {
-      if (gen !== this.sessionGen) {
-        try {
-          socket.close(1000, 'stale');
-        } catch {
-          // Ignore stale close error.
-        }
-        return;
-      }
-      this._state.set('live');
-      invokeBestEffort(this.sendTerminalInput, commands.start);
-      this.noOpenTimer = setTimeout(() => {
-        this.noOpenTimer = null;
-        if (gen === this.sessionGen && this._state() === 'live' && !this.sawOpen) {
-          this._hint.set(commands.noOpenHint);
-        }
-      }, NO_OPEN_HINT_DELAY_MS);
-    };
-
-    socket.onmessage = (event) => {
-      if (gen !== this.sessionGen) return;
-      const data = event.data;
-      if (data instanceof ArrayBuffer) {
-        this.handleBinaryFrame(gen, new Uint8Array(data));
-      } else if (data instanceof Uint8Array) {
-        this.handleBinaryFrame(gen, data);
-      } else if (typeof Blob !== 'undefined' && data instanceof Blob) {
-        this.messageQueue = this.messageQueue.then(async () => {
-          if (gen !== this.sessionGen) return;
-          const buf = await data.arrayBuffer();
-          if (gen !== this.sessionGen) return;
-          this.handleBinaryFrame(gen, new Uint8Array(buf));
-        });
-      }
-    };
-
-    socket.onerror = () => {
-      if (gen !== this.sessionGen) return;
-      this.sawSocketError = true;
-    };
-
-    socket.onclose = (event) => {
-      if (gen !== this.sessionGen) return;
-      const previousState = this._state();
-      const hadError = this.sawSocketError;
-      this.sessionGen++;
-      this.cleanupResources(true);
-
-      if (event.code === 1000 && event.reason === 'superseded') {
-        this._error.set(SUPERSEDED_ERROR);
-        this._state.set('error');
-        return;
-      }
-      if (previousState === 'connecting') {
-        const message = 'Could not connect voice audio for this agent.';
-        recordVoiceError({
-          stage: 'ws-connect',
-          errorKind: 'ws-failed',
-          wsCloseCode: event.code,
-          message,
-        });
-        this._error.set(message);
-        this._state.set('error');
-        return;
-      }
-      if (event.code === 1000 && !hadError) {
-        this._error.set(null);
-        this._state.set('idle');
-        return;
-      }
-      const message = 'Voice audio connection closed unexpectedly.';
-      recordVoiceError({
-        stage: 'ws-close',
-        errorKind: 'ws-failed',
-        wsCloseCode: event.code,
-        message,
-      });
-      this._error.set(message);
-      this._state.set('error');
-    };
+    this.openSocket(gen, false);
   }
 
   /**
@@ -313,14 +279,13 @@ export class AgentVoiceBridge {
 
   /**
    * Stops Voice Live, releasing microphone tracks, speaker playback, AudioContext, and closing
-   * the audio bridge WebSocket. When `sendStopCommand` is true and the bridge is live, emits
-   * the harness voice stop command (`/voice stop\r` for `AGY`, `/voice hangup\r` for `CLAUDE`)
-   * before closing.
+   * the audio bridge WebSocket. When `sendStopCommand` is true and the bridge has reached `live`
+   * (including while `reconnecting`), emits the harness voice stop command (`/voice stop\r` for
+   * `AGY`, `/voice hangup\r` for `CLAUDE`) before closing.
    */
   stop(options?: VoiceBridgeStopOptions): void {
     const send = options?.sendTerminalInput ?? this.sendTerminalInput;
-    const shouldSendStop =
-      Boolean(options?.sendStopCommand) && this._state() === 'live' && send !== null;
+    const shouldSendStop = Boolean(options?.sendStopCommand) && this.hasBeenLive && send !== null;
     const stopCommand = this.activeCommands.stop;
 
     this.sessionGen++;
@@ -333,10 +298,217 @@ export class AgentVoiceBridge {
     this._state.set('idle');
   }
 
+  private openSocket(gen: number, isReconnect: boolean): void {
+    if (gen !== this.sessionGen || !this.audioUrl) return;
+    this.sawSocketError = false;
+    this.detachSocket(false);
+
+    let socket: AudioWebSocketLike;
+    try {
+      socket = this.openAudioSocket(this.audioUrl);
+      socket.binaryType = 'arraybuffer';
+    } catch (error) {
+      if (isReconnect) {
+        this.scheduleReconnectOrFail(gen, {
+          stage: this.hasBeenLive ? 'ws-close' : 'ws-connect',
+          message: this.hasBeenLive
+            ? 'Voice audio connection closed unexpectedly.'
+            : 'Could not connect voice audio for this agent.',
+          error,
+        });
+        return;
+      }
+      const message = errorMessage(error, 'Could not open voice audio connection.');
+      recordVoiceError({ stage: 'ws-open', errorKind: 'ws-failed', message, error });
+      this.cleanupResources(true);
+      this.fail(gen, message);
+      return;
+    }
+
+    this.ws = socket;
+    socket.onopen = () => {
+      if (gen !== this.sessionGen || this.ws !== socket) {
+        try {
+          socket.close(1000, 'stale');
+        } catch {
+          // Ignore stale close error.
+        }
+        return;
+      }
+      this.clearReconnectTimer();
+      this.reconnectAttempt = 0;
+      this.sawSocketError = false;
+      const firstOpen = !this.hasBeenLive;
+      this.hasBeenLive = true;
+      this._state.set('live');
+
+      if (firstOpen) {
+        const commands = this.activeCommands;
+        invokeBestEffort(this.sendTerminalInput, commands.start);
+        this.noOpenTimer = setTimeout(() => {
+          this.noOpenTimer = null;
+          if (gen === this.sessionGen && this._state() === 'live' && !this.sawOpen) {
+            this._hint.set(commands.noOpenHint);
+          }
+        }, NO_OPEN_HINT_DELAY_MS);
+      }
+    };
+
+    socket.onmessage = (event) => {
+      if (gen !== this.sessionGen || this.ws !== socket) return;
+      const data = event.data;
+      if (data instanceof ArrayBuffer) {
+        this.handleBinaryFrame(gen, new Uint8Array(data));
+      } else if (data instanceof Uint8Array) {
+        this.handleBinaryFrame(gen, data);
+      } else if (typeof Blob !== 'undefined' && data instanceof Blob) {
+        this.messageQueue = this.messageQueue.then(async () => {
+          if (gen !== this.sessionGen || this.ws !== socket) return;
+          const buf = await data.arrayBuffer();
+          if (gen !== this.sessionGen || this.ws !== socket) return;
+          this.handleBinaryFrame(gen, new Uint8Array(buf));
+        });
+      }
+    };
+
+    socket.onerror = () => {
+      if (gen !== this.sessionGen || this.ws !== socket) return;
+      this.sawSocketError = true;
+    };
+
+    socket.onclose = (event) => {
+      if (gen !== this.sessionGen || this.ws !== socket) return;
+      const hadError = this.sawSocketError;
+      this.detachSocket(false);
+      this.handleSocketClose(gen, event, hadError);
+    };
+  }
+
+  private handleSocketClose(gen: number, event: CloseEvent, hadError: boolean): void {
+    const classification = classifyAudioSocketClose(event, hadError);
+
+    if (classification === 'superseded') {
+      this.sessionGen++;
+      this.cleanupResources(true);
+      this._error.set(SUPERSEDED_ERROR);
+      this._hint.set(null);
+      this._state.set('error');
+      return;
+    }
+
+    if (classification === 'agent-removed') {
+      const wasLive = this.hasBeenLive;
+      this.sessionGen++;
+      recordVoiceError({
+        stage: wasLive ? 'ws-close' : 'ws-connect',
+        errorKind: 'ws-failed',
+        wsCloseCode: event.code,
+        message: AGENT_REMOVED_ERROR,
+      });
+      this.cleanupResources(true);
+      this._error.set(AGENT_REMOVED_ERROR);
+      this._hint.set(null);
+      this._state.set('error');
+      return;
+    }
+
+    if (classification === 'permanent-error') {
+      const wasLive = this.hasBeenLive;
+      const message = wasLive
+        ? 'Voice audio connection closed unexpectedly.'
+        : 'Could not connect voice audio for this agent.';
+      this.sessionGen++;
+      recordVoiceError({
+        stage: wasLive ? 'ws-close' : 'ws-connect',
+        errorKind: 'ws-failed',
+        wsCloseCode: event.code,
+        message,
+      });
+      this.cleanupResources(true);
+      this._error.set(message);
+      this._hint.set(null);
+      this._state.set('error');
+      return;
+    }
+
+    if (classification === 'clean') {
+      const wasLive = this.hasBeenLive;
+      this.sessionGen++;
+      if (!wasLive) {
+        const message = 'Could not connect voice audio for this agent.';
+        recordVoiceError({
+          stage: 'ws-connect',
+          errorKind: 'ws-failed',
+          wsCloseCode: event.code,
+          message,
+        });
+        this.cleanupResources(true);
+        this._error.set(message);
+        this._hint.set(null);
+        this._state.set('error');
+        return;
+      }
+      this.cleanupResources(true);
+      this._error.set(null);
+      this._hint.set(null);
+      this._state.set('idle');
+      return;
+    }
+
+    this.scheduleReconnectOrFail(gen, {
+      stage: this.hasBeenLive ? 'ws-close' : 'ws-connect',
+      wsCloseCode: event.code,
+      message: this.hasBeenLive
+        ? 'Voice audio connection closed unexpectedly.'
+        : 'Could not connect voice audio for this agent.',
+    });
+  }
+
+  private scheduleReconnectOrFail(
+    gen: number,
+    failure: {
+      readonly stage: string;
+      readonly message: string;
+      readonly wsCloseCode?: number;
+      readonly error?: unknown;
+    },
+  ): void {
+    if (gen !== this.sessionGen) return;
+
+    // Reset per-connection multiplexed streams and stale speaker buffers while keeping mic open.
+    this.clearStreamsAndTimersForReconnect();
+
+    const delayMs = VOICE_RECONNECT_BACKOFF_MS[this.reconnectAttempt];
+    if (delayMs === undefined) {
+      this.sessionGen++;
+      recordVoiceError({
+        stage: failure.stage,
+        errorKind: 'ws-failed',
+        wsCloseCode: failure.wsCloseCode,
+        message: failure.message,
+        error: failure.error,
+      });
+      this.cleanupResources(true);
+      this._error.set(failure.message);
+      this._hint.set(null);
+      this._state.set('error');
+      return;
+    }
+
+    this.reconnectAttempt++;
+    this._hint.set(null);
+    this._state.set('reconnecting');
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (gen !== this.sessionGen) return;
+      this.openSocket(gen, true);
+    }, delayMs);
+  }
+
   private handleMicEnded(gen: number): void {
     if (gen !== this.sessionGen) return;
     const state = this._state();
-    if (state !== 'connecting' && state !== 'live') return;
+    if (state !== 'connecting' && state !== 'reconnecting' && state !== 'live') return;
     this.sessionGen++;
     recordVoiceError({
       stage: 'capture',
@@ -537,6 +709,43 @@ export class AgentVoiceBridge {
     }
   }
 
+  private clearReconnectTimer(): void {
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+  }
+
+  private clearStreamsAndTimersForReconnect(): void {
+    this.clearNoOpenTimer();
+    this.clearReconnectTimer();
+    for (const entry of this.streams.values()) {
+      if (entry.timer !== null) {
+        clearTimeout(entry.timer);
+        entry.timer = null;
+      }
+    }
+    this.streams.clear();
+    this.engine?.clearPlayback();
+  }
+
+  private detachSocket(closeSocket: boolean): void {
+    if (!this.ws) return;
+    const socket = this.ws;
+    this.ws = null;
+    socket.onopen = null;
+    socket.onmessage = null;
+    socket.onerror = null;
+    socket.onclose = null;
+    if (closeSocket) {
+      try {
+        socket.close(1000, 'stopped');
+      } catch {
+        // Ignore close errors during teardown.
+      }
+    }
+  }
+
   private fail(gen: number, message: string): void {
     if (gen !== this.sessionGen) return;
     this._error.set(message);
@@ -546,6 +755,7 @@ export class AgentVoiceBridge {
 
   private cleanupResources(playDisconnectCue = false): void {
     this.clearNoOpenTimer();
+    this.clearReconnectTimer();
     for (const entry of this.streams.values()) {
       if (entry.timer !== null) {
         clearTimeout(entry.timer);
@@ -553,23 +763,14 @@ export class AgentVoiceBridge {
       }
     }
     this.streams.clear();
+    this.audioUrl = null;
     this.sendTerminalInput = null;
     this.activeCommands = voiceLiveCommands('AGY');
+    this.reconnectAttempt = 0;
+    this.hasBeenLive = false;
     this._muted.set(false);
 
-    if (this.ws) {
-      const socket = this.ws;
-      this.ws = null;
-      socket.onopen = null;
-      socket.onmessage = null;
-      socket.onerror = null;
-      socket.onclose = null;
-      try {
-        socket.close(1000, 'stopped');
-      } catch {
-        // Ignore close errors during teardown.
-      }
-    }
+    this.detachSocket(true);
 
     if (this.engine) {
       const engine = this.engine;

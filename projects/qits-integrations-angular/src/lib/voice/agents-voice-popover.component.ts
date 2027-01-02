@@ -925,6 +925,8 @@ export class QitsAgentsVoicePopover implements OnInit {
         return 'Starting mic…';
       case 'connecting':
         return 'Connecting…';
+      case 'reconnecting':
+        return 'Reconnecting…';
       case 'live':
         return this.voice.muted() ? 'Muted' : 'Live';
       default:

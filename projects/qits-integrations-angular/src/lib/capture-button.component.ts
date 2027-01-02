@@ -1215,6 +1215,9 @@ export class QitsCaptureButton {
     if (!this.voice.active()) {
       return 'Agents';
     }
+    if (this.voice.state() === 'reconnecting') {
+      return 'Agents — Voice Live reconnecting';
+    }
     return this.voice.muted() ? 'Agents — Voice Live muted' : 'Agents — Voice Live active';
   });
 

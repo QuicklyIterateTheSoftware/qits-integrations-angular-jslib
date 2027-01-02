@@ -77,7 +77,7 @@ export class BearerBinaryWebSocket implements AudioWebSocketLike {
     if (!bearer) {
       this.closed = true;
       this.onerror?.(new Event('error'));
-      this.onclose?.(abnormalCloseEvent());
+      this.onclose?.(abnormalCloseEvent(4401, 'unauthorized'));
       return;
     }
     const socket = open(this.url, [BEARER_PROTOCOL, bearer, ...this.protocols]);

@@ -16,14 +16,17 @@ import {
   type AgentAudioEngine,
 } from './agent-audio-engine';
 import {
+  AGENT_REMOVED_ERROR,
   AgentVoiceBridge,
   CLAUDE_NO_OPEN_HINT,
+  classifyAudioSocketClose,
   isVoiceLiveHarness,
   MIC_CLASSIFICATION_DELAY_MS,
   MIC_DISCONNECTED_ERROR,
   NO_OPEN_HINT,
   NO_OPEN_HINT_DELAY_MS,
   SUPERSEDED_ERROR,
+  VOICE_RECONNECT_BACKOFF_MS,
   voiceLiveCommands,
 } from './agent-voice-bridge';
 import {
@@ -410,12 +413,25 @@ describe('AgentVoiceBridge disconnect audio cue matrix', () => {
     sendTerminalInput: vi.fn(),
   });
 
-  it('plays the disconnect cue once before dispose on abnormal live WebSocket drop', async () => {
+  const exhaustRetries = (code = 1006, reason = '', withError = false): void => {
+    for (const delayMs of VOICE_RECONNECT_BACKOFF_MS) {
+      vi.advanceTimersByTime(delayMs);
+      sockets[sockets.length - 1].serverClose(code, reason, withError);
+    }
+  };
+
+  it('plays the disconnect cue once before dispose only after bounded reconnect retries exhaust on abnormal live WebSocket drop', async () => {
     await bridge.start(startOptions());
     sockets[0].open();
     expect(bridge.live()).toBe(true);
 
     sockets[0].serverClose(1006, '');
+    expect(bridge.state()).toBe('reconnecting');
+    expect(bridge.active()).toBe(true);
+    expect(engines[0].disconnectCueCount).toBe(0);
+    expect(engines[0].disposed).toBe(false);
+
+    exhaustRetries(1006, '');
     expect(bridge.state()).toBe('error');
     expect(bridge.error()).toBe('Voice audio connection closed unexpectedly.');
     expect(engines[0].disconnectCueCount).toBe(1);
@@ -427,10 +443,11 @@ describe('AgentVoiceBridge disconnect audio cue matrix', () => {
     sockets[0].open();
     const capturedClose = sockets[0].onclose;
 
-    sockets[0].serverClose(1006, '', true);
-    capturedClose?.(new CloseEvent('close', { code: 1006, wasClean: false }));
+    sockets[0].serverClose(4403, 'forbidden', true);
+    capturedClose?.(new CloseEvent('close', { code: 4403, reason: 'forbidden', wasClean: false }));
 
     expect(bridge.state()).toBe('error');
+    expect(sockets).toHaveLength(1);
     expect(engines[0].disconnectCueCount).toBe(1);
   });
 
@@ -549,6 +566,7 @@ describe('AgentVoiceBridge disconnect audio cue matrix', () => {
     await minimalBridge.start(startOptions());
     sockets[sockets.length - 1].open();
     sockets[sockets.length - 1].serverClose(1006, '');
+    exhaustRetries(1006, '');
     expect(minimalBridge.state()).toBe('error');
     expect(minimalDisposed).toBe(true);
 
@@ -559,9 +577,479 @@ describe('AgentVoiceBridge disconnect audio cue matrix', () => {
     await bridge.start(startOptions());
     sockets[sockets.length - 1].open();
     sockets[sockets.length - 1].serverClose(1006, '');
+    exhaustRetries(1006, '');
     expect(bridge.state()).toBe('error');
     expect(throwingEngine.disconnectCueCount).toBe(1);
     expect(throwingEngine.disposed).toBe(true);
+  });
+});
+
+describe('AgentVoiceBridge auto-reconnect on unexpected drops (qits-6189)', () => {
+  let sockets: FakeAudioSocket[];
+  let engines: FakeAudioEngine[];
+  let terminalSent: string[];
+  let openSocketThrowsCount: number;
+  let bridge: AgentVoiceBridge;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    sockets = [];
+    engines = [];
+    terminalSent = [];
+    openSocketThrowsCount = 0;
+    bridge = new AgentVoiceBridge(
+      (url) => {
+        if (openSocketThrowsCount > 0) {
+          openSocketThrowsCount--;
+          throw new Error('temporary network outage');
+        }
+        const ws = new FakeAudioSocket(url);
+        sockets.push(ws);
+        return ws;
+      },
+      () => {
+        const engine = new FakeAudioEngine();
+        engines.push(engine);
+        return engine;
+      },
+    );
+  });
+
+  afterEach(() => {
+    bridge.stop();
+    vi.useRealTimers();
+  });
+
+  const startLive = async (harness: 'AGY' | 'CLAUDE' = 'AGY') => {
+    await bridge.start({
+      workspacesOrigin: 'https://workspaces.qits.example.org',
+      agentId: 'agent-1',
+      harness,
+      sendTerminalInput: (data) => terminalSent.push(data),
+    });
+    sockets[0].open();
+    expect(bridge.live()).toBe(true);
+  };
+
+  it('classifies server close codes and reasons accurately against daemon/proxy semantics', () => {
+    expect(classifyAudioSocketClose({ code: 1000, reason: 'superseded' }, false)).toBe(
+      'superseded',
+    );
+    expect(classifyAudioSocketClose({ code: 1000, reason: 'superseded' }, true)).toBe('superseded');
+    expect(classifyAudioSocketClose({ code: 1001, reason: 'agent removed' }, false)).toBe(
+      'agent-removed',
+    );
+    for (const code of [401, 403, 404, 1008, 4001, 4003, 4004, 4401, 4403, 4404]) {
+      expect(classifyAudioSocketClose({ code, reason: '' }, false)).toBe('permanent-error');
+    }
+    expect(classifyAudioSocketClose({ code: 1000, reason: '' }, false)).toBe('clean');
+    expect(classifyAudioSocketClose({ code: 1000, reason: '' }, true)).toBe('retryable');
+    expect(classifyAudioSocketClose({ code: 1006, reason: '' }, false)).toBe('retryable');
+    expect(classifyAudioSocketClose({ code: 1006, reason: '' }, true)).toBe('retryable');
+    expect(classifyAudioSocketClose({ code: 1001, reason: 'server shutting down' }, false)).toBe(
+      'retryable',
+    );
+    expect(classifyAudioSocketClose({ code: 1001, reason: 'request ended' }, false)).toBe(
+      'retryable',
+    );
+    expect(classifyAudioSocketClose({ code: 1001, reason: 'ping timeout' }, false)).toBe(
+      'retryable',
+    );
+    expect(classifyAudioSocketClose({ code: 1001, reason: 'write failed' }, false)).toBe(
+      'retryable',
+    );
+    expect(classifyAudioSocketClose({ code: 1012, reason: 'Service Restart' }, false)).toBe(
+      'retryable',
+    );
+    expect(classifyAudioSocketClose({ code: 1013, reason: 'Try Again Later' }, false)).toBe(
+      'retryable',
+    );
+  });
+
+  it('reconnects immediately (0 ms) on transient drop while keeping mic capture alive, preserving mute, and playing zero disconnect cue', async () => {
+    await startLive('AGY');
+    const engine = engines[0];
+    expect(terminalSent).toEqual(['/voice live\r']);
+
+    // Establish mic stream 1 and speaker stream 2 before drop.
+    sockets[0].deliver(encodeOuterFrame(AUDIO_FRAME_OPEN, 1));
+    vi.advanceTimersByTime(MIC_CLASSIFICATION_DELAY_MS);
+    bridge.setMuted(true);
+
+    // Unexpected rolling-deploy / network drop (1006).
+    sockets[0].serverClose(1006, '', true);
+    expect(bridge.state()).toBe('reconnecting');
+    expect(bridge.active()).toBe(true);
+    expect(bridge.live()).toBe(false);
+    expect(bridge.muted()).toBe(true);
+    expect(bridge.error()).toBeNull();
+    expect(engine.disposed).toBe(false);
+    expect(engine.disconnectCueCount).toBe(0);
+    expect(engine.clearCount).toBe(1);
+    expect(sockets).toHaveLength(1);
+
+    // Mic chunks emitted while reconnecting are dropped safely without throwing.
+    engine.onChunk?.(new Uint8Array(1280).fill(0x22));
+
+    // Immediate 0 ms retry opens socket #2.
+    vi.advanceTimersByTime(0);
+    expect(sockets).toHaveLength(2);
+    expect(sockets[1].url).toBe('wss://workspaces.qits.example.org/workspaces/agent/agent-1/audio');
+
+    sockets[1].open();
+    expect(bridge.state()).toBe('live');
+    expect(bridge.live()).toBe(true);
+    expect(bridge.muted()).toBe(true);
+    expect(engines).toHaveLength(1);
+    expect(engine.disposed).toBe(false);
+    expect(engine.disconnectCueCount).toBe(0);
+    // Start slash command is NOT resent on reconnect.
+    expect(terminalSent).toEqual(['/voice live\r']);
+
+    // Unmute and confirm audio resumes seamlessly on the new socket with reused mic capture.
+    bridge.setMuted(false);
+    sockets[1].deliver(encodeOuterFrame(AUDIO_FRAME_OPEN, 1));
+    vi.advanceTimersByTime(MIC_CLASSIFICATION_DELAY_MS);
+    engine.onChunk?.(new Uint8Array(1280).fill(0x33));
+    expect(sockets[1].sent).toHaveLength(1);
+    expect(engine.disconnectCueCount).toBe(0);
+  });
+
+  it('uses bounded exponential backoff across failed retries, recovers cleanly without cue, and resets backoff for a later drop', async () => {
+    await startLive('CLAUDE');
+    const engine = engines[0];
+
+    // Rolling deploy sends 1001 "server shutting down".
+    sockets[0].serverClose(1001, 'server shutting down');
+    expect(bridge.state()).toBe('reconnecting');
+    expect(engine.disconnectCueCount).toBe(0);
+
+    // Attempt 1 at 0 ms fails.
+    vi.advanceTimersByTime(0);
+    expect(sockets).toHaveLength(2);
+    sockets[1].serverClose(1006, '');
+    expect(bridge.state()).toBe('reconnecting');
+
+    // Attempt 2 waits 500 ms (not opened at 499 ms).
+    vi.advanceTimersByTime(499);
+    expect(sockets).toHaveLength(2);
+    vi.advanceTimersByTime(1);
+    expect(sockets).toHaveLength(3);
+    sockets[2].serverClose(1012, 'Service Restart');
+
+    // Attempt 3 waits 1000 ms and succeeds.
+    vi.advanceTimersByTime(999);
+    expect(sockets).toHaveLength(3);
+    vi.advanceTimersByTime(1);
+    expect(sockets).toHaveLength(4);
+    sockets[3].open();
+
+    expect(bridge.state()).toBe('live');
+    expect(engines).toHaveLength(1);
+    expect(engine.disposed).toBe(false);
+    expect(engine.disconnectCueCount).toBe(0);
+    expect(terminalSent).toEqual(['/voice call\r']);
+
+    // A later drop resets backoff back to immediate 0 ms.
+    sockets[3].serverClose(1001, 'ping timeout');
+    expect(bridge.state()).toBe('reconnecting');
+    vi.advanceTimersByTime(0);
+    expect(sockets).toHaveLength(5);
+    sockets[4].open();
+    expect(bridge.state()).toBe('live');
+    expect(engine.disconnectCueCount).toBe(0);
+  });
+
+  it('exhausts bounded backoff schedule (0, 500, 1000, 2000, 4000, 4000 ms), then plays disconnect cue once and tears down to error', async () => {
+    expect(VOICE_RECONNECT_BACKOFF_MS).toEqual([0, 500, 1_000, 2_000, 4_000, 4_000]);
+    const totalBackoffMs = VOICE_RECONNECT_BACKOFF_MS.reduce((sum, ms) => sum + ms, 0);
+    expect(totalBackoffMs).toBe(11_500);
+
+    await startLive();
+    const engine = engines[0];
+
+    sockets[0].serverClose(1006, '');
+    expect(bridge.state()).toBe('reconnecting');
+
+    for (let i = 0; i < VOICE_RECONNECT_BACKOFF_MS.length; i++) {
+      const delayMs = VOICE_RECONNECT_BACKOFF_MS[i];
+      if (delayMs > 0) {
+        vi.advanceTimersByTime(delayMs - 1);
+        expect(sockets).toHaveLength(i + 1);
+        vi.advanceTimersByTime(1);
+      } else {
+        vi.advanceTimersByTime(0);
+      }
+      expect(sockets).toHaveLength(i + 2);
+      expect(engine.disconnectCueCount).toBe(0);
+      expect(engine.disposed).toBe(false);
+      sockets[sockets.length - 1].serverClose(1006, '');
+    }
+
+    // All retries exhausted -> disconnect cue plays once before dispose, state is error, no dangling timers.
+    expect(bridge.state()).toBe('error');
+    expect(bridge.active()).toBe(false);
+    expect(bridge.error()).toBe('Voice audio connection closed unexpectedly.');
+    expect(engine.disconnectCueCount).toBe(1);
+    expect(engine.lifecycleCalls).toEqual(['playDisconnectCue', 'dispose']);
+    expect(vi.getTimerCount()).toBe(0);
+
+    vi.advanceTimersByTime(60_000);
+    expect(sockets).toHaveLength(VOICE_RECONNECT_BACKOFF_MS.length + 1);
+  });
+
+  it('does not reconnect on superseded, agent removed, or permanent 401/403/404/1008 closes and plays disconnect cue once', async () => {
+    const cases: readonly {
+      readonly code: number;
+      readonly reason: string;
+      readonly expectedError: string;
+    }[] = [
+      { code: 1000, reason: 'superseded', expectedError: SUPERSEDED_ERROR },
+      { code: 1001, reason: 'agent removed', expectedError: AGENT_REMOVED_ERROR },
+      {
+        code: 401,
+        reason: 'Unauthorized',
+        expectedError: 'Voice audio connection closed unexpectedly.',
+      },
+      {
+        code: 403,
+        reason: 'Forbidden',
+        expectedError: 'Voice audio connection closed unexpectedly.',
+      },
+      {
+        code: 404,
+        reason: 'Not Found',
+        expectedError: 'Voice audio connection closed unexpectedly.',
+      },
+      {
+        code: 1008,
+        reason: 'Authentication expired',
+        expectedError: 'Voice audio connection closed unexpectedly.',
+      },
+      {
+        code: 4001,
+        reason: 'unauthorized',
+        expectedError: 'Voice audio connection closed unexpectedly.',
+      },
+      {
+        code: 4003,
+        reason: 'forbidden',
+        expectedError: 'Voice audio connection closed unexpectedly.',
+      },
+      {
+        code: 4004,
+        reason: 'not found',
+        expectedError: 'Voice audio connection closed unexpectedly.',
+      },
+      {
+        code: 4401,
+        reason: 'unauthorized',
+        expectedError: 'Voice audio connection closed unexpectedly.',
+      },
+      {
+        code: 4403,
+        reason: 'forbidden',
+        expectedError: 'Voice audio connection closed unexpectedly.',
+      },
+      {
+        code: 4404,
+        reason: 'not found',
+        expectedError: 'Voice audio connection closed unexpectedly.',
+      },
+    ];
+
+    for (const c of cases) {
+      const beforeSockets = sockets.length;
+      const beforeEngines = engines.length;
+      await bridge.start({
+        workspacesOrigin: 'https://workspaces.qits.example.org',
+        agentId: 'agent-1',
+        harness: 'AGY',
+        sendTerminalInput: (data) => terminalSent.push(data),
+      });
+      sockets[beforeSockets].open();
+
+      sockets[beforeSockets].serverClose(c.code, c.reason);
+      expect(bridge.state()).toBe('error');
+      expect(bridge.error()).toBe(c.expectedError);
+      expect(engines[beforeEngines].disconnectCueCount).toBe(1);
+      expect(engines[beforeEngines].disposed).toBe(true);
+
+      vi.advanceTimersByTime(30_000);
+      expect(sockets).toHaveLength(beforeSockets + 1);
+    }
+  });
+
+  it('aborts reconnect immediately if a retry attempt receives a non-retryable close', async () => {
+    await startLive();
+    const engine = engines[0];
+
+    sockets[0].serverClose(1006, '');
+    expect(bridge.state()).toBe('reconnecting');
+
+    vi.advanceTimersByTime(0);
+    expect(sockets).toHaveLength(2);
+    sockets[1].serverClose(4404, 'agent not found');
+
+    expect(bridge.state()).toBe('error');
+    expect(engine.disconnectCueCount).toBe(1);
+    expect(engine.disposed).toBe(true);
+
+    vi.advanceTimersByTime(30_000);
+    expect(sockets).toHaveLength(2);
+  });
+
+  it('cancels reconnect cleanly without disconnect cue on deliberate stop() while waiting or connecting', async () => {
+    // 1. Stop while waiting on backoff timer.
+    await startLive('AGY');
+    sockets[0].serverClose(1006, '');
+    expect(bridge.state()).toBe('reconnecting');
+    vi.advanceTimersByTime(0);
+    sockets[1].serverClose(1006, ''); // Now waiting on 500 ms backoff timer.
+
+    bridge.stop({ sendStopCommand: true });
+    expect(bridge.state()).toBe('idle');
+    expect(bridge.active()).toBe(false);
+    expect(engines[0].disconnectCueCount).toBe(0);
+    expect(engines[0].disposed).toBe(true);
+    expect(terminalSent).toEqual(['/voice live\r', '/voice stop\r']);
+
+    vi.advanceTimersByTime(30_000);
+    expect(sockets).toHaveLength(2);
+
+    // 2. Stop while a reconnect socket is mid-connect.
+    terminalSent = [];
+    await bridge.start({
+      workspacesOrigin: 'https://workspaces.qits.example.org',
+      agentId: 'agent-2',
+      harness: 'CLAUDE',
+      sendTerminalInput: (data) => terminalSent.push(data),
+    });
+    sockets[2].open();
+    sockets[2].serverClose(1006, '');
+    vi.advanceTimersByTime(0);
+    expect(sockets).toHaveLength(4);
+
+    bridge.stop({ sendStopCommand: true });
+    expect(sockets[3].closed).toBe(true);
+    expect(engines[1].disconnectCueCount).toBe(0);
+    expect(engines[1].disposed).toBe(true);
+    expect(terminalSent).toEqual(['/voice call\r', '/voice hangup\r']);
+
+    vi.advanceTimersByTime(30_000);
+    expect(sockets).toHaveLength(4);
+  });
+
+  it('cancels reconnect and plays disconnect cue once if microphone disconnects while reconnecting', async () => {
+    await startLive();
+    sockets[0].serverClose(1006, '');
+    expect(bridge.state()).toBe('reconnecting');
+
+    engines[0].onEnded?.();
+    expect(bridge.state()).toBe('error');
+    expect(bridge.error()).toBe(MIC_DISCONNECTED_ERROR);
+    expect(engines[0].disconnectCueCount).toBe(1);
+    expect(engines[0].disposed).toBe(true);
+
+    vi.advanceTimersByTime(30_000);
+    expect(sockets).toHaveLength(1);
+  });
+
+  it('recovers if a reconnect openAudioSocket call throws synchronously and continues backoff', async () => {
+    await startLive();
+    openSocketThrowsCount = 1;
+
+    sockets[0].serverClose(1006, '');
+    // Attempt 1 (0 ms) throws synchronously -> falls back to 500 ms retry.
+    vi.advanceTimersByTime(0);
+    expect(bridge.state()).toBe('reconnecting');
+    expect(sockets).toHaveLength(1);
+    expect(engines[0].disconnectCueCount).toBe(0);
+
+    // Attempt 2 (500 ms) opens and succeeds.
+    vi.advanceTimersByTime(500);
+    expect(sockets).toHaveLength(2);
+    sockets[1].open();
+    expect(bridge.state()).toBe('live');
+    expect(engines[0].disconnectCueCount).toBe(0);
+  });
+
+  it('recovers from transient initial connect failure and sends harness start command once on open', async () => {
+    await bridge.start({
+      workspacesOrigin: 'https://workspaces.qits.example.org',
+      agentId: 'agent-init',
+      harness: 'AGY',
+      sendTerminalInput: (data) => terminalSent.push(data),
+    });
+    expect(bridge.state()).toBe('connecting');
+
+    sockets[0].serverClose(1006, '');
+    expect(bridge.state()).toBe('reconnecting');
+    expect(terminalSent).toEqual([]);
+    expect(engines[0].disconnectCueCount).toBe(0);
+
+    vi.advanceTimersByTime(0);
+    expect(sockets).toHaveLength(2);
+    sockets[1].open();
+    expect(bridge.state()).toBe('live');
+    expect(terminalSent).toEqual(['/voice live\r']);
+    expect(engines[0].disconnectCueCount).toBe(0);
+  });
+
+  it('does not reconnect when BearerBinaryWebSocket closes with 4401 due to missing bearer token', async () => {
+    let bearer: string | null = 'tok-live';
+    const rawSockets: FakeAudioSocket[] = [];
+    const bearerEngines: FakeAudioEngine[] = [];
+    const bearerBridge = new AgentVoiceBridge(
+      (url, protocols) =>
+        new BearerBinaryWebSocket(
+          url,
+          async () => bearer,
+          (innerUrl) => {
+            const ws = new FakeAudioSocket(innerUrl);
+            rawSockets.push(ws);
+            return ws;
+          },
+          protocols,
+        ),
+      () => {
+        const engine = new FakeAudioEngine();
+        bearerEngines.push(engine);
+        return engine;
+      },
+    );
+
+    try {
+      await bearerBridge.start({
+        workspacesOrigin: 'https://workspaces.qits.example.org',
+        agentId: 'agent-bearer',
+        harness: 'AGY',
+        sendTerminalInput: () => undefined,
+      });
+      await Promise.resolve();
+      expect(rawSockets).toHaveLength(1);
+      rawSockets[0].open();
+      expect(bearerBridge.live()).toBe(true);
+
+      // Token refresh is now permanently revoked; live socket drops -> first retry gets 4401 and stops.
+      bearer = null;
+      rawSockets[0].serverClose(1006, '');
+      expect(bearerBridge.state()).toBe('reconnecting');
+
+      vi.advanceTimersByTime(0);
+      await Promise.resolve();
+      await Promise.resolve();
+
+      expect(bearerBridge.state()).toBe('error');
+      expect(bearerEngines[0].disconnectCueCount).toBe(1);
+      expect(bearerEngines[0].disposed).toBe(true);
+      expect(rawSockets).toHaveLength(1);
+
+      vi.advanceTimersByTime(30_000);
+      expect(rawSockets).toHaveLength(1);
+    } finally {
+      bearerBridge.stop();
+    }
   });
 });
 
@@ -1124,6 +1612,7 @@ describe('createDefaultAudioSocketFactory on private sibling subdomains', () => 
     const closed = vi.fn();
     rejected.onclose = closed;
     await vi.waitFor(() => expect(closed).toHaveBeenCalled());
+    expect((closed.mock.calls[0][0] as CloseEvent).code).toBe(4401);
     expect(opened).toHaveLength(1);
   });
 });
@@ -1711,6 +2200,23 @@ describe('QitsAgentVoiceService (native Kotlin WebView bridge)', () => {
       hint: null,
     });
     expect(service.muted()).toBe(false);
+
+    // Native transitions to reconnecting while keeping session active and mute preserved.
+    port.emit({
+      type: 'state',
+      state: 'reconnecting',
+      agentId: 'agent-1',
+      agentLabel: 'Refiner',
+      harness: 'CLAUDE',
+      muted: true,
+      error: null,
+      hint: null,
+    });
+    expect(service.state()).toBe('reconnecting');
+    expect(service.active()).toBe(true);
+    expect(service.live()).toBe(false);
+    expect(service.muted()).toBe(true);
+    expect(service.activeAgentId()).toBe('agent-1');
 
     // Switching agents delegates start for the new agent.
     await service.start({

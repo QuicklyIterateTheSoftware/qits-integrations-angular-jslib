@@ -1,7 +1,8 @@
 import { InjectionToken } from '@angular/core';
 
 /** Lifecycle state of a browser Voice Live session. */
-export type VoiceBridgeState = 'idle' | 'requesting-mic' | 'connecting' | 'live' | 'error';
+export type VoiceBridgeState =
+  'idle' | 'requesting-mic' | 'connecting' | 'reconnecting' | 'live' | 'error';
 
 /** Supported Voice Live agent harnesses. */
 export type VoiceLiveHarness = 'AGY' | 'CLAUDE';

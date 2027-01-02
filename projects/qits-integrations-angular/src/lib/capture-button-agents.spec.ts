@@ -58,6 +58,11 @@ class MockAudioSocket implements AudioWebSocketLike {
     this.readyState = WEB_SOCKET_OPEN;
     this.onopen?.(new Event('open'));
   }
+
+  serverClose(code: number, reason = ''): void {
+    this.readyState = WEB_SOCKET_CLOSED;
+    this.onclose?.(new CloseEvent('close', { code, reason, wasClean: code === 1000 }));
+  }
 }
 
 class MockTerminalSocket implements WebSocketLike {
@@ -543,6 +548,22 @@ describe('QitsCaptureButton Agents Voice Live dock', () => {
     expect(voice.activeAgentId()).toBe('agy-1');
     expect(voice.sessionOrigin()).toBe('dock');
     expect(rootEl().querySelector('.qits-agents-badge')).not.toBeNull();
+
+    // Transient drop shows Reconnecting… in popover and aria-label, then recovers seamlessly.
+    audioSockets[0].serverClose(1006, '');
+    fixture!.detectChanges();
+    expect(voice.state()).toBe('reconnecting');
+    expect(voice.active()).toBe(true);
+    expect(rootEl().querySelector('.qits-agents-active-meta')?.textContent).toContain(
+      'Reconnecting…',
+    );
+    expect(agentsBtn.getAttribute('aria-label')).toBe('Agents — Voice Live reconnecting');
+    await vi.waitFor(() => expect(audioSockets).toHaveLength(2));
+    audioSockets[1].open();
+    fixture!.detectChanges();
+    expect(voice.live()).toBe(true);
+    expect(engines).toHaveLength(1);
+    expect(engines[0].disposed).toBe(false);
 
     // Mute and unmute.
     const muteBtn = rootEl().querySelector<HTMLButtonElement>('button.qits-agents-mute')!;

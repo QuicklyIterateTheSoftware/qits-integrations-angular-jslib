@@ -32,7 +32,7 @@ export type QitsNativeVoiceCommand =
 
 /** Validated Native -> Web Voice Live state snapshot. */
 export interface QitsNativeVoiceStateSnapshot {
-  readonly state: 'idle' | 'connecting' | 'live' | 'error';
+  readonly state: 'idle' | 'connecting' | 'reconnecting' | 'live' | 'error';
   readonly agentId: string | null;
   readonly agentLabel: string | null;
   readonly harness: VoiceLiveHarness | null;
@@ -48,6 +48,7 @@ type NativeVoiceBridgeWindow = Window & {
 const VALID_STATES: ReadonlySet<QitsNativeVoiceStateSnapshot['state']> = new Set([
   'idle',
   'connecting',
+  'reconnecting',
   'live',
   'error',
 ]);
@@ -100,14 +101,18 @@ export function parseNativeVoiceStateMessage(raw: unknown): QitsNativeVoiceState
   }
   const typedState = state as QitsNativeVoiceStateSnapshot['state'];
   const agentId = nonEmptyString(obj['agentId']);
-  if ((typedState === 'connecting' || typedState === 'live') && agentId === null) {
+  if (
+    (typedState === 'connecting' || typedState === 'reconnecting' || typedState === 'live') &&
+    agentId === null
+  ) {
     return null;
   }
   const agentLabel = nonEmptyString(obj['agentLabel']);
   const harness = parseHarness(obj['harness']);
-  const muted = typedState === 'live' && obj['muted'] === true;
+  const keepLiveMeta = typedState === 'live' || typedState === 'reconnecting';
+  const muted = keepLiveMeta && obj['muted'] === true;
   const error = typedState === 'error' ? nonEmptyString(obj['error']) : null;
-  const hint = typedState === 'live' ? nonEmptyString(obj['hint']) : null;
+  const hint = keepLiveMeta ? nonEmptyString(obj['hint']) : null;
 
   return {
     state: typedState,

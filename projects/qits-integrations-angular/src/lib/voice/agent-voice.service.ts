@@ -110,7 +110,7 @@ export class QitsAgentVoiceService {
   readonly active: Signal<boolean> = computed(() => {
     if (this.nativeBridgePort) {
       const s = this._nativeState();
-      return s === 'requesting-mic' || s === 'connecting' || s === 'live';
+      return s === 'requesting-mic' || s === 'connecting' || s === 'reconnecting' || s === 'live';
     }
     return this._runtime()?.active() ?? false;
   });
@@ -341,9 +341,10 @@ export class QitsAgentVoiceService {
 
   private applyNativeSnapshot(snapshot: QitsNativeVoiceStateSnapshot): void {
     this._nativeState.set(snapshot.state);
-    this._nativeMuted.set(snapshot.state === 'live' ? snapshot.muted : false);
+    const keepLiveMeta = snapshot.state === 'live' || snapshot.state === 'reconnecting';
+    this._nativeMuted.set(keepLiveMeta ? snapshot.muted : false);
     this._nativeError.set(snapshot.state === 'error' ? snapshot.error : null);
-    this._nativeHint.set(snapshot.state === 'live' ? snapshot.hint : null);
+    this._nativeHint.set(keepLiveMeta ? snapshot.hint : null);
 
     if (snapshot.state === 'idle') {
       this._agentId.set(null);
