@@ -13,6 +13,7 @@ import {
 } from '@angular/core';
 import { QitsBearerFetch } from '../sign-in/bearer-fetch';
 import { QitsAgentVoiceService } from './agent-voice.service';
+import { parseHarnessQuotas, type QitsHarnessQuota } from './harness-quotas';
 import {
   isNodeAwayDetail,
   partitionDockAgents,
@@ -32,10 +33,10 @@ const DESKTOP_SUBMENU_MIN_WIDTH_PX = 640;
 type AdhocCreatePhase = 'idle' | 'creating' | 'starting';
 
 /**
- * Lazy-loaded Agents Voice Live popover (qits-6144, qits-6151, qits-6181, qits-6192, qits-6195). Loaded via dynamic
- * `import()` by `<qits-capture-button>` on first click of the Agents icon, in parallel with
- * `QitsAgentVoiceService.ensureLoaded()`, so the popover UI, agent-list partitioning, and
- * start/create flows never land in the host app's initial bundle.
+ * Lazy-loaded Agents Voice Live popover (qits-6144, qits-6151, qits-6181, qits-6192, qits-6195, qits-6199).
+ * Loaded via dynamic `import()` by `<qits-capture-button>` on first click of the Agents icon, in
+ * parallel with `QitsAgentVoiceService.ensureLoaded()`, so the popover UI, harness quota header,
+ * agent-list partitioning, and start/create flows never land in the host app's initial bundle.
  */
 @Component({
   selector: 'qits-agents-voice-popover',
@@ -48,28 +49,63 @@ type AdhocCreatePhase = 'idle' | 'creating' | 'starting';
       aria-label="Voice Live agents"
     >
       <div class="qits-agents-popover-header">
-        <span class="qits-agents-popover-title">Agents</span>
-        <div class="qits-agents-popover-actions">
-          <button
-            type="button"
-            class="qits-agents-icon-action qits-agents-refresh"
-            aria-label="Refresh agents"
-            title="Refresh agents"
-            [disabled]="agentsLoading()"
-            (click)="loadVoiceAgents()"
-          >
-            &#x21bb;
-          </button>
-          <button
-            type="button"
-            class="qits-agents-icon-action qits-agents-close"
-            aria-label="Close agents menu"
-            title="Close"
-            (click)="closeMenu()"
-          >
-            &times;
-          </button>
+        <div class="qits-agents-popover-header-top">
+          <span class="qits-agents-popover-title">Agents</span>
+          <div class="qits-agents-popover-actions">
+            <button
+              type="button"
+              class="qits-agents-icon-action qits-agents-refresh"
+              aria-label="Refresh agents"
+              title="Refresh agents"
+              [disabled]="agentsLoading()"
+              (click)="refreshPopover()"
+            >
+              &#x21bb;
+            </button>
+            <button
+              type="button"
+              class="qits-agents-icon-action qits-agents-close"
+              aria-label="Close agents menu"
+              title="Close"
+              (click)="closeMenu()"
+            >
+              &times;
+            </button>
+          </div>
         </div>
+        @if (harnessQuotas().length > 0) {
+          <div class="qits-agents-quotas" aria-label="Harness quota left">
+            @for (harness of harnessQuotas(); track harness.harness) {
+              <div class="qits-agents-quota-harness" [attr.data-harness]="harness.harness">
+                <div class="qits-agents-quota-harness-name">{{ harness.name }}</div>
+                @if (harness.limits.length > 0) {
+                  <ul
+                    class="qits-agents-quota-limits"
+                    [attr.aria-label]="harness.name + ' quota limits'"
+                  >
+                    @for (limit of harness.limits; track limit.key) {
+                      <li
+                        class="qits-agents-quota-limit"
+                        [class.qits-agents-quota-limit-low]="limit.held || limit.leftPercent <= 10"
+                        [attr.data-window]="limit.window"
+                      >
+                        <span class="qits-agents-quota-window">{{ limit.label }}</span>
+                        <span class="qits-agents-quota-value">{{ limit.leftPercent }}% left</span>
+                        @if (limit.resetAtText) {
+                          <span class="qits-agents-quota-reset">
+                            {{ limit.resetPassed ? 'reset' : 'resets' }} {{ limit.resetAtText }}
+                          </span>
+                        }
+                      </li>
+                    }
+                  </ul>
+                } @else {
+                  <div class="qits-agents-quota-unknown">Not known</div>
+                }
+              </div>
+            }
+          </div>
+        }
       </div>
       @if (voice.active()) {
         <div class="qits-agents-active" role="status">
@@ -461,16 +497,101 @@ type AdhocCreatePhase = 'idle' | 'creating' | 'starting';
     }
     .qits-agents-popover-header {
       display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
+      flex-direction: column;
+      gap: 6px;
       padding: 10px 12px;
       border-bottom: 1px solid #374151;
       border-radius: 10px 10px 0 0;
+      box-sizing: border-box;
+      min-width: 0;
+      flex-shrink: 0;
+    }
+    .qits-agents-popover-header-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      min-width: 0;
     }
     .qits-agents-popover-title {
       font-size: 14px;
       font-weight: 600;
+    }
+    .qits-agents-quotas {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      min-width: 0;
+    }
+    .qits-agents-quota-harness {
+      background: rgba(17, 24, 39, 0.72);
+      border: 1px solid #374151;
+      border-radius: 7px;
+      padding: 5px 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      min-width: 0;
+      box-sizing: border-box;
+    }
+    .qits-agents-quota-harness-name {
+      font-size: 11px;
+      font-weight: 600;
+      color: #e5e7eb;
+      line-height: 1.3;
+      overflow-wrap: anywhere;
+    }
+    .qits-agents-quota-limits {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      min-width: 0;
+    }
+    .qits-agents-quota-limit {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      column-gap: 6px;
+      row-gap: 1px;
+      font-size: 11px;
+      line-height: 1.35;
+      font-variant-numeric: tabular-nums;
+      min-width: 0;
+      overflow-wrap: anywhere;
+    }
+    .qits-agents-quota-window {
+      color: #9ca3af;
+      font-weight: 500;
+      min-width: 38px;
+      max-width: 100%;
+      overflow-wrap: anywhere;
+    }
+    .qits-agents-quota-value {
+      color: #f9fafb;
+      font-weight: 600;
+      flex-shrink: 0;
+    }
+    .qits-agents-quota-reset {
+      color: #9ca3af;
+      font-size: 10.5px;
+      min-width: 0;
+      overflow-wrap: anywhere;
+    }
+    .qits-agents-quota-limit-low .qits-agents-quota-value {
+      color: #fde68a;
+    }
+    .qits-agents-quota-limit-low .qits-agents-quota-window,
+    .qits-agents-quota-limit-low .qits-agents-quota-reset {
+      color: #fcd34d;
+    }
+    .qits-agents-quota-unknown {
+      font-size: 11px;
+      line-height: 1.35;
+      color: #9ca3af;
+      font-style: italic;
     }
     .qits-agents-popover-actions {
       display: inline-flex;
@@ -935,6 +1056,7 @@ export class QitsAgentsVoicePopover implements OnInit {
   protected readonly agentsLoaded = signal(false);
   protected readonly agentsError = signal<string | null>(null);
   protected readonly actionError = signal<string | null>(null);
+  protected readonly harnessQuotas = signal<readonly QitsHarnessQuota[]>([]);
   protected readonly rawAgents = signal<readonly QitsListedVoiceAgent[]>([]);
   protected readonly adhocCreatePhase = signal<AdhocCreatePhase>('idle');
   protected readonly deliveryDeskStarting = signal(false);
@@ -1104,6 +1226,7 @@ export class QitsAgentsVoicePopover implements OnInit {
   });
 
   private agentsFetchSeq = 0;
+  private quotasFetchSeq = 0;
   private pollTimer: ReturnType<typeof setTimeout> | null = null;
   private submenuCloseTimer: ReturnType<typeof setTimeout> | null = null;
   private submenuOpenedByClick = false;
@@ -1127,6 +1250,36 @@ export class QitsAgentsVoicePopover implements OnInit {
   ngOnInit(): void {
     this.registerEscapeHandler()?.(() => this.handleEscape());
     void this.loadVoiceAgents();
+    void this.loadHarnessQuotas();
+  }
+
+  protected refreshPopover(): void {
+    void this.loadVoiceAgents();
+    void this.loadHarnessQuotas();
+  }
+
+  protected async loadHarnessQuotas(): Promise<void> {
+    const origin = this.projectsOrigin();
+    if (!origin || !this.bearerFetch) {
+      return;
+    }
+    const seq = ++this.quotasFetchSeq;
+    try {
+      const response = await this.bearerFetch.fetch(`${origin}/projects/api/work/queue`, {
+        credentials: 'omit',
+        headers: { accept: 'application/json' },
+      });
+      if (this.destroyed || seq !== this.quotasFetchSeq || !response.ok) {
+        return;
+      }
+      const body: unknown = await response.json();
+      if (this.destroyed || seq !== this.quotasFetchSeq) {
+        return;
+      }
+      this.harnessQuotas.set(parseHarnessQuotas(body));
+    } catch {
+      // Work queue quota is informational; fail silently so the popover stays functional.
+    }
   }
 
   protected closeMenu(): void {

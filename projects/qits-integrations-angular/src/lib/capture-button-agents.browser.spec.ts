@@ -7,6 +7,7 @@ import {
 } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { provideRouter, Router, RouterOutlet } from '@angular/router';
+import { page } from 'vitest/browser';
 import {
   QitsCaptureButton,
   resetAgentsVoicePopoverLoaderForTesting,
@@ -671,6 +672,9 @@ describe('QitsCaptureButton Agents dock in Chromium (qits-6140, qits-6151, qits-
     let resolvePoll3!: (res: Response) => void;
 
     fetchHandler = async (url) => {
+      if (url.endsWith('/projects/api/work/queue')) {
+        return jsonResponse({ settings: { harnesses: [] }, quotas: [] });
+      }
       if (url.endsWith('/workspaces/api/adhoc/agents')) {
         return jsonResponse({ agentId: 'adhoc-cluster-node' });
       }
@@ -1120,5 +1124,162 @@ describe('QitsCaptureButton Agents dock in Chromium (qits-6140, qits-6151, qits-
     document.body.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
     dockRef!.changeDetectorRef.detectChanges();
     expect(dockEl.querySelector('.qits-agents-popover')).toBeNull();
+  });
+
+  it('renders harness quotas in the popover header without horizontal overflow on a phone viewport and degrades silently on queue failure (qits-6199)', async () => {
+    const prevWidth = window.innerWidth;
+    const prevHeight = window.innerHeight;
+    await page.viewport(360, 640);
+
+    try {
+      fetchHandler = async (url) => {
+        if (url.endsWith('/projects/api/work/queue')) {
+          return jsonResponse({
+            settings: { harnesses: ['AGY', 'CLAUDE', 'CODEX'] },
+            quotas: [
+              {
+                harness: 'AGY',
+                group: '3p',
+                counts: false,
+                window: 'FIVE_HOUR',
+                usedPercent: 99,
+                resetsAt: '2099-06-15T15:30:00Z',
+              },
+              {
+                harness: 'AGY',
+                group: 'gemini',
+                counts: true,
+                window: 'FIVE_HOUR',
+                usedPercent: 18.84,
+                resetsAt: '2099-06-15T15:30:00Z',
+              },
+              {
+                harness: 'AGY',
+                group: 'gemini',
+                counts: true,
+                window: 'WEEKLY',
+                usedPercent: 7.16,
+                resetsAt: '2099-06-20T00:00:00Z',
+              },
+              {
+                harness: 'CLAUDE',
+                counts: true,
+                window: 'WEEKLY',
+                usedPercent: 80,
+                resetsAt: '2020-01-01T09:00:00Z',
+              },
+            ],
+          });
+        }
+        return jsonResponse({
+          agents: [
+            {
+              agentId: 'desk-phone',
+              workspaceRowId: 60,
+              runState: 'RUNNING',
+              kind: 'PROJECT',
+              name: 'desk',
+              surface: 'project.work',
+              harness: 'AGY',
+              phase: 'READY',
+              projectSlug: 'qits',
+            },
+          ],
+        });
+      };
+
+      const dockEl = mountDock();
+      dockEl.querySelector<HTMLButtonElement>('button.qits-agents-button')!.click();
+      await vi.waitFor(() => {
+        dockRef!.changeDetectorRef.detectChanges();
+        expect(dockEl.querySelectorAll('.qits-agents-quota-harness')).toHaveLength(3);
+      });
+
+      const popover = dockEl.querySelector<HTMLElement>('.qits-agents-popover')!;
+      const header = popover.querySelector<HTMLElement>('.qits-agents-popover-header')!;
+      const cards = Array.from(header.querySelectorAll<HTMLElement>('.qits-agents-quota-harness'));
+
+      expect(cards[0].textContent).toContain('Antigravity');
+      expect(cards[0].textContent).toContain('5h');
+      expect(cards[0].textContent).toContain('82% left');
+      expect(cards[0].textContent).toContain('resets 2099-06-15 15:30 UTC');
+      expect(cards[0].textContent).toContain('Weekly');
+      expect(cards[0].textContent).toContain('93% left');
+      expect(cards[0].textContent).toContain('resets 2099-06-20 00:00 UTC');
+      expect(cards[0].textContent).not.toContain('1% left');
+
+      expect(cards[1].textContent).toContain('Claude Code');
+      expect(cards[1].textContent).toContain('Weekly');
+      expect(cards[1].textContent).toContain('100% left');
+      expect(cards[1].textContent).toContain('reset 2020-01-01 09:00 UTC');
+      expect(cards[1].textContent).not.toContain('5h');
+
+      expect(cards[2].textContent).toContain('CODEX');
+      expect(cards[2].textContent).toContain('Not known');
+      expect(cards[2].textContent).not.toMatch(/\d+%/);
+
+      // Zero horizontal overflow inside popover, header, and every harness segment on 360px phone viewport.
+      const popoverRect = popover.getBoundingClientRect();
+      expect(popoverRect.left).toBeGreaterThanOrEqual(0);
+      expect(popoverRect.right).toBeLessThanOrEqual(window.innerWidth + 0.5);
+      expect(popover.scrollWidth).toBeLessThanOrEqual(popover.clientWidth + 1);
+      expect(header.scrollWidth).toBeLessThanOrEqual(header.clientWidth + 1);
+      for (const card of cards) {
+        expect(card.scrollWidth).toBeLessThanOrEqual(card.clientWidth + 1);
+        expect(card.getBoundingClientRect().right).toBeLessThanOrEqual(popoverRect.right + 0.5);
+      }
+
+      // Also verify 320px compact phone width stays free of horizontal overflow.
+      await page.viewport(320, 568);
+      dockRef!.changeDetectorRef.detectChanges();
+      const narrowRect = popover.getBoundingClientRect();
+      expect(narrowRect.right).toBeLessThanOrEqual(window.innerWidth + 0.5);
+      expect(popover.scrollWidth).toBeLessThanOrEqual(popover.clientWidth + 1);
+      expect(header.scrollWidth).toBeLessThanOrEqual(header.clientWidth + 1);
+      for (const card of cards) {
+        expect(card.scrollWidth).toBeLessThanOrEqual(card.clientWidth + 1);
+      }
+
+      // Close, simulate work-queue failure, reopen: popover still lists agents silently with no error.
+      dockEl.querySelector<HTMLButtonElement>('button.qits-agents-close')!.click();
+      dockRef!.changeDetectorRef.detectChanges();
+
+      fetchHandler = async (url) => {
+        if (url.endsWith('/projects/api/work/queue')) {
+          throw new TypeError('CORS blocked');
+        }
+        return jsonResponse({
+          agents: [
+            {
+              agentId: 'desk-phone',
+              workspaceRowId: 60,
+              runState: 'RUNNING',
+              kind: 'PROJECT',
+              name: 'desk',
+              surface: 'project.work',
+              harness: 'AGY',
+              phase: 'READY',
+              projectSlug: 'qits',
+            },
+          ],
+        });
+      };
+
+      dockEl.querySelector<HTMLButtonElement>('button.qits-agents-button')!.click();
+      await vi.waitFor(() => {
+        dockRef!.changeDetectorRef.detectChanges();
+        expect(
+          dockEl.querySelector('button.qits-agent-item-delivery-desk .qits-status-bubble-green'),
+        ).not.toBeNull();
+      });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      dockRef!.changeDetectorRef.detectChanges();
+
+      expect(dockEl.querySelector('.qits-agents-error')).toBeNull();
+      expect(dockEl.querySelector('.qits-agents-action-error')).toBeNull();
+      expect(dockEl.querySelector('.qits-agents-quotas')).toBeNull();
+    } finally {
+      await page.viewport(prevWidth, prevHeight);
+    }
   });
 });
