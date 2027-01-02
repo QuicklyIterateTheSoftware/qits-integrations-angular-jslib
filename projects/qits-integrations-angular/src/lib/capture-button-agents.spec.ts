@@ -788,12 +788,19 @@ describe('QitsCaptureButton Agents Voice Live dock', () => {
       expect(rootEl().querySelector('button.qits-agent-item-refiner')).not.toBeNull();
     });
 
-    expect(fetchCalls).toHaveLength(1);
-    expect(fetchCalls[0].url).toBe(
+    await vi.waitFor(() => {
+      expect(fetchCalls).toHaveLength(2);
+    });
+    const agentsCall = fetchCalls.find((c) => c.url.includes('/workspaces/api/agents'));
+    const queueCall = fetchCalls.find((c) => c.url.includes('/projects/api/work/queue'));
+    expect(agentsCall?.url).toBe(
       'https://workspaces.qits.example.org/workspaces/api/agents?state=ACTIVE',
     );
-    expect(fetchCalls[0].init.credentials).toBe('omit');
-    expect(new Headers(fetchCalls[0].init.headers).get('authorization')).toBe('Bearer tok-1');
+    expect(agentsCall?.init.credentials).toBe('omit');
+    expect(new Headers(agentsCall?.init.headers).get('authorization')).toBe('Bearer tok-1');
+    expect(queueCall?.url).toBe('https://projects.qits.example.org/projects/api/work/queue');
+    expect(queueCall?.init.credentials).toBe('omit');
+    expect(new Headers(queueCall?.init.headers).get('authorization')).toBe('Bearer tok-1');
 
     // Top-level shows offline Ad Hoc (gray + Offline), red Ad Hoc creation entry, red Delivery
     // Desk, and red Refiner in that exact order; workers (Alpha Session, qits-6140) are NOT at the
@@ -1037,6 +1044,9 @@ describe('QitsCaptureButton Agents Voice Live dock', () => {
     let pollCount = 0;
     let resolveStartPost!: (res: Response) => void;
     fetchHandler = async (url, init) => {
+      if (url.endsWith('/projects/api/work/queue')) {
+        return jsonResponse({ settings: { harnesses: [] }, quotas: [] });
+      }
       if (url.endsWith('/projects/api/projects/qits/agents/desk/start')) {
         expect(init.method).toBe('POST');
         expect(init.credentials).toBe('omit');
@@ -1142,6 +1152,9 @@ describe('QitsCaptureButton Agents Voice Live dock', () => {
     let pollCount = 0;
     let resolveStartPost!: (res: Response) => void;
     fetchHandler = async (url, init) => {
+      if (url.endsWith('/projects/api/work/queue')) {
+        return jsonResponse({ settings: { harnesses: [] }, quotas: [] });
+      }
       if (url.endsWith('/projects/api/projects/qits/agents/refiner/start')) {
         expect(init.method).toBe('POST');
         expect(init.credentials).toBe('omit');
@@ -1237,6 +1250,9 @@ describe('QitsCaptureButton Agents Voice Live dock', () => {
     let createPayload: unknown = null;
     let resolveCreate!: (res: Response) => void;
     fetchHandler = async (url, init) => {
+      if (url.endsWith('/projects/api/work/queue')) {
+        return jsonResponse({ settings: { harnesses: [] }, quotas: [] });
+      }
       if (url.endsWith('/workspaces/api/adhoc/agents')) {
         expect(init.method).toBe('POST');
         expect(init.credentials).toBe('omit');
@@ -1354,6 +1370,9 @@ describe('QitsCaptureButton Agents Voice Live dock', () => {
     let resolvePoll2!: (res: Response) => void;
     let resolvePoll3!: (res: Response) => void;
     fetchHandler = async (url) => {
+      if (url.endsWith('/projects/api/work/queue')) {
+        return jsonResponse({ settings: { harnesses: [] }, quotas: [] });
+      }
       if (url.endsWith('/workspaces/api/adhoc/agents')) {
         return jsonResponse({ agentId: 'adhoc-node-poll', host: '   ', workspace: { host: null } });
       }
@@ -1463,6 +1482,9 @@ describe('QitsCaptureButton Agents Voice Live dock', () => {
     let createAttempt = 0;
     let resolveNextPoll: ((res: Response) => void) | null = null;
     fetchHandler = async (url) => {
+      if (url.endsWith('/projects/api/work/queue')) {
+        return jsonResponse({ settings: { harnesses: [] }, quotas: [] });
+      }
       if (url.endsWith('/workspaces/api/adhoc/agents')) {
         createAttempt++;
         if (createAttempt === 1) {
@@ -2027,6 +2049,9 @@ describe('QitsCaptureButton Agents Voice Live dock', () => {
   it('clears Starting state and switches to yellow Unsupported when a started Delivery Desk or Refiner comes up running on an unsupported harness (qits-6195)', async () => {
     let pollCount = 0;
     fetchHandler = async (url) => {
+      if (url.endsWith('/projects/api/work/queue')) {
+        return jsonResponse({ settings: { harnesses: [] }, quotas: [] });
+      }
       if (url.endsWith('/projects/api/projects/qits/agents/desk/start')) {
         return jsonResponse({ name: 'desk' });
       }
@@ -2126,5 +2151,201 @@ describe('QitsCaptureButton Agents Voice Live dock', () => {
     expect(refinerBtn.disabled).toBe(true);
     expect(refinerBtn.textContent).toContain('Unsupported');
     expect(refinerBtn.textContent).not.toContain('Starting');
+  });
+
+  it('renders segmented harness quota left in the popover header, excludes counts: false, handles passed resetsAt and Not known, and refreshes on header Refresh (qits-6199)', async () => {
+    let queueReads = 0;
+    const futureFiveHour = '2099-06-15T15:30:45Z';
+    const futureWeekly = '2099-06-20T00:00:00Z';
+    const passedReset = '2020-01-01T08:15:00Z';
+
+    fetchHandler = async (url) => {
+      if (url.endsWith('/projects/api/work/queue')) {
+        queueReads++;
+        if (queueReads === 1) {
+          return jsonResponse({
+            settings: { harnesses: ['AGY', 'CLAUDE', 'CODEX'] },
+            quotas: [
+              {
+                harness: 'AGY',
+                group: '3p',
+                counts: false,
+                window: 'FIVE_HOUR',
+                usedPercent: 99,
+                resetsAt: futureFiveHour,
+              },
+              {
+                harness: 'AGY',
+                group: 'gemini',
+                counts: true,
+                window: 'WEEKLY',
+                usedPercent: 7.16,
+                resetsAt: futureWeekly,
+              },
+              {
+                harness: 'AGY',
+                group: 'gemini',
+                counts: true,
+                window: 'FIVE_HOUR',
+                usedPercent: 18.84,
+                resetsAt: futureFiveHour,
+              },
+              {
+                harness: 'CLAUDE',
+                counts: true,
+                window: 'WEEKLY',
+                usedPercent: 97,
+                resetsAt: futureWeekly,
+                heldUntil: futureWeekly,
+              },
+              {
+                harness: 'CODEX',
+                group: 'unused',
+                counts: false,
+                window: 'FIVE_HOUR',
+                usedPercent: 40,
+                resetsAt: futureFiveHour,
+              },
+            ],
+          });
+        }
+        return jsonResponse({
+          settings: { harnesses: ['AGY', 'CLAUDE'] },
+          quotas: [
+            {
+              harness: 'AGY',
+              group: 'gemini',
+              counts: true,
+              window: 'FIVE_HOUR',
+              usedPercent: 85,
+              resetsAt: passedReset,
+            },
+          ],
+        });
+      }
+      return jsonResponse({ agents: [] });
+    };
+
+    mount({ pageHref: 'https://qits.example.org/' });
+    await openPopover();
+
+    await vi.waitFor(() => {
+      fixture!.detectChanges();
+      expect(rootEl().querySelectorAll('.qits-agents-quota-harness')).toHaveLength(3);
+    });
+
+    const header = rootEl().querySelector<HTMLElement>('.qits-agents-popover-header')!;
+    const cards = Array.from(header.querySelectorAll<HTMLElement>('.qits-agents-quota-harness'));
+    expect(cards.map((c) => c.getAttribute('data-harness'))).toEqual(['AGY', 'CLAUDE', 'CODEX']);
+
+    // Antigravity: 5h before Weekly, counts: false (99% used -> 1% left) excluded.
+    const agyLimits = Array.from(
+      cards[0].querySelectorAll<HTMLElement>('.qits-agents-quota-limit'),
+    );
+    expect(cards[0].querySelector('.qits-agents-quota-harness-name')?.textContent?.trim()).toBe(
+      'Antigravity',
+    );
+    expect(agyLimits).toHaveLength(2);
+    expect(agyLimits[0].textContent).toContain('5h');
+    expect(agyLimits[0].textContent).toContain('82% left');
+    expect(agyLimits[0].textContent).toContain('resets 2099-06-15 15:30 UTC');
+    expect(agyLimits[0].classList.contains('qits-agents-quota-limit-low')).toBe(false);
+    expect(agyLimits[1].textContent).toContain('Weekly');
+    expect(agyLimits[1].textContent).toContain('93% left');
+    expect(agyLimits[1].textContent).toContain('resets 2099-06-20 00:00 UTC');
+    expect(cards[0].textContent).not.toContain('1% left');
+
+    // Claude Code: only Weekly reported (never fabricates 5h), highlighted as low/held.
+    const claudeLimits = Array.from(
+      cards[1].querySelectorAll<HTMLElement>('.qits-agents-quota-limit'),
+    );
+    expect(cards[1].querySelector('.qits-agents-quota-harness-name')?.textContent?.trim()).toBe(
+      'Claude Code',
+    );
+    expect(claudeLimits).toHaveLength(1);
+    expect(claudeLimits[0].textContent).toContain('Weekly');
+    expect(claudeLimits[0].textContent).toContain('3% left');
+    expect(claudeLimits[0].textContent).toContain('resets 2099-06-20 00:00 UTC');
+    expect(claudeLimits[0].classList.contains('qits-agents-quota-limit-low')).toBe(true);
+    expect(cards[1].textContent).not.toContain('5h');
+
+    // CODEX: only counts: false entry -> Not known, never a number.
+    expect(cards[2].querySelector('.qits-agents-quota-harness-name')?.textContent?.trim()).toBe(
+      'CODEX',
+    );
+    expect(cards[2].querySelectorAll('.qits-agents-quota-limit')).toHaveLength(0);
+    expect(cards[2].querySelector('.qits-agents-quota-unknown')?.textContent?.trim()).toBe(
+      'Not known',
+    );
+    expect(cards[2].textContent).not.toMatch(/\d+%/);
+
+    // Header Refresh reloads both agents and work-queue quotas; passed resetsAt shows 100% left.
+    rootEl().querySelector<HTMLButtonElement>('button.qits-agents-refresh')!.click();
+    await vi.waitFor(() => {
+      fixture!.detectChanges();
+      expect(rootEl().querySelectorAll('.qits-agents-quota-harness')).toHaveLength(2);
+    });
+    expect(queueReads).toBe(2);
+
+    const refreshedCards = Array.from(
+      header.querySelectorAll<HTMLElement>('.qits-agents-quota-harness'),
+    );
+    expect(refreshedCards[0].textContent).toContain('5h');
+    expect(refreshedCards[0].textContent).toContain('100% left');
+    expect(refreshedCards[0].textContent).toContain('reset 2020-01-01 08:15 UTC');
+    expect(refreshedCards[0].textContent).not.toContain('15% left');
+
+    expect(refreshedCards[1].querySelector('.qits-agents-quota-unknown')?.textContent?.trim()).toBe(
+      'Not known',
+    );
+    expect(refreshedCards[1].textContent).not.toMatch(/\d+%/);
+  });
+
+  it('fails silently when GET /projects/api/work/queue errors so the popover still opens and lists agents normally (qits-6199)', async () => {
+    for (const failure of [
+      async () => new Response('forbidden', { status: 403 }),
+      async () => new Response('server error', { status: 500 }),
+      async () => {
+        throw new TypeError('Failed to fetch');
+      },
+      async () => new Response('not-json', { status: 200 }),
+    ]) {
+      fixture?.destroy();
+      TestBed.resetTestingModule();
+      fetchCalls = [];
+      fetchHandler = async (url) => {
+        if (url.endsWith('/projects/api/work/queue')) {
+          return failure();
+        }
+        return jsonResponse({
+          agents: [
+            {
+              agentId: 'desk-ok',
+              workspaceRowId: 10,
+              runState: 'RUNNING',
+              kind: 'PROJECT',
+              name: 'desk',
+              surface: 'project.work',
+              harness: 'AGY',
+              phase: 'READY',
+              projectSlug: 'qits',
+            },
+          ],
+        });
+      };
+
+      mount({ pageHref: 'https://qits.example.org/' });
+      await openPopover();
+      // Give the parallel queue request a microtask turn to settle.
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      fixture!.detectChanges();
+
+      expect(rootEl().querySelector('.qits-agents-error')).toBeNull();
+      expect(rootEl().querySelector('.qits-agents-action-error')).toBeNull();
+      expect(rootEl().querySelector('.qits-agents-quotas')).toBeNull();
+      expect(
+        rootEl().querySelector('button.qits-agent-item-delivery-desk .qits-status-bubble-green'),
+      ).not.toBeNull();
+    }
   });
 });
