@@ -14,6 +14,12 @@ import {
 } from './capture-button.component';
 import { resetCaptureForTesting, setCaptureRelay } from './capture-config';
 import {
+  QITS_ELEMENT_SHARE,
+  type QitsElementShareHandler,
+  type QitsElementShareRequest,
+} from './element-share';
+import { captureScreenshot } from './screenshot-capture';
+import {
   QITS_WEB_SOCKET,
   WEB_SOCKET_CLOSED,
   WEB_SOCKET_CONNECTING,
@@ -142,6 +148,7 @@ describe('QitsCaptureButton Agents dock in Chromium (qits-6140, qits-6151, qits-
   let terminalSockets: BrowserFakeTerminalSocket[];
   let engines: BrowserFakeAudioEngine[];
   let fetchHandler: (url: string, init: RequestInit) => Promise<Response>;
+  let lastShareRequest: QitsElementShareRequest | null = null;
 
   function jsonResponse(body: unknown, status = 200): Response {
     return new Response(JSON.stringify(body), {
@@ -154,6 +161,7 @@ describe('QitsCaptureButton Agents dock in Chromium (qits-6140, qits-6151, qits-
     audioSockets = [];
     terminalSockets = [];
     engines = [];
+    lastShareRequest = null;
     setCaptureRelay({
       ingestUrl: INGEST_URL,
       resourceAttributes: { 'qits.project.slug': 'qits' },
@@ -212,6 +220,17 @@ describe('QitsCaptureButton Agents dock in Chromium (qits-6140, qits-6151, qits-
           },
         },
         {
+          provide: QITS_ELEMENT_SHARE,
+          useValue: {
+            listTargets: async () => [{ id: 'agy-live', label: 'Browser Voice Agent' }],
+            preferredTargetId: () => 'agy-live',
+            send: async (req: QitsElementShareRequest) => {
+              lastShareRequest = req;
+              return { summary: 'Sent to Browser Voice Agent' };
+            },
+          } satisfies QitsElementShareHandler,
+        },
+        {
           provide: QITS_AGENT_AUDIO_ENGINE_FACTORY,
           useValue: () => {
             const engine = new BrowserFakeAudioEngine();
@@ -262,10 +281,12 @@ describe('QitsCaptureButton Agents dock in Chromium (qits-6140, qits-6151, qits-
     expect(dockEl.hasAttribute('data-qits-pick-overlay')).toBe(true);
 
     const agentsBtn = dockEl.querySelector<HTMLButtonElement>('button.qits-agents-button')!;
-    const cameraBtn = dockEl.querySelector<HTMLButtonElement>('button.qits-capture-button')!;
+    const cameraBtn = dockEl.querySelector<HTMLButtonElement>(
+      'button.qits-capture-button:not(.qits-element-share-button)',
+    )!;
     expect(agentsBtn).not.toBeNull();
     expect(cameraBtn).not.toBeNull();
-    expect(dockEl.querySelectorAll('button.qits-capture-button')).toHaveLength(1);
+    expect(dockEl.querySelectorAll('button.qits-capture-button')).toHaveLength(2);
 
     // Agents button is stacked directly above the camera button in the bottom-left dock.
     const agentsRect = agentsBtn.getBoundingClientRect();
@@ -286,7 +307,8 @@ describe('QitsCaptureButton Agents dock in Chromium (qits-6140, qits-6151, qits-
       expect(dockEl.querySelector('button.qits-all-agents-trigger')).not.toBeNull();
     });
     const popover = dockEl.querySelector<HTMLElement>('.qits-agents-popover')!;
-    expect(popover.hasAttribute('data-qits-pick-overlay')).toBe(true);
+    expect(popover.hasAttribute('data-qits-pickable')).toBe(true);
+    expect(popover.hasAttribute('data-qits-pick-overlay')).toBe(false);
     expect(router.url).toBe(urlBefore);
 
     // Worker agent is in the All agents submenu, not at top level.
@@ -299,7 +321,7 @@ describe('QitsCaptureButton Agents dock in Chromium (qits-6140, qits-6151, qits-
 
     const submenu = dockEl.querySelector<HTMLElement>('#qits-all-agents-submenu')!;
     expect(submenu).not.toBeNull();
-    expect(submenu.hasAttribute('data-qits-pick-overlay')).toBe(true);
+    expect(submenu.hasAttribute('data-qits-pick-overlay')).toBe(false);
 
     // On desktop viewport (>= 640px), the submenu renders as a side flyout to the right of the popover.
     if (window.innerWidth >= 640) {
@@ -911,5 +933,192 @@ describe('QitsCaptureButton Agents dock in Chromium (qits-6140, qits-6151, qits-
     audioSockets[0].open();
     dockRef!.changeDetectorRef.detectChanges();
     expect(TestBed.inject(QitsAgentVoiceService).activeAgentId()).toBe('adhoc-agy-running');
+  });
+
+  it('picks Agents popover and All agents submenu elements with accurate screenshots (qits-6202)', async () => {
+    const startCalls: string[] = [];
+    fetchHandler = async (url) => {
+      if (url.includes('/start') || url.endsWith('/adhoc/agents')) {
+        startCalls.push(url);
+      }
+      return jsonResponse({
+        agents: [
+          {
+            agentId: 'adhoc-green',
+            workspaceRowId: 11,
+            runState: 'RUNNING',
+            kind: 'ADHOC',
+            adhoc: true,
+            harness: 'AGY',
+            phase: 'READY',
+            host: 'ws-proof',
+            displayName: 'Green AdHoc',
+            projectSlug: 'qits',
+          },
+          {
+            agentId: 'worker-sub-1',
+            workspaceRowId: 22,
+            runState: 'RUNNING',
+            kind: 'WORKER',
+            surface: 'project.agent',
+            harness: 'AGY',
+            entityId: 'qits-6202',
+            projectSlug: 'qits',
+          },
+        ],
+      });
+    };
+
+    const decodePixels = async (base64: string) => {
+      const img = document.createElement('img');
+      img.src = `data:image/png;base64,${base64}`;
+      await img.decode();
+      const canvas = document.createElement('canvas');
+      canvas.width = img.naturalWidth;
+      canvas.height = img.naturalHeight;
+      const ctx = canvas.getContext('2d')!;
+      ctx.drawImage(img, 0, 0);
+      return {
+        width: canvas.width,
+        height: canvas.height,
+        data: ctx.getImageData(0, 0, canvas.width, canvas.height).data,
+      };
+    };
+
+    const dockEl = mountDock();
+    dockEl.querySelector<HTMLButtonElement>('button.qits-agents-button')!.click();
+    await vi.waitFor(() => {
+      dockRef!.changeDetectorRef.detectChanges();
+      expect(dockEl.querySelector('button.qits-agent-item-adhoc')).not.toBeNull();
+    });
+
+    // Start element picker while Agents popover is open.
+    const shareBtn = dockEl.querySelector<HTMLButtonElement>('button.qits-element-share-button')!;
+    shareBtn.click();
+    dockRef!.changeDetectorRef.detectChanges();
+    expect(dockEl.querySelector('.qits-agents-popover')).not.toBeNull();
+
+    // Picker chrome (overlay + hint) and dock buttons cannot be picked.
+    const pickerOverlays = Array.from(
+      document.querySelectorAll<HTMLElement>('body > [data-qits-pick-overlay]'),
+    ).filter((el) => el !== dockEl);
+    expect(pickerOverlays).toHaveLength(2);
+    const [highlightEl, hintEl] = pickerOverlays;
+
+    hintEl.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+    dockEl
+      .querySelector<HTMLButtonElement>('button.qits-agents-button')!
+      .dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+    expect(shareBtn.classList.contains('qits-capture-picking')).toBe(true);
+
+    // Highlight and pick the green Ad Hoc agent row.
+    const adhocRow = dockEl.querySelector<HTMLButtonElement>('button.qits-agent-item-adhoc')!;
+    const rowRect = adhocRow.getBoundingClientRect();
+    adhocRow.dispatchEvent(new MouseEvent('mousemove', { bubbles: true }));
+    expect(highlightEl.style.display).toBe('block');
+    expect(Math.abs(parseFloat(highlightEl.style.left) - rowRect.left)).toBeLessThanOrEqual(1);
+    expect(Math.abs(parseFloat(highlightEl.style.top) - rowRect.top)).toBeLessThanOrEqual(1);
+
+    adhocRow.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+    await vi.waitFor(() => {
+      dockRef!.changeDetectorRef.detectChanges();
+      expect(dockEl.querySelector('.qits-element-share-dialog')).not.toBeNull();
+    });
+    expect(audioSockets).toHaveLength(0);
+    expect(engines).toHaveLength(0);
+    expect(startCalls).toHaveLength(0);
+
+    // Send so we can inspect the real captured PNG screenshot of the agent row.
+    dockEl.querySelector<HTMLButtonElement>('button.qits-element-share-send')!.click();
+    await vi.waitFor(() => {
+      dockRef!.changeDetectorRef.detectChanges();
+      expect(lastShareRequest).not.toBeNull();
+    });
+    const rowPixels = await decodePixels(lastShareRequest!.screenshot.dataBase64);
+    expect(rowPixels.width).toBeGreaterThan(20);
+    expect(rowPixels.height).toBeGreaterThan(10);
+    // Verify dark popover surface (#1f2937 = rgb(31, 41, 55)) AND green status bubble pixels render.
+    let darkBgCount = 0;
+    let greenBubbleCount = 0;
+    for (let i = 0; i < rowPixels.data.length; i += 4) {
+      const [r, g, b, a] = [
+        rowPixels.data[i],
+        rowPixels.data[i + 1],
+        rowPixels.data[i + 2],
+        rowPixels.data[i + 3],
+      ];
+      if (a > 200 && r >= 20 && r <= 45 && g >= 30 && g <= 55 && b >= 45 && b <= 70) {
+        darkBgCount++;
+      }
+      if (a > 200 && g > 150 && g > r + 40) {
+        greenBubbleCount++;
+      }
+    }
+    expect(darkBgCount).toBeGreaterThan(50);
+    expect(greenBubbleCount).toBeGreaterThan(5);
+
+    // Open "All agents" submenu (hover while picking on desktop >= 640px, or click-open before
+    // starting the picker on narrow viewports) and pick a submenu entry.
+    lastShareRequest = null;
+    if (window.innerWidth >= 640) {
+      shareBtn.click();
+      dockRef!.changeDetectorRef.detectChanges();
+      const allAgentsGroup = dockEl.querySelector<HTMLElement>('.qits-all-agents-group')!;
+      allAgentsGroup.dispatchEvent(new MouseEvent('mouseenter'));
+      dockRef!.changeDetectorRef.detectChanges();
+    } else {
+      dockEl.querySelector<HTMLButtonElement>('button.qits-all-agents-trigger')!.click();
+      dockRef!.changeDetectorRef.detectChanges();
+      shareBtn.click();
+      dockRef!.changeDetectorRef.detectChanges();
+    }
+    const submenuItem = dockEl.querySelector<HTMLButtonElement>('button.qits-all-agent-item')!;
+    expect(submenuItem).not.toBeNull();
+
+    submenuItem.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+    await vi.waitFor(() => {
+      dockRef!.changeDetectorRef.detectChanges();
+      expect(dockEl.querySelector('.qits-element-share-dialog')).not.toBeNull();
+    });
+    expect(audioSockets).toHaveLength(0);
+    expect(engines).toHaveLength(0);
+    dockEl.querySelector<HTMLButtonElement>('button.qits-element-share-send')!.click();
+    await vi.waitFor(() => {
+      dockRef!.changeDetectorRef.detectChanges();
+      expect(lastShareRequest).not.toBeNull();
+    });
+    expect(lastShareRequest!.screenshot.width).toBeGreaterThan(20);
+    expect(lastShareRequest!.screenshot.height).toBeGreaterThan(10);
+
+    // Full-page camera screenshot includes the open Agents popover at its viewport position while
+    // excluding the dock buttons.
+    const popoverRect = dockEl
+      .querySelector<HTMLElement>('.qits-agents-popover')!
+      .getBoundingClientRect();
+    const fullShot = await captureScreenshot(document);
+    expect(fullShot).toBeDefined();
+    const fullImg = await decodePixels(fullShot!.dataBase64);
+    const px = Math.round(popoverRect.left + 20);
+    const py = Math.round(popoverRect.top + 12);
+    const idx = (py * fullImg.width + px) * 4;
+    expect(fullImg.data[idx + 3]).toBe(255);
+    expect(fullImg.data[idx]).toBeLessThan(65);
+    expect(fullImg.data[idx + 1]).toBeLessThan(75);
+    expect(fullImg.data[idx + 2]).toBeLessThan(90);
+
+    // Escape while picking ends only the picker and leaves popover + submenu open.
+    shareBtn.click();
+    dockRef!.changeDetectorRef.detectChanges();
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }));
+    await vi.waitFor(() => {
+      dockRef!.changeDetectorRef.detectChanges();
+      expect(shareBtn.classList.contains('qits-capture-picking')).toBe(false);
+    });
+    expect(dockEl.querySelector('.qits-agents-popover')).not.toBeNull();
+
+    // Outside click when idle closes the popover.
+    document.body.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
+    dockRef!.changeDetectorRef.detectChanges();
+    expect(dockEl.querySelector('.qits-agents-popover')).toBeNull();
   });
 });

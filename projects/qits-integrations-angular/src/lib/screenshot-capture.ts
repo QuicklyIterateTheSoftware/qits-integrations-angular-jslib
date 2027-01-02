@@ -168,6 +168,21 @@ export async function captureScreenshot(
     if (scrollX !== 0 || scrollY !== 0) {
       const body = importedRoot.querySelector('body');
       if (body) {
+        // Keep promoted `position: fixed` popovers pinned to viewport coordinates when `body`
+        // receives a scroll-offset `transform` (which would otherwise become their fixed CB).
+        for (const child of Array.from(body.children)) {
+          if (child.hasAttribute('data-qits-pickable')) {
+            importedRoot.appendChild(child);
+          }
+        }
+        for (const el of Array.from(body.querySelectorAll('[data-qits-pickable]'))) {
+          if (
+            !el.parentElement?.closest('[data-qits-pickable]') &&
+            /(?:^|;)\s*position\s*:\s*fixed\b/i.test(el.getAttribute('style') ?? '')
+          ) {
+            importedRoot.appendChild(el);
+          }
+        }
         const existing = body.getAttribute('style') ?? '';
         const sep = existing && !existing.trimEnd().endsWith(';') ? '; ' : '';
         body.setAttribute(

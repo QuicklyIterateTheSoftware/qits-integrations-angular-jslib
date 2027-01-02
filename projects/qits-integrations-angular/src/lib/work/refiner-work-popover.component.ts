@@ -32,11 +32,8 @@ import {
 @Component({
   selector: 'qits-refiner-work-popover',
   changeDetection: ChangeDetectionStrategy.OnPush,
-  host: {
-    'data-qits-pick-overlay': '',
-  },
   template: `
-    <div class="qits-work-popover" data-qits-pick-overlay="" role="region" aria-label="Work">
+    <div class="qits-work-popover" data-qits-pickable="" role="region" aria-label="Work">
       <div class="qits-work-popover-header">
         <span class="qits-work-popover-title">Work</span>
         <div class="qits-work-popover-actions">

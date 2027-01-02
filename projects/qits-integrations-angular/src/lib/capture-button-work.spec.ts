@@ -9,6 +9,7 @@ import {
   setRefinerWorkPopoverLoaderForTesting,
 } from './capture-button.component';
 import { resetCaptureForTesting, setCaptureRelay } from './capture-config';
+import { QITS_ELEMENT_SHARE, type QitsElementShareHandler } from './element-share';
 import { QitsBearerFetch } from './sign-in/bearer-fetch';
 import { provideQitsBearerSignIn } from './sign-in/provide-qits-bearer-sign-in';
 import { QITS_SIGN_IN_FETCH, QitsTokens } from './sign-in/qits-tokens';
@@ -282,6 +283,7 @@ describe('QitsCaptureButton Refiner Work dock (qits-6152)', () => {
     resourceAttributes?: Record<string, string>;
     withBearer?: boolean;
     toastTimeoutMs?: number;
+    elementShare?: QitsElementShareHandler;
   }): ComponentFixture<QitsCaptureButton> {
     const pageHref = options.pageHref ?? 'https://app.shop.example.org/orders';
     const parsedPage = new URL(pageHref);
@@ -314,6 +316,9 @@ describe('QitsCaptureButton Refiner Work dock (qits-6152)', () => {
     ];
     if (options.toastTimeoutMs !== undefined) {
       providers.push({ provide: CAPTURE_TOAST_TIMEOUT_MS, useValue: options.toastTimeoutMs });
+    }
+    if (options.elementShare) {
+      providers.push({ provide: QITS_ELEMENT_SHARE, useValue: options.elementShare });
     }
 
     if (options.withBearer !== false) {
@@ -706,7 +711,8 @@ describe('QitsCaptureButton Refiner Work dock (qits-6152)', () => {
 
     const shell = rootEl().querySelector<HTMLElement>('.qits-work-popover')!;
     expect(shell).not.toBeNull();
-    expect(shell.hasAttribute('data-qits-pick-overlay')).toBe(true);
+    expect(shell.hasAttribute('data-qits-pickable')).toBe(true);
+    expect(shell.hasAttribute('data-qits-pick-overlay')).toBe(false);
     expect(shell.querySelector('.qits-work-status')?.textContent).toContain('Loading work');
 
     rejectChunk(new Error('Work chunk failed'));
@@ -1189,5 +1195,111 @@ describe('QitsCaptureButton Refiner Work dock (qits-6152)', () => {
       fixture!.detectChanges();
       expect(rootEl().querySelector('.qits-work-dialog-backdrop')).toBeNull();
     });
+  });
+
+  it('keeps Work popover open on picker/camera start, picks a Work row without opening its dialog, and leaves Work dialog unpickable (qits-6202)', async () => {
+    const originalDecode = HTMLImageElement.prototype.decode;
+    const originalGetContext = HTMLCanvasElement.prototype.getContext;
+    const originalToDataURL = HTMLCanvasElement.prototype.toDataURL;
+    const originalCreateObjectURL = URL.createObjectURL;
+    const originalRevokeObjectURL = URL.revokeObjectURL;
+
+    HTMLImageElement.prototype.decode = vi.fn().mockResolvedValue(undefined);
+    HTMLCanvasElement.prototype.getContext = vi.fn().mockReturnValue({
+      scale: vi.fn(),
+      fillRect: vi.fn(),
+      drawImage: vi.fn(),
+      fillStyle: '',
+    }) as unknown as typeof HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.toDataURL = vi
+      .fn()
+      .mockReturnValue('data:image/png;base64,iVBORw0KGgo=');
+    URL.createObjectURL = vi.fn().mockReturnValue('blob:mock-work-preview');
+    URL.revokeObjectURL = vi.fn();
+
+    const elementShare: QitsElementShareHandler = {
+      listTargets: async () => [{ id: 'agent-1', label: 'Alpha Agent' }],
+      preferredTargetId: () => 'agent-1',
+      send: async () => ({ summary: 'Sent' }),
+    };
+
+    try {
+      mount({ pageHref: 'https://app.shop.example.org/orders', elementShare });
+      await openWorkPopover();
+
+      const popover = rootEl().querySelector<HTMLElement>('.qits-work-popover')!;
+      expect(popover.hasAttribute('data-qits-pickable')).toBe(true);
+      expect(popover.hasAttribute('data-qits-pick-overlay')).toBe(false);
+
+      // Starting element picker leaves Work popover open.
+      const shareBtn = rootEl().querySelector<HTMLButtonElement>(
+        'button.qits-element-share-button',
+      )!;
+      shareBtn.click();
+      fixture!.detectChanges();
+      expect(rootEl().querySelector('.qits-work-popover')).not.toBeNull();
+      expect(shareBtn.classList.contains('qits-capture-picking')).toBe(true);
+
+      // Picking a Work item resolves to element-share preview without opening .qits-work-dialog-backdrop.
+      const workItem = rootEl().querySelector<HTMLButtonElement>('button.qits-work-item')!;
+      workItem.getBoundingClientRect = () =>
+        ({
+          left: 120,
+          top: 120,
+          right: 360,
+          bottom: 164,
+          width: 240,
+          height: 44,
+          x: 120,
+          y: 120,
+          toJSON: () => ({}),
+        }) as DOMRect;
+      workItem.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+
+      await vi.waitFor(() => {
+        fixture!.detectChanges();
+        expect(rootEl().querySelector('.qits-element-share-dialog')).not.toBeNull();
+      });
+      expect(rootEl().querySelector('.qits-work-dialog-backdrop')).toBeNull();
+      expect(fetchCalls.filter((c) => c.url.endsWith('/projects/api/work/shop-12'))).toHaveLength(
+        0,
+      );
+
+      rootEl().querySelector<HTMLButtonElement>('button.qits-element-share-cancel')!.click();
+      fixture!.detectChanges();
+      expect(rootEl().querySelector('.qits-work-popover')).not.toBeNull();
+
+      // Camera capture keeps Work popover open; Escape cancels only picker and leaves Work popover open.
+      const cameraBtn = rootEl().querySelector<HTMLButtonElement>(
+        'button.qits-capture-button:not(.qits-element-share-button)',
+      )!;
+      cameraBtn.click();
+      fixture!.detectChanges();
+      expect(cameraBtn.classList.contains('qits-capture-picking')).toBe(true);
+      expect(rootEl().querySelector('.qits-work-popover')).not.toBeNull();
+
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }));
+      await vi.waitFor(() => {
+        fixture!.detectChanges();
+        expect(cameraBtn.classList.contains('qits-capture-picking')).toBe(false);
+      });
+      expect(rootEl().querySelector('.qits-work-popover')).not.toBeNull();
+
+      // Without a running picker, clicking outside still closes Work popover.
+      document.body.dispatchEvent(new Event('pointerdown', { bubbles: true, cancelable: true }));
+      fixture!.detectChanges();
+      expect(rootEl().querySelector('.qits-work-popover')).toBeNull();
+    } finally {
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }));
+      if (originalDecode) {
+        HTMLImageElement.prototype.decode = originalDecode;
+      } else {
+        delete (HTMLImageElement.prototype as Partial<HTMLImageElement>).decode;
+      }
+      HTMLCanvasElement.prototype.getContext = originalGetContext;
+      HTMLCanvasElement.prototype.toDataURL = originalToDataURL;
+      URL.createObjectURL = originalCreateObjectURL;
+      URL.revokeObjectURL = originalRevokeObjectURL;
+    }
   });
 });

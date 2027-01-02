@@ -312,8 +312,12 @@ function pickable(target: EventTarget | null): Element | null {
   return element && !isOverlay(element) ? element : null;
 }
 
-/** True when the element sits within the picker's own chrome or the capture button. */
+/**
+ * True when the element sits within unpickable overlay chrome (the picker's own chrome, dock
+ * buttons, or modal dialogs) rather than a pickable popover nested inside it.
+ */
 function isOverlay(target: EventTarget | null): boolean {
   const element = asElement(target);
-  return element !== null && element.closest('[data-qits-pick-overlay]') !== null;
+  const nearest = element?.closest('[data-qits-pick-overlay], [data-qits-pickable]') ?? null;
+  return nearest !== null && nearest.hasAttribute('data-qits-pick-overlay');
 }

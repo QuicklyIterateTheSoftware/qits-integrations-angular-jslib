@@ -40,13 +40,10 @@ type AdhocCreatePhase = 'idle' | 'creating' | 'starting';
 @Component({
   selector: 'qits-agents-voice-popover',
   changeDetection: ChangeDetectionStrategy.OnPush,
-  host: {
-    'data-qits-pick-overlay': '',
-  },
   template: `
     <div
       class="qits-agents-popover"
-      data-qits-pick-overlay=""
+      data-qits-pickable=""
       role="region"
       aria-label="Voice Live agents"
     >
@@ -399,7 +396,6 @@ type AdhocCreatePhase = 'idle' | 'creating' | 'starting';
               #allAgentsSubmenu
               id="qits-all-agents-submenu"
               class="qits-all-agents-submenu"
-              data-qits-pick-overlay=""
               role="region"
               aria-label="All active agents"
               (keydown)="onAllAgentsSubmenuKeydown($event)"
@@ -923,6 +919,7 @@ export class QitsAgentsVoicePopover implements OnInit {
   readonly projectSlug = input<string>('qits');
   readonly closePopover = input<() => void>();
   readonly registerEscapeHandler = input<((handler: (() => boolean) | null) => void) | undefined>();
+  readonly isCapturing = input<(() => boolean) | undefined>();
 
   protected readonly voice = inject(QitsAgentVoiceService);
   private readonly bearerFetch = inject(QitsBearerFetch, { optional: true });
@@ -1424,13 +1421,13 @@ export class QitsAgentsVoicePopover implements OnInit {
   }
 
   protected onSubmenuMouseLeave(): void {
-    if (!this.allAgentsOpen() || this.submenuOpenedByClick) {
+    if (!this.allAgentsOpen() || this.submenuOpenedByClick || this.isCapturing()?.()) {
       return;
     }
     this.clearSubmenuCloseTimer();
     this.submenuCloseTimer = setTimeout(() => {
       this.submenuCloseTimer = null;
-      if (this.destroyed || this.submenuOpenedByClick) {
+      if (this.destroyed || this.submenuOpenedByClick || this.isCapturing()?.()) {
         return;
       }
       this.allAgentsOpen.set(false);

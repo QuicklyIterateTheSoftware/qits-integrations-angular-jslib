@@ -281,13 +281,47 @@ interface FreezeContext {
 }
 
 function freezeInto(orig: Element, clone: Element, ctx: FreezeContext): void {
-  // Not-the-page's-content: the capture button and picker overlays (both marked), inert scripts.
-  if (orig.hasAttribute('data-qits-pick-overlay') || orig.tagName.toUpperCase() === 'SCRIPT') {
+  if (orig.tagName.toUpperCase() === 'SCRIPT') {
     clone.remove();
     return;
   }
   if (ctx.skip && orig === ctx.skip) {
     clone.replaceWith(clone.ownerDocument.createComment('qits-picked-subtree'));
+    return;
+  }
+  // Not-the-page's-content: drop unpickable chrome (`data-qits-pick-overlay`), unless it hosts
+  // open pickable integration popovers (`data-qits-pickable`), which are promoted in place.
+  if (orig.hasAttribute('data-qits-pick-overlay')) {
+    const pickableRoots = findTopLevelPickableDescendants(orig);
+    if (pickableRoots.length === 0) {
+      clone.remove();
+      return;
+    }
+    const promotedClones = pickableRoots.map((root) => root.cloneNode(true) as Element);
+    clone.replaceWith(...promotedClones);
+    const freezePromoted = (index: number): void => {
+      const pickableOrig = pickableRoots[index];
+      const pickableClone = promotedClones[index];
+      freezeInto(pickableOrig, pickableClone, ctx);
+      if (pickableClone.parentNode !== null) {
+        anchorPromotedPickable(pickableOrig, pickableClone, orig, ctx.view);
+      }
+    };
+    if (ctx.pickedAncestors) {
+      const pickedIndex = pickableRoots.findIndex((root) => ctx.pickedAncestors!.has(root));
+      if (pickedIndex >= 0) {
+        freezePromoted(pickedIndex);
+        for (let i = 0; i < pickableRoots.length; i++) {
+          if (i !== pickedIndex) {
+            freezePromoted(i);
+          }
+        }
+        return;
+      }
+    }
+    for (let i = 0; i < pickableRoots.length; i++) {
+      freezePromoted(i);
+    }
     return;
   }
   if (ctx.spent >= ctx.budget) {
@@ -333,6 +367,79 @@ function freezeInto(orig: Element, clone: Element, ctx: FreezeContext): void {
   }
   for (let i = 0; i < origChildren.length; i++) {
     freezeInto(origChildren[i], cloneChildren[i], ctx);
+  }
+}
+
+function findTopLevelPickableDescendants(orig: Element): Element[] {
+  if (!orig.querySelector('[data-qits-pickable]')) {
+    return [];
+  }
+  const roots: Element[] = [];
+  const walk = (parent: Element): void => {
+    for (const child of Array.from(parent.children)) {
+      if (child.tagName.toUpperCase() === 'SCRIPT') {
+        continue;
+      }
+      if (
+        child.hasAttribute('data-qits-pickable') &&
+        !child.hasAttribute('data-qits-pick-overlay')
+      ) {
+        roots.push(child);
+        continue;
+      }
+      walk(child);
+    }
+  };
+  walk(orig);
+  return roots;
+}
+
+function anchorPromotedPickable(
+  orig: Element,
+  clone: Element,
+  droppedOverlay: Element,
+  view: Window,
+): void {
+  const overrides: string[] = [];
+  const rect = orig.getBoundingClientRect();
+  if (
+    Number.isFinite(rect.left) &&
+    Number.isFinite(rect.top) &&
+    rect.width > 0 &&
+    rect.height > 0
+  ) {
+    overrides.push(
+      'position: fixed',
+      `left: ${rect.left}px`,
+      `top: ${rect.top}px`,
+      'right: auto',
+      'bottom: auto',
+      'margin: 0',
+    );
+  }
+  const ownZIndex = view.getComputedStyle(orig).zIndex.trim();
+  if (!ownZIndex || ownZIndex === 'auto') {
+    let highestZ: number | null = null;
+    for (let cur = orig.parentElement; cur; cur = cur.parentElement) {
+      const z = view.getComputedStyle(cur).zIndex.trim();
+      if (/^-?\d+$/.test(z)) {
+        const parsed = Number(z);
+        if (highestZ === null || parsed > highestZ) {
+          highestZ = parsed;
+        }
+      }
+      if (cur === droppedOverlay) {
+        break;
+      }
+    }
+    if (highestZ !== null) {
+      overrides.push(`z-index: ${highestZ}`);
+    }
+  }
+  if (overrides.length > 0) {
+    const existing = clone.getAttribute('style') ?? '';
+    const sep = existing && !existing.trimEnd().endsWith(';') ? '; ' : '';
+    clone.setAttribute('style', `${existing}${sep}${overrides.join('; ')}`);
   }
 }
 

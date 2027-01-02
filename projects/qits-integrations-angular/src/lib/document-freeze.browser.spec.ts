@@ -347,6 +347,91 @@ describe('freezeDocument', () => {
     expect(frozen.html).toContain('[redacted]');
     expect(frozen.html).toContain('visible');
   });
+
+  it('promotes [data-qits-pickable] descendants from [data-qits-pick-overlay] with fixed viewport anchoring and inherited z-index while dropping overlay chrome (qits-6202)', async () => {
+    const iframe = await frameWith(
+      '<style>' +
+        'body { margin: 0; }' +
+        '.dock-host { position: fixed; left: 16px; bottom: 16px; z-index: 2147483000; }' +
+        '.dock-inner { position: relative; }' +
+        '.popover { position: absolute; left: 0; bottom: 52px; width: 200px; height: 90px; background: rgb(31, 41, 55); color: rgb(249, 250, 251); }' +
+        '.explicit-z { position: absolute; left: 220px; bottom: 52px; width: 80px; height: 40px; z-index: 500; background: rgb(17, 24, 39); }' +
+        '.dock-btn { width: 44px; height: 44px; }' +
+        '</style>' +
+        '<main><p>Page body</p></main>' +
+        '<div class="dock-host" data-qits-pick-overlay="">' +
+        '  <div class="dock-inner">' +
+        '    <div id="pop" class="popover" data-qits-pickable="">' +
+        '      <button id="row">Refiner</button>' +
+        '      <div data-qits-pick-overlay="">nested-overlay-chrome</div>' +
+        '    </div>' +
+        '    <div id="pop-z" class="explicit-z" data-qits-pickable="">CustomZ</div>' +
+        '    <button class="dock-btn">DockButton</button>' +
+        '  </div>' +
+        '  <div class="modal" data-qits-pick-overlay="">ModalDialog</div>' +
+        '</div>',
+    );
+    const origDoc = iframe.contentDocument!;
+    const origRect = origDoc.getElementById('pop')!.getBoundingClientRect();
+
+    const frozen = freezeDocument(origDoc)!;
+    expect(frozen.html).not.toContain('data-qits-pick-overlay');
+    expect(frozen.html).not.toContain('DockButton');
+    expect(frozen.html).not.toContain('ModalDialog');
+    expect(frozen.html).not.toContain('nested-overlay-chrome');
+    expect(frozen.html).toContain('Refiner');
+    expect(frozen.html).toContain('Page body');
+
+    const rendered = await frameWith(frozen.html);
+    const rdoc = rendered.contentDocument!;
+    rdoc.querySelectorAll('style, link[rel="stylesheet"]').forEach((s) => s.remove());
+    const rview = rdoc.defaultView!;
+
+    const pop = rdoc.getElementById('pop')!;
+    expect(pop).not.toBeNull();
+    const popStyle = rview.getComputedStyle(pop);
+    expect(popStyle.position).toBe('fixed');
+    expect(popStyle.zIndex).toBe('2147483000');
+    const renderedRect = pop.getBoundingClientRect();
+    expect(Math.abs(renderedRect.left - origRect.left)).toBeLessThanOrEqual(1);
+    expect(Math.abs(renderedRect.top - origRect.top)).toBeLessThanOrEqual(1);
+
+    // Explicit z-index on a promoted pickable root is preserved rather than overwritten.
+    const popZ = rdoc.getElementById('pop-z')!;
+    expect(rview.getComputedStyle(popZ).zIndex).toBe('500');
+  });
+
+  it('marks picked element inside a promoted [data-qits-pickable] popover and elides it from surrounding page context without duplication (qits-6202)', async () => {
+    const iframe = await frameWith(
+      '<style>.dock { position: fixed; left: 16px; bottom: 16px; z-index: 2147483000; }</style>' +
+        '<main>Host page</main>' +
+        '<div class="dock" data-qits-pick-overlay="">' +
+        '  <div class="popover" data-qits-pickable="">' +
+        '    <button id="agent-row">Delivery Desk</button>' +
+        '    <button id="other-row">Refiner</button>' +
+        '  </div>' +
+        '  <button>HiddenDockBtn</button>' +
+        '</div>',
+    );
+    const doc = iframe.contentDocument!;
+    const picked = doc.getElementById('agent-row')!;
+
+    const frozen = freezeDocument(doc, { picked })!;
+    const pickedMarker = frozen.html.indexOf('<!-- qits-picked -->');
+    const contextMarker = frozen.html.indexOf('<!-- qits-page-context -->');
+    expect(pickedMarker).toBeGreaterThan(-1);
+    expect(contextMarker).toBeGreaterThan(pickedMarker);
+
+    const pickedSection = frozen.html.slice(pickedMarker, contextMarker);
+    const contextSection = frozen.html.slice(contextMarker);
+    expect(pickedSection).toContain('data-qits-picked="true"');
+    expect(pickedSection).toContain('Delivery Desk');
+    expect(contextSection).toContain('Host page');
+    expect(contextSection).toContain('Refiner');
+    expect(contextSection).not.toContain('data-qits-picked="true"');
+    expect(contextSection).not.toContain('HiddenDockBtn');
+    expect(frozen.html).not.toContain('data-qits-pick-overlay');
+  });
 });
 
 describe('freezeElement', () => {

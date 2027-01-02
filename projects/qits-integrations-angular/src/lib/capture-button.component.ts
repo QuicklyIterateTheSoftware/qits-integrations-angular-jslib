@@ -283,9 +283,9 @@ type CaptureButtonState =
       </div>
     }
     @if (hasAgentsVoice || hasRefinerWork) {
-      <div class="qits-dock-top-row" data-qits-pick-overlay="">
+      <div class="qits-dock-top-row">
         @if (hasAgentsVoice) {
-          <div class="qits-agents-dock" data-qits-pick-overlay="">
+          <div class="qits-agents-dock">
             @if (agentsOpen()) {
               @if (popoverComponent(); as popoverComp) {
                 <ng-container
@@ -295,7 +295,7 @@ type CaptureButtonState =
               } @else {
                 <div
                   class="qits-agents-popover"
-                  data-qits-pick-overlay=""
+                  data-qits-pickable=""
                   role="region"
                   aria-label="Voice Live agents"
                 >
@@ -358,7 +358,7 @@ type CaptureButtonState =
           </div>
         }
         @if (hasRefinerWork) {
-          <div class="qits-work-dock" data-qits-pick-overlay="">
+          <div class="qits-work-dock">
             @if (workOpen()) {
               @if (workPopoverComponent(); as workComp) {
                 <ng-container
@@ -368,7 +368,7 @@ type CaptureButtonState =
               } @else {
                 <div
                   class="qits-work-popover"
-                  data-qits-pick-overlay=""
+                  data-qits-pickable=""
                   role="region"
                   aria-label="Work"
                 >
@@ -1129,6 +1129,7 @@ export class QitsCaptureButton {
     registerEscapeHandler: (handler: (() => boolean) | null) => {
       this.popoverEscapeHandler = handler;
     },
+    isCapturing: () => this.state() === 'capturing' || this.state() === 'share-capturing',
   };
 
   protected readonly workOpen = signal(false);
@@ -1226,6 +1227,13 @@ export class QitsCaptureButton {
       return;
     }
     const currentState = this.state();
+    if (currentState === 'picking' || currentState === 'share-picking') {
+      return;
+    }
+    if (currentState === 'capturing' || currentState === 'share-capturing') {
+      stopEvent(event);
+      return;
+    }
     if (currentState === 'annotating') {
       stopEvent(event);
       this.cancelNote();
@@ -1312,8 +1320,6 @@ export class QitsCaptureButton {
     if (this.isFlowActive()) {
       return;
     }
-    this.closeAgentsMenu();
-    this.closeWorkMenu();
     this.clearToastTimer();
     this.filed.set('');
     this.note.set('');
@@ -1322,7 +1328,7 @@ export class QitsCaptureButton {
     this.workToastMessage.set('');
     this.pendingSnapshot = undefined;
     this.state.set('picking');
-    const target = await pickElement(document);
+    const target = await pickElement(this.document);
     if (this.destroyed) {
       return;
     }
@@ -1353,8 +1359,6 @@ export class QitsCaptureButton {
     if (!this.elementShare || this.isFlowActive()) {
       return;
     }
-    this.closeAgentsMenu();
-    this.closeWorkMenu();
     this.clearToastTimer();
     this.filed.set('');
     this.shareSummary.set('');
@@ -1362,7 +1366,7 @@ export class QitsCaptureButton {
     this.workToastMessage.set('');
     this.clearSharePreviewState();
     this.state.set('share-picking');
-    const target = await pickElement(document, {
+    const target = await pickElement(this.document, {
       hint: 'Tap or click an element to send to an agent',
     });
     if (this.destroyed) {
@@ -1524,6 +1528,9 @@ export class QitsCaptureButton {
   }
 
   protected onDocumentPointerDown(event: Event): void {
+    if (this.isFlowActive()) {
+      return;
+    }
     if (!this.agentsOpen() && !this.workOpen()) {
       return;
     }

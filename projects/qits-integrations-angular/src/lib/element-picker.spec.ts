@@ -304,4 +304,86 @@ describe('pickElement', () => {
     const xml = document.implementation.createDocument(null, 'root', null);
     expect(await pickElement(xml)).toBeUndefined();
   });
+
+  it('picks [data-qits-pickable] descendants nested inside [data-qits-pick-overlay], suppresses their clicks, and keeps overlay chrome & nested overlays unpickable (qits-6202)', async () => {
+    const host = document.createElement('div');
+    host.setAttribute('data-qits-pick-overlay', '');
+
+    const dockBtn = document.createElement('button');
+    dockBtn.textContent = 'Dock';
+
+    const popover = document.createElement('div');
+    popover.setAttribute('data-qits-pickable', '');
+
+    const rowBtn = document.createElement('button');
+    rowBtn.textContent = 'Agent Row';
+    rowBtn.getBoundingClientRect = () =>
+      ({
+        left: 20,
+        top: 40,
+        right: 220,
+        bottom: 80,
+        width: 200,
+        height: 40,
+        x: 20,
+        y: 40,
+        toJSON: () => ({}),
+      }) as DOMRect;
+
+    const nestedOverlay = document.createElement('div');
+    nestedOverlay.setAttribute('data-qits-pick-overlay', '');
+    const nestedOverlayBtn = document.createElement('button');
+    nestedOverlayBtn.textContent = 'Nested Dialog';
+    nestedOverlay.appendChild(nestedOverlayBtn);
+
+    popover.append(rowBtn, nestedOverlay);
+    host.append(dockBtn, popover);
+    document.body.appendChild(host);
+
+    const rowClickSpy = vi.fn();
+    rowBtn.addEventListener('click', rowClickSpy);
+
+    try {
+      const pending = pickElement(document);
+      const pickerChrome = Array.from(
+        document.querySelectorAll<HTMLElement>('body > [data-qits-pick-overlay]'),
+      );
+      // Picker overlay + hint are appended after `host`.
+      const highlightEl = pickerChrome[pickerChrome.length - 2];
+      const hintEl = pickerChrome[pickerChrome.length - 1];
+
+      // Hovering dock button (inside overlay, outside pickable) hides highlight; clicking it does not pick.
+      dockBtn.dispatchEvent(new MouseEvent('mousemove', { bubbles: true }));
+      expect(highlightEl.style.display).toBe('none');
+      const dockClick = click(dockBtn);
+      expect(dockClick.defaultPrevented).toBe(true);
+
+      // Hovering nested [data-qits-pick-overlay] inside [data-qits-pickable] hides highlight; clicking it does not pick.
+      nestedOverlayBtn.dispatchEvent(new MouseEvent('mousemove', { bubbles: true }));
+      expect(highlightEl.style.display).toBe('none');
+      const nestedClick = click(nestedOverlayBtn);
+      expect(nestedClick.defaultPrevented).toBe(true);
+
+      // Picker's own hint and highlight cannot be picked.
+      expect(click(hintEl).defaultPrevented).toBe(true);
+      expect(click(highlightEl).defaultPrevented).toBe(true);
+
+      // Hovering the row inside [data-qits-pickable] positions the highlight overlay onto it.
+      rowBtn.dispatchEvent(new MouseEvent('mousemove', { bubbles: true }));
+      expect(highlightEl.style.display).toBe('block');
+      expect(highlightEl.style.left).toBe('20px');
+      expect(highlightEl.style.top).toBe('40px');
+      expect(highlightEl.style.width).toBe('200px');
+      expect(highlightEl.style.height).toBe('40px');
+
+      // Clicking the row resolves it and suppresses its own click handler.
+      const rowClick = click(rowBtn);
+      expect(rowClick.defaultPrevented).toBe(true);
+      expect(await pending).toBe(rowBtn);
+      expect(rowClickSpy).not.toHaveBeenCalled();
+    } finally {
+      rowBtn.removeEventListener('click', rowClickSpy);
+      host.remove();
+    }
+  });
 });
